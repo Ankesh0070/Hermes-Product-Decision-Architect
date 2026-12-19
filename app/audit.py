@@ -34,3 +34,34 @@ def list_log(conn, product_id: int, event_type: str | None = None) -> list[dict]
         d["detail"] = json.loads(d.pop("detail_json"))
         out.append(d)
     return out
+
+
+def reconcile(conn, product_id: int) -> dict:
+    """Check the audit log against the records it should describe: every decision version has a VERSION_CREATED
+    event with the same content hash, and every decided review / draft / proposal has its decision event.
+    Detects a missing or removed audit row (e.g. made outside the app with triggers dropped)."""
+    events = list_log(conn, product_id)
+    have = {(e["event_type"], e["entity_type"], e["entity_id"], e["version"]) for e in events}
+    hashes = {(e["version"], e["detail"].get("content_hash")) for e in events if e["event_type"] == "VERSION_CREATED"}
+    missing, checked = [], {"versions": 0, "reviews": 0, "drafts": 0, "proposals": 0}
+
+    for v in conn.execute("SELECT version, content_hash FROM decision_versions WHERE product_id=?", (product_id,)):
+        checked["versions"] += 1
+        if (v["version"], v["content_hash"]) not in hashes:
+            missing.append(f"VERSION_CREATED for version {v['version']}")
+    for r in conn.execute("SELECT id, status, approved_version FROM decision_reviews WHERE product_id=?", (product_id,)):
+        checked["reviews"] += 1
+        if ("REVIEW_CREATED", "review", r["id"], None) not in have:
+            missing.append(f"REVIEW_CREATED for review {r['id']}")
+        if r["status"] == "APPROVED" and ("REVIEW_APPROVED", "review", r["id"], r["approved_version"]) not in have:
+            missing.append(f"REVIEW_APPROVED for review {r['id']}")
+        if r["status"] == "REJECTED" and ("REVIEW_REJECTED", "review", r["id"], None) not in have:
+            missing.append(f"REVIEW_REJECTED for review {r['id']}")
+    for table, kind, label in (("decision_drafts", "draft", "DRAFT"), ("proposals", "proposal", "PROPOSAL")):
+        for r in conn.execute(f"SELECT id, status FROM {table} WHERE product_id=? AND status<>'PENDING'", (product_id,)):
+            checked[kind + "s"] += 1
+            event = f"{label}_{r['status']}"
+            if not any(e["event_type"] == event and e["entity_id"] == r["id"] for e in events):
+                missing.append(f"{event} for {kind} {r['id']}")
+    return {"product_id": product_id, "ok": not missing, "checked": checked, "missing": missing}
+

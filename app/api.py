@@ -297,3 +297,23 @@ def approve_review(review_id: int, body: ReviewApproveIn, conn=Depends(get_conn)
 @app.post("/reviews/{review_id}/reject")
 def reject_review(review_id: int, body: ReviewRejectIn, conn=Depends(get_conn)):
     return _call(orchestrator.reject_review, conn, review_id, body.reviewer, body.reason)
+
+
+# ---------- decision intelligence ----------
+@app.get("/reviews/{review_id}/intelligence")
+def review_intelligence(review_id: int, conn=Depends(get_conn)):
+    """Findings, severity, trend, confidence and executive recommendation, as frozen at review creation."""
+    return _call(orchestrator.get_intelligence, conn, review_id)
+
+
+@app.get("/products/{product_id}/trend")
+def product_trend(product_id: int, conn=Depends(get_conn)):
+    return _call(orchestrator.product_trend, conn, product_id)
+
+
+@app.get("/products/{product_id}/audit-check")
+def audit_check(product_id: int, conn=Depends(get_conn)):
+    """Does the audit log account for every version and every decided review/draft/proposal?"""
+    _call(engine.get_product, conn, product_id)
+    return audit.reconcile(conn, product_id)
+
