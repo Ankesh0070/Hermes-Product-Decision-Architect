@@ -18,6 +18,8 @@ class Conflict(Exception): ...            # base version moved / proposal alread
 class InvalidApproval(Exception): ...     # wrong confirm phrase, missing approver, not approvable
 class ProposalRejected(Exception): ...    # LLM output failed a guardrail (e.g. invented evidence id)
 class EvidenceBlocked(Conflict): ...      # draft has BLOCKED evidence: approval refused (409)
+class AlreadyDecided(Conflict): ...       # draft / review / proposal was already approved or rejected
+class StaleVersion(Conflict): ...         # the decision moved on since this draft / review / analysis was made
 class WarningsNotAcknowledged(InvalidApproval): ...   # WARNING evidence needs explicit acknowledgement (422)
 
 
@@ -57,10 +59,15 @@ def create_product_with_decision(conn, name: str, decision: dict, approved_by: s
         raise InvalidApproval("approved_by is required")
     if decision["verdict"] not in VERDICTS:
         raise InvalidApproval(f"verdict must be one of {sorted(VERDICTS)}")
-    with conn:
-        pid = conn.execute("INSERT INTO products(name, created_at) VALUES (?,?)", (name, now())).lastrowid
-        _insert_version(conn, pid, 1, decision, [], None, None, approved_by, prev_hash="",
-                        change_summary=describe_change(None, decision))
+    try:
+        with conn:
+            pid = conn.execute("INSERT INTO products(name, created_at) VALUES (?,?)", (name, now())).lastrowid
+            _insert_version(conn, pid, 1, decision, [], None, None, approved_by, prev_hash="",
+                            change_summary=describe_change(None, decision))
+    except sqlite3.IntegrityError as e:
+        if "products.name" in str(e):
+            raise Conflict("a product with this name already exists") from None
+        raise
     return {"product_id": pid, "version": 1}
 
 
@@ -202,7 +209,7 @@ def propose(conn, analysis_id: int, propose_fn, model: str | None = None) -> dic
     base = conn.execute("SELECT * FROM decision_versions WHERE id=?", (analysis["base_version_id"],)).fetchone()
     latest = latest_version(conn, analysis["product_id"])
     if latest["id"] != base["id"]:
-        raise Conflict("Analysis purane decision version par bana tha; naya analysis chalao.")
+        raise StaleVersion("Analysis purane decision version par bana tha; naya analysis chalao.")
     ev = conn.execute("SELECT * FROM evidence WHERE id=?", (analysis["evidence_id"],)).fetchone()
 
     draft = propose_fn(build_context(dict(base), dict(ev), analysis))
@@ -232,12 +239,12 @@ def approve(conn, proposal_id: int, approver: str, confirm: str) -> dict:
     if not approver.strip():
         raise InvalidApproval("approver ka naam zaroori hai")
     if p["status"] != "PENDING":
-        raise Conflict(f"proposal already {p['status']}")
+        raise AlreadyDecided(f"proposal already {p['status']}")
     if p["action"] == "NEED_MORE_EVIDENCE":
         raise InvalidApproval("NEED_MORE_EVIDENCE approve nahi hota; naya evidence lao ya reject karo.")
     latest = latest_version(conn, p["product_id"])
     if latest["version"] != p["base_version"]:
-        raise Conflict("Decision ka version aage badh chuka hai; naya analysis aur proposal banao.")
+        raise StaleVersion("Decision ka version aage badh chuka hai; naya analysis aur proposal banao.")
     expected = f"APPROVE v{latest['version'] + 1}"
     if confirm.strip() != expected:
         raise InvalidApproval(f"Explicit approval ke liye confirm mein exactly '{expected}' likho.")
@@ -270,7 +277,7 @@ def reject(conn, proposal_id: int, reviewer: str) -> dict:
     if not reviewer.strip():
         raise InvalidApproval("reviewer ka naam zaroori hai")
     if p["status"] != "PENDING":
-        raise Conflict(f"proposal already {p['status']}")
+        raise AlreadyDecided(f"proposal already {p['status']}")
     with conn:
         conn.execute("UPDATE proposals SET status='REJECTED', decided_by=?, decided_at=? WHERE id=?",
                      (reviewer.strip(), now(), proposal_id))

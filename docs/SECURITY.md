@@ -1,0 +1,261 @@
+# Production security model
+
+This describes what the API enforces today, how to run it safely, and what it does **not** protect against.
+Error responses are specified in [API_ERRORS.md](API_ERRORS.md). The code lives in `app/hardening/`.
+
+## 1. What is protected, and from whom
+
+Hermes keeps a hash-chained, immutable record of product decisions. The things worth protecting are:
+
+1. **Who may change a decision.** Only an authorised human, by name, with an explicit confirmation phrase.
+2. **The record's integrity.** No approved version is ever edited or deleted (database triggers + hash chain, unchanged by this milestone).
+3. **The audit trail**, including the record of refused and invalid attempts.
+4. **Availability and cost.** The proposal endpoint calls a paid LLM; the API must not be trivially floodable.
+5. **Secrets.** API keys, the Anthropic key and database files must never reach the repository, a response or a log.
+
+Threats considered: an anonymous network caller; a legitimate user acting outside their role; a legitimate user
+acting *as someone else*; an over-eager retry or double click; malformed or hostile input; credential guessing;
+accidental commit of secrets. Out of scope: see [section 11](#11-known-limitations).
+
+## 2. Defaults: secure, and hard to make insecure by accident
+
+| Setting | Default | Notes |
+|---|---|---|
+| `HERMES_ENV` | `production` | `production`, `development` or `test`. |
+| `HERMES_AUTH_MODE` | `enforced` | `disabled` is **refused** while `HERMES_ENV=production`. Running without authentication takes two deliberate settings (`HERMES_ENV=development` and `HERMES_AUTH_MODE=disabled`), and the server logs a warning at startup. |
+| API docs (`/docs`, `/redoc`, `/openapi.json`) | off when auth is enforced | They would reveal the whole API to strangers. `HERMES_ENABLE_DOCS=true` turns them on. They are on by default only when auth is disabled. |
+| No API keys configured | server **refuses to start** | And if it is somehow reached anyway, protected endpoints answer `503 AUTH_NOT_CONFIGURED`. It never falls back to open access. |
+| An endpoint with no access rule | `403` | See [section 4](#4-authorization). |
+
+## 3. Authentication
+
+Clients send `Authorization: Bearer <key>`. Keys are random (`hpk_` + 256 bits from `secrets.token_urlsafe`).
+
+* **Only a SHA-256 digest of each key is stored**, in a key file (`HERMES_API_KEYS_FILE`) or inline JSON
+  (`HERMES_API_KEYS`; setting both is a startup error). A leaked key file does not reveal the keys. Because keys
+  are high-entropy random values, a fast hash is appropriate (it would not be for human passwords).
+* Digests are compared with `hmac.compare_digest` against **every** configured key with no early exit, so response
+  timing does not reveal which key, or how much of one, matched.
+* A missing, malformed, unknown or expired key gets `401`. `AUTH_REQUIRED` means no usable credentials were sent;
+  `AUTH_INVALID` covers unknown **and** expired keys identically, so a caller cannot tell a revoked key from a
+  guessed one. The operator can tell: the security event records the reason (`unknown_key`, `expired`) and, for an
+  expired key, its id.
+* Presented keys are never written anywhere: not in logs, security events, audit rows or error bodies.
+
+### Creating and managing keys
+
+```powershell
+python -m app.hardening.keytool new --id alice --role approver --actor "Alice Sharma" --expires 2027-06-30
+```
+
+This prints the key **once** and the JSON entry to add to your key file (the entry contains only the digest).
+Keep the key file outside the repository (`*api_keys*.json` and `secrets/` are git-ignored); `python -m
+app.hardening.keytool check <file>` validates a file. Entry fields:
+
+| Field | Required | Meaning |
+|---|---|---|
+| `id` | yes | Unique label (`A-Za-z0-9._-`). Appears in security events and the idempotency store, never the key. |
+| `role` | yes | One of the roles in section 4. |
+| `sha256` | yes | 64 lowercase hex characters. |
+| `actor` | no | The name this key acts as (section 5). Defaults to `id`, so a key always has exactly one name it may use. |
+| `expires_at` | no | ISO date or timestamp (UTC if no zone). |
+
+**Rotation:** add the new key, restart, move clients over, remove the old entry, restart. **Revocation:** remove the
+entry (or set `expires_at` in the past) and restart. Keys are read at startup; there is no hot reload.
+
+## 4. Authorization
+
+Role-based, **default deny**. One table (`app/hardening/policy.py: ROUTE_POLICY`) maps every `(method, route)` to
+the permission it needs; every role is a fixed set of permissions.
+
+| Permission | viewer | analyst | approver | auditor | admin |
+|---|:-:|:-:|:-:|:-:|:-:|
+| `self:read` (`GET /me`) | yes | yes | yes | yes | yes |
+| `decision:read` (products, decisions, diffs, drafts, reviews, evidence, proposals, gate) | yes | yes | yes | yes | yes |
+| `intelligence:read` (review intelligence, trend) | yes | yes | yes | yes | yes |
+| `evidence:write` (submit evidence, analyze) | | yes | yes | | yes |
+| `draft:write` (create drafts, attach evidence) | | yes | yes | | yes |
+| `review:write` (start reviews) | | yes | yes | | yes |
+| `proposal:write` (generate an AI proposal, which spends money) | | yes | yes | | yes |
+| `decision:approve` (approve **and** reject drafts, reviews, proposals) | | | yes | | yes |
+| `product:create` (create a product with its first approved decision) | | | yes | | yes |
+| `audit:read` (`audit-log`, `audit-check`) | | | | yes | yes |
+| `security:read` (`GET /security-events`) | | | | yes | yes |
+
+Design intent: the people who **prepare** a decision (analyst), **make** it (approver) and **audit** it (auditor)
+are different roles. An approver cannot read the audit trail of their own approvals; an auditor cannot change anything.
+`GET /health` is the only public endpoint (plus the docs, when enabled).
+
+* **Fail closed.** A route that is not in the table gets `403` for every role, admin included. A test compares the
+  table with the application's real routes, so adding an endpoint without writing its access rule fails the build.
+* **Authorisation runs before the body is read.** An unauthorised caller gets `403` whether or not their body was
+  valid, so errors never confirm the shape of an endpoint to someone who may not use it.
+* **Unknown paths** require a valid key before they answer `404`, so strangers cannot enumerate routes.
+
+## 5. A name on a decision is the caller's own
+
+The body fields that name who is acting (`approved_by`, `author`, `submitted_by`, `approver`, `reviewer`) are
+recorded in versions, drafts, reviews and the audit log. With authentication enforced, each must equal the
+`actor` of the authenticated key, otherwise `403 ACTOR_MISMATCH` and nothing is changed. An approver with a valid key
+cannot approve "as" a colleague. (With auth disabled in local
+development the name is taken as given, because there is nothing to bind it to.)
+
+## 6. Abuse controls
+
+### Rate limiting (no external infrastructure)
+
+An in-process token bucket, per authenticated key:
+
+| Bucket | Default | Applies to |
+|---|---|---|
+| reads | 120 / minute | `GET` |
+| writes | 30 / minute | `POST` |
+| failed authentications | 10 / minute **per client IP** | requests with a missing or wrong key |
+
+`0` turns a limit off (`HERMES_RATE_LIMIT_PER_MINUTE`, `HERMES_RATE_LIMIT_WRITES_PER_MINUTE`,
+`HERMES_AUTH_FAIL_LIMIT_PER_MINUTE`). Over the limit: `429 RATE_LIMITED` with `Retry-After`; allowed responses carry
+`X-RateLimit-Limit` and `X-RateLimit-Remaining`. Once an address has used its failed-authentication allowance its
+bad-key answers become `429` (credential guessing slows to 10 per minute) while **valid keys are never blocked by
+that bucket**, so one bad client cannot lock out everyone behind the same address. Denied requests (`401`, `403`)
+do not spend a caller's read/write allowance. Memory is bounded (least-recently-used keys are forgotten past 10,000).
+
+**The hook:** the limiter is the `RateLimiter` protocol in `app/hardening/ratelimit.py` (`hit`, `peek`). To share limits
+across several processes, pass your own implementation (for example one backed by a shared store) to
+`create_app(rate_limiter=...)`. Nothing else changes.
+
+### Idempotency
+
+Send `Idempotency-Key: <8-128 chars of A-Z a-z 0-9 . _ : ->` on any `POST` (create product / draft / review,
+approve, reject, propose...). The server then acts **at most once** for that key:
+
+* the first request runs and, if it succeeds (`2xx`), its response is stored for 24 hours (`HERMES_IDEMPOTENCY_TTL_SECONDS`);
+* a retry with the same key and the same request returns the stored response (`Idempotent-Replay: true`) without doing anything again;
+* the same key with a *different* method, path, query or body is `422 IDEMPOTENCY_KEY_REUSED`;
+* a retry while the first is still running is `409 IDEMPOTENCY_IN_PROGRESS` (with `Retry-After`);
+* a failed request releases the key, so the corrected request can reuse it;
+* keys are scoped to the caller: one caller can neither replay nor probe another's.
+
+`HERMES_REQUIRE_IDEMPOTENCY_KEY=true` makes the header mandatory on every `POST` (`400 IDEMPOTENCY_KEY_REQUIRED`).
+Independently of the header, the domain already refuses double approval (`ALREADY_DECIDED`) and approval of a stale
+version (`STALE_VERSION`), so a duplicate approve can never create two versions; the key additionally makes the
+*retry* return the original success instead of a conflict, and protects creates, which have no natural guard.
+The claim on a key is a single atomic database insert, so concurrent duplicates cannot both run; a request that
+crashed mid-flight holds its key for at most 60 seconds (`HERMES_IDEMPOTENCY_LOCK_SECONDS`).
+
+### Input limits
+
+| Limit | Value | Result |
+|---|---|---|
+| Request body | 256 KiB (`HERMES_MAX_BODY_BYTES`), enforced on `Content-Length` **and** on the bytes actually received (chunked uploads) | `413` |
+| Content type of a body | `application/json` (or `+json`) | `415` |
+| Names / actors / dates / short text / text / long text / confirm phrase | 200 / 120 / 32 / 500 / 2000 / 5000 / 100 characters | `422` |
+| Control characters (NUL, ESC, ...) in strings | rejected (tab, newline, CR allowed) | `422` |
+| Ids and versions | within SQLite's integer range (±2^63-1); unknown ids still give `404` | `422` outside the range |
+| Counts | at most 10^12 | `422` |
+| Criteria threshold | finite (no `NaN`/`Infinity`), at most 10^12 in magnitude | `422` |
+| `acknowledge_warnings` | a real JSON boolean (`"yes"` or `1` is not consent) | `422` |
+| Page size (`/security-events`) | 1-500 | `422` |
+
+Evidence with nonsense **values** (negative or inconsistent counts, bad dates, empty source) is still accepted and
+recorded as `BLOCKED`, exactly as before this milestone: blocking is a decision the audit trail should show, not a
+`422` that leaves no record. Only size, type and range limits that protect the server are enforced at the door.
+
+## 7. Request ids and security events
+
+Every response carries `X-Request-ID`. A client may supply one (8-64 characters from `A-Z a-z 0-9 . _ -`); anything
+else is replaced. The same id is: in the response header and error body; on every **audit-log** row the request
+created (`request_id` field, via the append-only `audit_request` table; rows written before this milestone have `null`);
+and on the **security event** for the request. Searching any one finds the others.
+
+### Security events
+
+Every response with status 400 or above is recorded as a security event, **once**, in an append-only table
+(database triggers forbid update and delete), except an ordinary `404` on a `GET`/`HEAD` (looking up something that
+is not there is not an incident). Read them with `GET /security-events` (`auditor` or `admin`; filter with
+`event_type`, page with `before_id`).
+
+| Event type | Recorded for |
+|---|---|
+| `AUTH_FAILED` | missing, unknown or expired key; no keys configured |
+| `ACCESS_DENIED` | wrong role (`FORBIDDEN`), spoofed name (`ACTOR_MISMATCH`), route with no access rule |
+| `RATE_LIMITED` | a limit was hit (logged **once per caller per minute**, so a flood cannot also flood the log) |
+| `INPUT_REJECTED` | too large, wrong content type, schema/validation failure, malformed request |
+| `IDEMPOTENCY_REJECTED` | invalid / missing / reused / in-progress idempotency key |
+| `ACTION_REJECTED` | the domain refused: blocked evidence, unacknowledged warnings, wrong confirmation phrase, already decided, stale version, not found on a write |
+| `REQUEST_REJECTED` | unknown route, wrong method (for authenticated callers) |
+| `SERVER_ERROR` | an unexpected failure (only the exception **class name** is stored) |
+
+Each event stores: time, request id, type, error code, status, method, **route template** (so `/drafts/7/gate` and
+`/drafts/8/gate` are one route), raw path (truncated), the key id and role if the caller was authenticated, the client
+address, and a small `detail` object (for example the permission that was required, or the field that did not match).
+
+**Never stored:** API keys or any part of one, request bodies, `Idempotency-Key` values, or exception messages.
+Recording is best effort: if the event store itself fails, the caller still gets the correct `401`/`403`, and the
+failure is logged loudly instead.
+
+Security events live in their own SQLite connection (`HERMES_OPS_DB_PATH`, default: the same file as the domain
+database), so this layer can never commit or roll back a half-finished decision transaction.
+
+### Logs
+
+One JSON line per request on the `hermes.access` logger: request id, method, route template, status, milliseconds,
+key id, error code, replay flag. No query strings, bodies or credentials.
+
+## 8. Secrets, `.env` and database files never reach git
+
+* `.gitignore` excludes `.env` and `.env.*` (but not `.env.example`), `*.db`, `*.sqlite*` and SQLite `-wal`/`-shm`/`-journal`
+  files, private keys and certificates (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`), `secrets/` and `*api_keys*.json`.
+* `python scripts/check_repo_hygiene.py` fails if git **tracks** such a file, or if any tracked file contains an
+  Anthropic / Hermes / AWS / GitHub / Slack token shape, a private-key block, or a literal `ANTHROPIC_API_KEY=...`;
+  it also fails if `.gitignore` stops ignoring the dangerous names. It prints rule and `file:line` only, never the value.
+  It runs as the first step of CI and in the test suite; `git config core.hooksPath scripts/git-hooks` enables it as a
+  pre-commit hook.
+* `.env.example` documents every setting with **no values**.
+* If a secret is ever committed: rotate it first (removing it from git history does not un-leak it), then clean history.
+
+## 9. Deployment checklist
+
+1. Put Hermes behind a **TLS-terminating reverse proxy**. Hermes does not speak TLS; a bearer key over plain HTTP can be sniffed.
+2. Generate keys with `keytool`, store the key file outside the repo with owner-only permissions, set `HERMES_API_KEYS_FILE`.
+3. Leave `HERMES_ENV` unset (production) and `HERMES_AUTH_MODE` unset (enforced). Set `HERMES_REQUIRE_IDEMPOTENCY_KEY=true` for programmatic clients.
+4. Run **one worker process** (`uvicorn app.api:app`, no `--workers`): the in-process rate limiter is per process and the
+   decision database uses one shared connection. Put the database and `HERMES_OPS_DB_PATH` on a backed-up volume.
+5. Give each person their own key and `actor` name; give the Streamlit UI a key whose `actor` is the person using it
+   (`HERMES_API_KEY`), because a name typed into the UI must equal the key's actor.
+6. Ship the `hermes.access` log somewhere durable; review `GET /security-events` regularly.
+7. Run `python -m pytest` and `python scripts/check_repo_hygiene.py` before every deploy.
+
+## 10. How this is tested
+
+`tests/test_hardening_*.py` and `tests/test_repo_hygiene.py` cover, among others: every role against every route
+(and a written specification of the matrix); fail-closed routes; key store, expiry and the `keytool`; production
+refusing `auth_mode=disabled`; actor binding on all nine name-carrying endpoints; every error code, its status and its
+event type, checked against the tables in these docs; the idempotency store (concurrency, expiry, takeover after a crash) and
+every create / approve / reject / review endpoint with a repeated key; the rate limiter with a fake clock and with a
+pluggable limiter; body size (declared and chunked), content type, ranges, control characters, `NaN`, nesting; that no
+key or digest appears in any event, audit row or response; request-id propagation to audit rows; migration of a database
+from before this milestone; and a full production-configured lifecycle (draft, review and AI-proposal) across roles.
+
+## 11. Known limitations
+
+* **Roles are global.** There are no per-product permissions or tenants: any approver may approve any product.
+* **No four-eyes rule.** The person who authored a draft may also approve it if their role allows both. Separation is
+  by role, not by person.
+* **Keys are static bearer tokens.** There is no login, session, SSO/OIDC or per-key scope below the role. Revocation
+  and rotation need a restart.
+* **Rate limits are per process and the client address is the socket peer.** Behind a reverse proxy every client
+  shares the proxy's address, so the per-address failed-login bucket is shared too, and `X-Forwarded-For` is deliberately
+  not trusted (it is spoofable). Per-key limits are unaffected. Use the `RateLimiter` hook or the proxy for fleet-wide limits.
+* **One shared domain connection.** The decision engine still uses a single SQLite connection (as before). Run one worker.
+  The security-event and idempotency stores are separate connections and do not share this limit.
+* **Idempotency crash window.** If the process dies after a decision is committed but before its response is stored, a
+  retry with the same key (after the 60-second lock) re-executes. For approvals the domain guards (`ALREADY_DECIDED`,
+  `STALE_VERSION`) turn that into a conflict; for creates it could duplicate.
+* **No pagination** on list endpoints (`/products`, drafts, reviews, audit log), and **no retention tooling** for security events.
+* **Unknown JSON fields are ignored** (not rejected); they are never stored.
+* **Behaviour changes for existing clients:** validation errors no longer echo `input`/`ctx`/`url`; `acknowledge_warnings`
+  must be a JSON boolean; a duplicate product name is `409` (it used to be an unhandled `500`); `NaN`/`Infinity` thresholds and
+  out-of-range ids are `422` (they used to be accepted or crash with `500`).
+* The audit gaps noted earlier remain: draft creation, draft evidence and the AI-proposal pipeline steps are not
+  written to the audit log (they now do appear in access logs and, when refused, in security events).
+* The Anthropic API key is still read from the environment. Treat the host as trusted; this layer protects the API, not the machine it runs on.

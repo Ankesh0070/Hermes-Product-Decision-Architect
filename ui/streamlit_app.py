@@ -13,10 +13,26 @@ st.set_page_config(page_title="Hermes Product Decision Architect", layout="wide"
 st.title("Hermes Product Decision Architect")
 
 
+API_KEY = os.getenv("HERMES_API_KEY", "")   # the API enforces authentication by default (docs/SECURITY.md)
+
+
 def call(method: str, path: str, **kw):
-    r = requests.request(method, f"{API}{path}", timeout=300, **kw)
+    headers = dict(kw.pop("headers", {}))
+    if API_KEY:
+        headers["Authorization"] = f"Bearer {API_KEY}"
+    r = requests.request(method, f"{API}{path}", timeout=300, headers=headers, **kw)
     if r.status_code >= 400:
-        st.error(f"{r.status_code}: {r.json().get('detail', r.text)}")
+        try:
+            body = r.json()
+            err = body.get("error") or {}
+            msg = f"{err.get('code', r.status_code)}: {err.get('message') or body.get('detail', r.text)}"
+            if err.get("request_id"):
+                msg += f"  (request id: {err['request_id']})"
+        except ValueError:
+            msg = f"{r.status_code}: {r.text[:300]}"
+        if r.status_code in (401, 403) and not API_KEY:
+            msg += "  - set HERMES_API_KEY in .env to a key created with app.hardening.keytool"
+        st.error(msg)
         return None
     return r.json()
 

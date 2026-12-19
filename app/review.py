@@ -20,8 +20,8 @@ from .contradictions import detect_contradictions
 from .db import latest_version, now
 from .decision_engine import OPERATORS
 from .evidence_validation import BLOCKED, VALID, WARN, validate_evidence
-from .service import (METRIC_FIELDS, VERDICTS, Conflict, EvidenceBlocked, InvalidApproval, NotFound,
-                      WarningsNotAcknowledged, _insert_version, describe_change)
+from .service import (METRIC_FIELDS, VERDICTS, AlreadyDecided, Conflict, EvidenceBlocked, InvalidApproval, NotFound,
+                      StaleVersion, WarningsNotAcknowledged, _insert_version, describe_change)
 
 APPROVABLE = {"NO_CHANGE", "REVISE_RECOMMENDED"}
 _COMPARABILITY = {VALID: "COMPARABLE", WARN: "PARTIAL"}
@@ -167,10 +167,10 @@ def approve_review(conn, review_id: int, approver: str, confirm: str,
     if not approver.strip():
         raise InvalidApproval("approver ka naam zaroori hai")
     if rv["status"] != "PENDING":
-        raise Conflict(f"review already {rv['status']}")
+        raise AlreadyDecided(f"review already {rv['status']}")
     latest = latest_version(conn, rv["product_id"])
     if latest["version"] != rv["base_version"]:
-        raise Conflict("Decision ka version aage badh chuka hai; naya review banao.")
+        raise StaleVersion("Decision ka version aage badh chuka hai; naya review banao.")
     if rv["gate"] == "BLOCKED":
         _refuse(conn, rv, approver, "EVIDENCE_BLOCKED")
         raise EvidenceBlocked("Evidence BLOCKED hai: approval nahi ho sakta. Review reject karke sahi evidence se naya review banao.")
@@ -220,7 +220,7 @@ def reject_review(conn, review_id: int, reviewer: str, reason: str = "") -> dict
     if not reviewer.strip():
         raise InvalidApproval("reviewer ka naam zaroori hai")
     if rv["status"] != "PENDING":
-        raise Conflict(f"review already {rv['status']}")
+        raise AlreadyDecided(f"review already {rv['status']}")
     with conn:
         conn.execute("UPDATE decision_reviews SET status='REJECTED', decided_by=?, decided_at=? WHERE id=?",
                      (reviewer.strip(), now(), review_id))

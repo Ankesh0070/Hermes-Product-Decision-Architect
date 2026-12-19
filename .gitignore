@@ -1,5 +1,32 @@
+# --- secrets and local configuration: never commit ---
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+id_ecdsa*
+secrets/
+keys.json
+*api_keys*.json
+*apikeys*.json
+!*.example.json
+
+# --- databases (SQLite and its sidecar files) ---
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+
+# --- python / tooling ---
 __pycache__/
+*.pyc
 .pytest_cache/
 .venv/

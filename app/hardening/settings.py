@@ -1,0 +1,103 @@
+"""Hardening settings, read from the environment. Secure by default:
+
+* authentication is ENFORCED unless HERMES_AUTH_MODE=disabled, and disabled is refused when HERMES_ENV=production
+  (the default), so running unauthenticated takes two deliberate settings, not a forgotten one;
+* with auth enforced and no API keys configured, protected endpoints answer 503 AUTH_NOT_CONFIGURED (fail closed)
+  and the server refuses to start when run through uvicorn (lifespan check).
+"""
+import os
+from dataclasses import dataclass
+from typing import Mapping, Optional
+
+from .. import config  # noqa: F401  (importing it loads .env into os.environ)
+from .limits import MAX_BODY_BYTES
+
+ENVS = ("production", "development", "test")
+AUTH_MODES = ("enforced", "disabled")
+_TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off", ""}
+
+
+class ConfigError(Exception):
+    """Unsafe or malformed configuration. Raised at start-up, never swallowed."""
+
+
+def _int(env: Mapping[str, str], name: str, default: int) -> int:
+    raw = env.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise ConfigError(f"{name} must be an integer, got {raw!r}") from None
+    if value < 0:
+        raise ConfigError(f"{name} must be >= 0, got {value}")
+    return value
+
+
+def _bool(env: Mapping[str, str], name: str) -> Optional[bool]:
+    raw = env.get(name)
+    if raw is None:
+        return None
+    v = raw.strip().lower()
+    if v in _TRUE:
+        return True
+    if v in _FALSE:
+        return False
+    raise ConfigError(f"{name} must be true or false, got {raw!r}")
+
+
+@dataclass(frozen=True)
+class Settings:
+    env: str = "production"
+    auth_mode: str = "enforced"
+    api_keys_file: Optional[str] = None
+    api_keys_json: Optional[str] = None
+    rate_limit_per_minute: int = 120          # reads, per principal; 0 = unlimited
+    rate_limit_writes_per_minute: int = 30    # POSTs, per principal; 0 = unlimited
+    auth_fail_limit_per_minute: int = 10      # failed logins per client IP before 401 turns into 429; 0 = off
+    max_body_bytes: int = MAX_BODY_BYTES
+    require_idempotency_key: bool = False     # True: every POST must carry Idempotency-Key
+    idempotency_ttl_seconds: int = 24 * 3600
+    idempotency_lock_seconds: int = 60        # how long an unfinished request holds its key
+    enable_docs: Optional[bool] = None        # None = on only when auth is disabled (local dev)
+    ops_db_path: str = ":memory:"             # security events + idempotency keys (same file as the domain DB by default)
+
+    @property
+    def docs_enabled(self) -> bool:
+        return self.enable_docs if self.enable_docs is not None else self.auth_mode == "disabled"
+
+    @classmethod
+    def from_env(cls, environ: Optional[Mapping[str, str]] = None) -> "Settings":
+        env = os.environ if environ is None else environ
+        return cls(
+            env=env.get("HERMES_ENV", "production").strip().lower(),
+            auth_mode=env.get("HERMES_AUTH_MODE", "enforced").strip().lower(),
+            api_keys_file=(env.get("HERMES_API_KEYS_FILE") or "").strip() or None,
+            api_keys_json=(env.get("HERMES_API_KEYS") or "").strip() or None,
+            rate_limit_per_minute=_int(env, "HERMES_RATE_LIMIT_PER_MINUTE", 120),
+            rate_limit_writes_per_minute=_int(env, "HERMES_RATE_LIMIT_WRITES_PER_MINUTE", 30),
+            auth_fail_limit_per_minute=_int(env, "HERMES_AUTH_FAIL_LIMIT_PER_MINUTE", 10),
+            max_body_bytes=_int(env, "HERMES_MAX_BODY_BYTES", MAX_BODY_BYTES),
+            require_idempotency_key=bool(_bool(env, "HERMES_REQUIRE_IDEMPOTENCY_KEY")),
+            idempotency_ttl_seconds=_int(env, "HERMES_IDEMPOTENCY_TTL_SECONDS", 24 * 3600),
+            idempotency_lock_seconds=_int(env, "HERMES_IDEMPOTENCY_LOCK_SECONDS", 60),
+            enable_docs=_bool(env, "HERMES_ENABLE_DOCS"),
+            ops_db_path=env.get("HERMES_OPS_DB_PATH") or env.get("HERMES_DB_PATH") or "hermes.db",
+        )
+
+    def validate(self) -> "Settings":
+        if self.env not in ENVS:
+            raise ConfigError(f"HERMES_ENV must be one of {ENVS}, got {self.env!r}")
+        if self.auth_mode not in AUTH_MODES:
+            raise ConfigError(f"HERMES_AUTH_MODE must be one of {AUTH_MODES}, got {self.auth_mode!r}")
+        if self.auth_mode == "disabled" and self.env == "production":
+            raise ConfigError("HERMES_AUTH_MODE=disabled is not allowed when HERMES_ENV=production. "
+                              "For local use set HERMES_ENV=development; otherwise configure API keys.")
+        if self.api_keys_file and self.api_keys_json:
+            raise ConfigError("Set only one of HERMES_API_KEYS_FILE and HERMES_API_KEYS")
+        if self.max_body_bytes < 1024:
+            raise ConfigError("HERMES_MAX_BODY_BYTES must be at least 1024")
+        if self.idempotency_ttl_seconds < 1 or self.idempotency_lock_seconds < 1:
+            raise ConfigError("idempotency TTL and lock seconds must be at least 1")
+        return self

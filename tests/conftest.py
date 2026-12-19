@@ -1,10 +1,21 @@
 import copy
+import os
 import sys
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# The original suite drives the module-level `app` without credentials, so it runs in explicit local-dev mode
+# (production defaults are secure: auth enforced). Set before `app` is imported; assigned, not setdefault, so a
+# developer's own shell or .env can never leak into the tests. Hardening tests build their own apps with
+# create_app(Settings(...)) and do not depend on any of this.
+os.environ.update({"HERMES_ENV": "test", "HERMES_AUTH_MODE": "disabled", "HERMES_DB_PATH": ":memory:",
+                   "HERMES_RATE_LIMIT_PER_MINUTE": "0", "HERMES_RATE_LIMIT_WRITES_PER_MINUTE": "0"})
+for _name in ("HERMES_API_KEYS", "HERMES_API_KEYS_FILE", "HERMES_OPS_DB_PATH", "HERMES_REQUIRE_IDEMPOTENCY_KEY",
+              "HERMES_ENABLE_DOCS", "HERMES_MAX_BODY_BYTES"):
+    os.environ.pop(_name, None)
 
 from app import service
 from app.agent import Fact, ProposalDraft

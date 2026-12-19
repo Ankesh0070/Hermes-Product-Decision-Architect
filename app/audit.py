@@ -7,6 +7,7 @@ approval, which has no action to roll back and is recorded in its own transactio
 import json
 
 from .db import now
+from .hardening.context import current_request_id
 
 EVENTS = ("VERSION_CREATED", "DRAFT_APPROVED", "DRAFT_REJECTED", "PROPOSAL_APPROVED",
           "PROPOSAL_REJECTED", "APPROVAL_REFUSED", "REVIEW_CREATED", "REVIEW_APPROVED", "REVIEW_REJECTED")
@@ -20,20 +21,25 @@ def record(conn, event_type: str, product_id: int, actor: str, entity_type: str,
         reason = (detail or {}).get("reason")
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("APPROVAL_REFUSED needs a non-empty detail['reason']")
-    return conn.execute(
+    audit_id = conn.execute(
         """INSERT INTO audit_log(created_at, event_type, product_id, actor, entity_type, entity_id, version, detail_json)
            VALUES (?,?,?,?,?,?,?,?)""",
         (now(), event_type, product_id, actor, entity_type, entity_id, version,
          json.dumps(detail or {}, sort_keys=True)),
     ).lastrowid
+    request_id = current_request_id()          # None outside an API request (scripts, tests calling the service directly)
+    if request_id:                             # same transaction as the event: both land, or neither does
+        conn.execute("INSERT INTO audit_request(audit_id, request_id) VALUES (?,?)", (audit_id, request_id))
+    return audit_id
 
 
 def list_log(conn, product_id: int, event_type: str | None = None) -> list[dict]:
-    q, args = "SELECT * FROM audit_log WHERE product_id=?", [product_id]
+    q, args = ("SELECT a.*, r.request_id AS request_id FROM audit_log a "
+               "LEFT JOIN audit_request r ON r.audit_id = a.id WHERE a.product_id=?"), [product_id]
     if event_type:
-        q, args = q + " AND event_type=?", args + [event_type]
+        q, args = q + " AND a.event_type=?", args + [event_type]
     out = []
-    for r in conn.execute(q + " ORDER BY id", args):
+    for r in conn.execute(q + " ORDER BY a.id", args):
         d = dict(r)
         d["detail"] = json.loads(d.pop("detail_json"))
         out.append(d)

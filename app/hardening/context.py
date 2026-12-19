@@ -1,0 +1,62 @@
+"""Per-request context shared by the middleware, the audit log and the endpoints.
+
+Deliberately imports nothing from the rest of the app, so `audit.py` can read the request id
+without creating an import cycle. The context is a mutable object kept in a ContextVar:
+Starlette copies the context into worker threads, so sync endpoints see the same object.
+"""
+import contextvars
+import re
+import secrets
+import time
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9._-]{8,64}")
+
+
+def new_request_id() -> str:
+    return "req_" + secrets.token_hex(12)
+
+
+def sanitize_request_id(value: Optional[str]) -> str:
+    """Keep a caller-supplied correlation id only when it is short and made of safe characters.
+    Anything else is replaced, so a header can never inject newlines or markup into logs and audit rows."""
+    if value and _REQUEST_ID_RE.fullmatch(value):
+        return value
+    return new_request_id()
+
+
+@dataclass
+class RequestContext:
+    request_id: str
+    method: str
+    path: str
+    client_ip: str
+    started: float = field(default_factory=time.monotonic)
+    route: Optional[str] = None            # route template, e.g. /drafts/{draft_id}/approve
+    principal: Any = None                  # hardening.auth.Principal once known
+    status: Optional[int] = None
+    error_code: Optional[str] = None       # set by error_response(): drives the security event
+    event_detail: dict = field(default_factory=dict)
+    record_event: bool = True              # a layer sets False to suppress a duplicate/noisy event
+    idempotent_replay: bool = False
+
+
+_current: contextvars.ContextVar = contextvars.ContextVar("hermes_request_context", default=None)
+
+
+def current() -> Optional[RequestContext]:
+    return _current.get()
+
+
+def current_request_id() -> Optional[str]:
+    ctx = _current.get()
+    return ctx.request_id if ctx else None
+
+
+def activate(ctx: RequestContext):
+    return _current.set(ctx)
+
+
+def deactivate(token) -> None:
+    _current.reset(token)
