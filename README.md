@@ -97,3 +97,22 @@ One workflow for "new evidence arrived for an existing decision":
 The review path is pure code (no LLM). Windows: a *different* period is expected for new evidence, so only
 overlap, older-than-baseline and very different lengths warn; invalid dates block.
 
+## Decision Intelligence Layer
+
+Every review result now carries an `intelligence` block (`GET /reviews/{id}/intelligence`), frozen with the
+review. Pure code, advisory only: it never changes gates or approval rules.
+
+- **Findings + severity:** the contradiction engine's items plus confidence-interval checks (Wilson 95% CI vs the
+  decision's criterion) and a trend check, classified `CRITICAL > HIGH > MEDIUM > LOW > NONE`
+  (`UNASSESSED` for BLOCKED evidence). Caps: small sample -> at most MEDIUM, WARNING evidence -> at most HIGH.
+- **Trend:** Cochran-Armitage test over every usable measurement (decision baselines + non-blocked, non-rejected
+  reviews), needs >= 3 non-overlapping windows. `GET /products/{id}/trend`.
+- **Confidence (0-100, heuristic, capped at 95):** data quality x (sample size + signal clarity) +/- trend agreement,
+  with the components listed. It is not a probability.
+- **Executive recommendation:** `CONTINUE`, `MONITOR_CLOSELY`, `REVISE_DECISION`, `COLLECT_MORE_EVIDENCE`,
+  `FIX_EVIDENCE`, with urgency, a "Verdict:" headline and a rationale split into facts, calculations, assumptions,
+  caveats and drivers.
+- **Audit:** a compact snapshot of all of it is written into `REVIEW_CREATED`, `APPROVAL_REFUSED`,
+  `REVIEW_APPROVED` and `REVIEW_REJECTED`. `GET /products/{id}/audit-check` reconciles the log against versions,
+  reviews, drafts and proposals and lists anything missing.
+

@@ -90,3 +90,12 @@ version + review status + audit rows). Versions gain a nullable `review_id` (has
 `audit_log` lost its `event_type` CHECK (events are validated in `audit.record`); `db.connect` rebuilds older
 tables and keeps their rows.
 
+## Decision intelligence layer
+
+`app/intelligence.py` (pure functions) sits behind `review.start_review`: observations are collected from stored
+data, `assess()` builds findings, severity, trend, confidence and the executive recommendation, and the block is
+stored inside the review's frozen `result_json`. New statistics live in `calculations.py` (`wilson_interval`,
+`trend_test`). `audit.snapshot`-style summaries go into review audit rows and `audit.reconcile` cross-checks the log.
+Known gap: draft creation, draft evidence and the AI-proposal pipeline steps (submit / analyze / propose) are not
+audited yet; existing tests assert exact audit event lists, so closing that gap needs deliberate test updates.
+

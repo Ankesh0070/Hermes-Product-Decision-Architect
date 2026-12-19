@@ -14,7 +14,7 @@ Approvable only when the recommendation is NO_CHANGE or REVISE_RECOMMENDED.
 """
 import json
 
-from . import audit, config
+from . import audit, config, intelligence
 from .calculations import compute_change
 from .contradictions import detect_contradictions
 from .db import latest_version, now
@@ -99,6 +99,10 @@ def start_review(conn, product_id: int, submitted_by: str, ev: dict) -> dict:
     decision = dict(latest_version(conn, product_id))
     validation = validate_evidence(decision, {**ev, "source": ev.get("source", "")}, window_mode="successor")
     result = build_result(decision, ev, validation)
+    extra = ev if validation["status"] != BLOCKED else None            # BLOCKED evidence is not a usable data point
+    trend = intelligence.analyze_trend(intelligence.collect_observations(conn, product_id, extra))
+    result["intelligence"] = intelligence.assess(decision, {**ev, "source": str(ev.get("source") or "")},
+                                                 validation, result, trend)
     by = submitted_by.strip()
     with conn:
         rid = conn.execute(
@@ -113,7 +117,8 @@ def start_review(conn, product_id: int, submitted_by: str, ev: dict) -> dict:
         audit.record(conn, "REVIEW_CREATED", product_id, by, "review", rid, None,
                      {"base_version": decision["version"], "evidence_status": validation["status"],
                       "recommendation": result["recommendation"], "gate": result["gate"],
-                      "issue_codes": [i["code"] for i in validation["issues"]]})
+                      "issue_codes": [i["code"] for i in validation["issues"]],
+                      "intelligence": intelligence.snapshot(result["intelligence"])})
     return get_review(conn, rid)
 
 
@@ -150,7 +155,8 @@ def _refuse(conn, rv, approver, reason):
         audit.record(conn, "APPROVAL_REFUSED", rv["product_id"], approver.strip(), "review", rv["id"], None,
                      {"reason": reason, "evidence_status": rv["validation_status"],
                       "recommendation": rv["result"]["recommendation"],
-                      "issue_codes": [i["code"] for i in rv["issues"]]})
+                      "issue_codes": [i["code"] for i in rv["issues"]],
+                      "intelligence": intelligence.snapshot(rv["result"].get("intelligence"))})
 
 
 def approve_review(conn, review_id: int, approver: str, confirm: str,
@@ -204,7 +210,8 @@ def approve_review(conn, review_id: int, approver: str, confirm: str,
         audit.record(conn, "REVIEW_APPROVED", rv["product_id"], approver.strip(), "review", review_id, version,
                      {"evidence_status": rv["validation_status"], "recommendation": rec,
                       "warnings_acknowledged": rv["gate"] == "NEEDS_ACKNOWLEDGEMENT" and acknowledge_warnings,
-                      "revised": bool(revision)})
+                      "revised": bool(revision),
+                      "intelligence": intelligence.snapshot(rv["result"].get("intelligence"))})
     return {"product_id": rv["product_id"], "review_id": review_id, "new_version": version}
 
 
@@ -219,5 +226,21 @@ def reject_review(conn, review_id: int, reviewer: str, reason: str = "") -> dict
                      (reviewer.strip(), now(), review_id))
         audit.record(conn, "REVIEW_REJECTED", rv["product_id"], reviewer.strip(), "review", review_id, None,
                      {"base_version": rv["base_version"], "evidence_status": rv["validation_status"],
-                      "reason": reason.strip()})
+                      "reason": reason.strip(),
+                      "intelligence": intelligence.snapshot(rv["result"].get("intelligence"))})
     return get_review(conn, review_id)
+
+
+def get_intelligence(conn, review_id: int) -> dict:
+    """The intelligence block frozen into the review at creation time."""
+    intel = get_review(conn, review_id)["result"].get("intelligence")
+    if not intel:
+        raise NotFound("review has no intelligence block (created before the intelligence layer)")
+    return intel
+
+
+def product_trend(conn, product_id: int) -> dict:
+    """Trend over everything measured so far for this product (read-only, computed from stored data)."""
+    if not conn.execute("SELECT 1 FROM products WHERE id=?", (product_id,)).fetchone():
+        raise NotFound("product not found")
+    return intelligence.analyze_trend(intelligence.collect_observations(conn, product_id))
