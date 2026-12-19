@@ -17,7 +17,7 @@ HASH_FIELDS = [
 
 # Added later. Left out of the hash payload while empty, so versions written before these fields
 # existed keep the exact hash they were stored with.
-OPTIONAL_HASH_FIELDS = ["draft_evidence_ids_json", "change_summary"]
+OPTIONAL_HASH_FIELDS = ["draft_evidence_ids_json", "change_summary", "review_id"]
 
 
 def now() -> str:
@@ -34,15 +34,33 @@ def connect(path: str) -> sqlite3.Connection:
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """Databases created before the approval workflow lack two decision_versions columns."""
+    """Bring databases written by older versions of the schema up to date."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(decision_versions)")}
     for name, ddl in (
         ("draft_evidence_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
         ("change_summary", "TEXT NOT NULL DEFAULT ''"),
+        ("review_id", "INTEGER"),
     ):
         if name not in cols:
             conn.execute(f"ALTER TABLE decision_versions ADD COLUMN {name} {ddl}")
     conn.commit()
+    # audit_log used to carry a CHECK on event_type, which would reject the review events.
+    # SQLite cannot drop a CHECK in place: rebuild the table from schema.sql and copy the rows.
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='audit_log'").fetchone()
+    if row and "CHECK" in row[0]:
+        conn.executescript("""
+            DROP TRIGGER IF EXISTS audit_log_no_update;
+            DROP TRIGGER IF EXISTS audit_log_no_delete;
+            DROP INDEX IF EXISTS idx_audit_product;
+            ALTER TABLE audit_log RENAME TO audit_log_old;
+        """)
+        conn.executescript(SCHEMA)
+        conn.executescript("""
+            INSERT INTO audit_log(id, created_at, event_type, product_id, actor, entity_type, entity_id, version, detail_json)
+              SELECT id, created_at, event_type, product_id, actor, entity_type, entity_id, version, detail_json
+              FROM audit_log_old;
+            DROP TABLE audit_log_old;
+        """)
 
 
 def compute_hash(record: dict) -> str:

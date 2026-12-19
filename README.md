@@ -75,3 +75,25 @@ All of it is covered by the hash chain and frozen by triggers.
 (gate refusals). Rows are written in the same transaction as the action. The AI-proposal path keeps
 its own comparability guardrails; the evidence gate applies to human drafts.
 
+## Decision Review Orchestrator (new evidence -> reviewed, approved new version)
+
+One workflow for "new evidence arrived for an existing decision":
+
+1. `POST /products/{id}/reviews` submits the evidence. The engine validates it against the current approved
+   decision, compares it, calculates the change (two-proportion z-test) and detects contradictions.
+   The structured result is stored with the review. **No decision changes yet.**
+2. The review result carries `evidence_status` (VALID / WARNING / BLOCKED), `gate`, `calculation`,
+   `contradictions` and a `recommendation`: `NO_CHANGE`, `REVISE_RECOMMENDED`, `NEED_MORE_EVIDENCE`
+   or `FIX_EVIDENCE` (BLOCKED evidence is stored but not calculated).
+3. `POST /reviews/{id}/approve` routes through the gate: VALID allowed, WARNING needs
+   `acknowledge_warnings: true`, BLOCKED refused (409). Only `NO_CHANGE` / `REVISE_RECOMMENDED` are approvable.
+   `REVISE_RECOMMENDED` needs a `revision` (`verdict`, `decision_text`, `rationale`, optional `criteria`);
+   `NO_CHANGE` can be approved as-is to re-baseline on the new evidence. Needs the `APPROVE v{n}` phrase.
+4. Approval creates the next immutable version (`origin: REVIEW`, `review_id`, generated `change_summary`).
+   `POST /reviews/{id}/reject` closes a review without touching the decision.
+5. Every step is in the audit log: `REVIEW_CREATED`, `APPROVAL_REFUSED`, `REVIEW_APPROVED`, `REVIEW_REJECTED`,
+   `VERSION_CREATED`.
+
+The review path is pure code (no LLM). Windows: a *different* period is expected for new evidence, so only
+overlap, older-than-baseline and very different lengths warn; invalid dates block.
+

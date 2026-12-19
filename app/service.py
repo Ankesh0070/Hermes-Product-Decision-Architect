@@ -65,7 +65,7 @@ def create_product_with_decision(conn, name: str, decision: dict, approved_by: s
 
 
 def _insert_version(conn, product_id, version, d, evidence_ids, analysis_id, proposal_id, approved_by, prev_hash,
-                    change_summary="", draft_evidence_ids=()):
+                    change_summary="", draft_evidence_ids=(), review_id=None):
     rec = {
         "product_id": product_id, "version": version, "verdict": d["verdict"],
         "decision_text": d["decision_text"],
@@ -75,6 +75,7 @@ def _insert_version(conn, product_id, version, d, evidence_ids, analysis_id, pro
         "evidence_ids_json": json.dumps(sorted(evidence_ids)),
         "draft_evidence_ids_json": json.dumps(sorted(draft_evidence_ids)),
         "change_summary": change_summary,
+        "review_id": review_id,
         "analysis_id": analysis_id, "proposal_id": proposal_id,
         "approved_by": approved_by, "approved_at": now(), "prev_hash": prev_hash,
     }
@@ -83,7 +84,8 @@ def _insert_version(conn, product_id, version, d, evidence_ids, analysis_id, pro
     conn.execute(f"INSERT INTO decision_versions({cols}) VALUES ({','.join('?' * len(rec))})", list(rec.values()))
     audit.record(conn, "VERSION_CREATED", product_id, approved_by, "decision_version", None, version,
                  {"change_summary": change_summary, "evidence_ids": sorted(evidence_ids),
-                  "draft_evidence_ids": sorted(draft_evidence_ids), "content_hash": rec["content_hash"]})
+                  "draft_evidence_ids": sorted(draft_evidence_ids), "review_id": review_id,
+                  "content_hash": rec["content_hash"]})
     return rec
 
 

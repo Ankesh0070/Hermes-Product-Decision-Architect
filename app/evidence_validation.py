@@ -35,9 +35,16 @@ def _parse_window(w: dict):
     return (s, e) if s <= e else None
 
 
-def validate_evidence(draft: dict, ev: dict) -> dict:
+WINDOW_TOLERANCE = 0.20   # same tolerance validation.py uses for window length
+
+
+def validate_evidence(draft: dict, ev: dict, window_mode: str = "match") -> dict:
     """draft needs the METRIC_FIELDS; ev needs those plus numerator, denominator, source.
-    Returns {status, issues[]}."""
+    Returns {status, issues[]}.
+
+    window_mode "match":     evidence must cover the reference window (evidence supporting a draft).
+    window_mode "successor": evidence is a NEW period measured against an approved decision, so a
+                             different window is expected; only unusable windows are flagged."""
     issues = []
 
     if not str(ev.get("source") or "").strip():
@@ -67,6 +74,8 @@ def validate_evidence(draft: dict, ev: dict) -> dict:
     if ew is None:
         issues.append(_issue("WINDOW_INVALID", BLOCKING,
                              "Evidence ki time window galat hai (ISO YYYY-MM-DD, start <= end chahiye)."))
+    elif dw is not None and window_mode == "successor":
+        issues.extend(_successor_window_issues(dw, ew))
     elif dw is not None and ew != dw:
         expected, actual = f"{dw[0]}..{dw[1]}", f"{ew[0]}..{ew[1]}"
         if ew[1] < dw[0] or ew[0] > dw[1]:
@@ -85,6 +94,22 @@ def validate_evidence(draft: dict, ev: dict) -> dict:
     else:
         status = VALID
     return {"status": status, "issues": issues}
+
+
+def _successor_window_issues(dw, ew) -> list:
+    out = []
+    b_days, e_days = (dw[1] - dw[0]).days + 1, (ew[1] - ew[0]).days + 1
+    if ew[0] <= dw[1] and ew[1] >= dw[0]:
+        out.append(_issue("WINDOWS_OVERLAP", WARNING,
+                          "Evidence ki window baseline se overlap karti hai: samples independent nahi, z-test bharosemand nahi."))
+    elif ew[1] < dw[0]:
+        out.append(_issue("WINDOW_BEFORE_BASELINE", WARNING,
+                          "Evidence baseline se purane period ki hai, 'naya' evidence nahi."))
+    if abs(b_days - e_days) / b_days > WINDOW_TOLERANCE:
+        out.append(_issue("WINDOW_LENGTH_DIFFERS", WARNING,
+                          f"Window length alag hai: baseline {b_days} din, evidence {e_days} din.",
+                          baseline=b_days, evidence=e_days))
+    return out
 
 
 # ---------- persistence ----------

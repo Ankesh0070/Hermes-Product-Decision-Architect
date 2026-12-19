@@ -9,7 +9,7 @@ import json
 from .db import now
 
 EVENTS = ("VERSION_CREATED", "DRAFT_APPROVED", "DRAFT_REJECTED", "PROPOSAL_APPROVED",
-          "PROPOSAL_REJECTED", "APPROVAL_REFUSED")
+          "PROPOSAL_REJECTED", "APPROVAL_REFUSED", "REVIEW_CREATED", "REVIEW_APPROVED", "REVIEW_REJECTED")
 
 
 def record(conn, event_type: str, product_id: int, actor: str, entity_type: str,
