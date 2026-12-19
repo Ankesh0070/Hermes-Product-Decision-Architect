@@ -110,3 +110,55 @@ WHEN OLD.status <> 'PENDING'
 BEGIN SELECT RAISE(ABORT, 'proposal content is frozen; status can leave PENDING once'); END;
 CREATE TRIGGER IF NOT EXISTS proposals_no_delete BEFORE DELETE ON proposals
 BEGIN SELECT RAISE(ABORT, 'proposals cannot be deleted'); END;
+
+-- ---------- Decision engine: human-authored revisions awaiting approval ----------
+-- A draft never changes decision_versions by itself. Approval creates the next version
+-- and records it in approved_version. Draft content is frozen; status leaves PENDING once.
+CREATE TABLE IF NOT EXISTS decision_drafts (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id           INTEGER NOT NULL REFERENCES products(id),
+    base_version         INTEGER NOT NULL,   -- version this draft was written against
+    verdict              TEXT NOT NULL CHECK (verdict IN ('GO','NO_GO','HOLD','KEEP','REVISED','REVERSED')),
+    decision_text        TEXT NOT NULL,
+    rationale            TEXT NOT NULL,      -- why the author wants this revision
+    metric_name          TEXT NOT NULL,
+    definition           TEXT NOT NULL,
+    numerator_def        TEXT NOT NULL,
+    denominator_def      TEXT NOT NULL,
+    cohort               TEXT NOT NULL,
+    window_start         TEXT NOT NULL,
+    window_end           TEXT NOT NULL,
+    baseline_numerator   INTEGER NOT NULL CHECK (baseline_numerator >= 0),
+    baseline_denominator INTEGER NOT NULL CHECK (baseline_denominator > 0),
+    criteria_json        TEXT,
+    author               TEXT NOT NULL,
+    status               TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','APPROVED','REJECTED')),
+    created_at           TEXT NOT NULL,
+    decided_by           TEXT,
+    decided_at           TEXT,
+    approved_version     INTEGER,
+    CHECK (baseline_numerator <= baseline_denominator)
+);
+
+CREATE TRIGGER IF NOT EXISTS decision_drafts_guard_update BEFORE UPDATE ON decision_drafts
+WHEN OLD.status <> 'PENDING'
+  OR NEW.status = 'PENDING'
+  OR NEW.product_id <> OLD.product_id
+  OR NEW.base_version <> OLD.base_version
+  OR NEW.verdict <> OLD.verdict
+  OR NEW.decision_text <> OLD.decision_text
+  OR NEW.rationale <> OLD.rationale
+  OR NEW.metric_name <> OLD.metric_name
+  OR NEW.definition <> OLD.definition
+  OR NEW.numerator_def <> OLD.numerator_def
+  OR NEW.denominator_def <> OLD.denominator_def
+  OR NEW.cohort <> OLD.cohort
+  OR NEW.window_start <> OLD.window_start
+  OR NEW.window_end <> OLD.window_end
+  OR NEW.baseline_numerator <> OLD.baseline_numerator
+  OR NEW.baseline_denominator <> OLD.baseline_denominator
+  OR COALESCE(NEW.criteria_json,'') <> COALESCE(OLD.criteria_json,'')
+  OR NEW.author <> OLD.author
+BEGIN SELECT RAISE(ABORT, 'draft content is frozen; status can leave PENDING once'); END;
+CREATE TRIGGER IF NOT EXISTS decision_drafts_no_delete BEFORE DELETE ON decision_drafts
+BEGIN SELECT RAISE(ABORT, 'drafts cannot be deleted'); END;

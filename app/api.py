@@ -4,6 +4,7 @@ from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from . import config, service
+from . import decision_engine as engine
 from .agent import make_claude_proposer
 from .db import connect, verify_chain
 
@@ -129,3 +130,65 @@ def approve(proposal_id: int, body: ApproveIn, conn=Depends(get_conn)):
 @app.post("/proposals/{proposal_id}/reject")
 def reject(proposal_id: int, body: RejectIn, conn=Depends(get_conn)):
     return _call(service.reject, conn, proposal_id, body.reviewer)
+
+
+# ---------- decision engine: read, draft, version ----------
+class DraftIn(MetricSpec):
+    author: str = Field(min_length=1)
+    verdict: Literal["GO", "NO_GO", "HOLD", "KEEP", "REVISED", "REVERSED"]
+    decision_text: str = Field(min_length=1)
+    rationale: str = Field(min_length=1)
+    baseline_numerator: int = Field(ge=0)
+    baseline_denominator: int = Field(gt=0)
+    criteria: Optional[Criteria] = None
+
+
+@app.get("/products")
+def list_products(conn=Depends(get_conn)):
+    return {"products": engine.list_products(conn)}
+
+
+@app.get("/products/{product_id}")
+def get_product(product_id: int, conn=Depends(get_conn)):
+    return _call(engine.get_product, conn, product_id)
+
+
+@app.get("/products/{product_id}/decision")
+def current_decision(product_id: int, conn=Depends(get_conn)):
+    return _call(engine.get_decision, conn, product_id)
+
+
+@app.get("/products/{product_id}/decisions/{version}")
+def decision_version(product_id: int, version: int, conn=Depends(get_conn)):
+    return _call(engine.get_decision, conn, product_id, version)
+
+
+@app.get("/products/{product_id}/diff")
+def diff(product_id: int, from_version: int, to_version: int, conn=Depends(get_conn)):
+    return _call(engine.diff_versions, conn, product_id, from_version, to_version)
+
+
+@app.post("/products/{product_id}/drafts")
+def create_draft(product_id: int, body: DraftIn, conn=Depends(get_conn)):
+    d = body.model_dump()
+    return _call(engine.create_draft, conn, product_id, d.pop("author"), d)
+
+
+@app.get("/products/{product_id}/drafts")
+def list_drafts(product_id: int, status: Optional[Literal["PENDING", "APPROVED", "REJECTED"]] = None, conn=Depends(get_conn)):
+    return {"drafts": engine.list_drafts(conn, product_id, status)}
+
+
+@app.get("/drafts/{draft_id}")
+def get_draft(draft_id: int, conn=Depends(get_conn)):
+    return _call(engine.get_draft, conn, draft_id)
+
+
+@app.post("/drafts/{draft_id}/approve")
+def approve_draft(draft_id: int, body: ApproveIn, conn=Depends(get_conn)):
+    return _call(engine.approve_draft, conn, draft_id, body.approver, body.confirm)
+
+
+@app.post("/drafts/{draft_id}/reject")
+def reject_draft(draft_id: int, body: RejectIn, conn=Depends(get_conn)):
+    return _call(engine.reject_draft, conn, draft_id, body.reviewer)
