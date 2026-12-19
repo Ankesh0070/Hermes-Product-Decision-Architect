@@ -16,6 +16,10 @@ def record(conn, event_type: str, product_id: int, actor: str, entity_type: str,
            entity_id: int | None, version: int | None = None, detail: dict | None = None) -> int:
     if event_type not in EVENTS:
         raise ValueError(f"unknown audit event {event_type}")
+    if event_type == "APPROVAL_REFUSED":      # a refusal without its reason is useless as an audit record
+        reason = (detail or {}).get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("APPROVAL_REFUSED needs a non-empty detail['reason']")
     return conn.execute(
         """INSERT INTO audit_log(created_at, event_type, product_id, actor, entity_type, entity_id, version, detail_json)
            VALUES (?,?,?,?,?,?,?,?)""",
