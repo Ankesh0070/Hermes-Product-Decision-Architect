@@ -79,3 +79,14 @@ written before this change still verify. `db.connect` adds the columns to older 
 Audit rows share the action's transaction (`audit.record` never commits); only a refused approval is
 logged in its own transaction, since there is nothing to roll back.
 
+## Decision review orchestrator
+
+`app/review.py` ties the pieces together without adding new maths: `evidence_validation.validate_evidence`
+(window mode `successor`), `calculations.compute_change`, `contradictions.detect_contradictions`, the same
+VALID / WARNING / BLOCKED gate as draft approval, `service._insert_version` and `audit`. Reviews live in
+`decision_reviews` (content frozen by trigger, status leaves PENDING once). `build_result` is a pure function;
+`start_review` stores it, `approve_review` is the only writer of a version on this path (one transaction:
+version + review status + audit rows). Versions gain a nullable `review_id` (hash-covered when set).
+`audit_log` lost its `event_type` CHECK (events are validated in `audit.record`); `db.connect` rebuilds older
+tables and keeps their rows.
+

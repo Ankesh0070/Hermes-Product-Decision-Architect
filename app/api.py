@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 
 from . import config, service
 from . import audit
+from . import review as orchestrator
 from . import decision_engine as engine
 from . import evidence_validation as evval
 from .agent import make_claude_proposer
@@ -236,8 +237,63 @@ def get_draft_evidence(evidence_id: int, conn=Depends(get_conn)):
 @app.get("/products/{product_id}/audit-log")
 def audit_log(product_id: int,
               event_type: Optional[Literal["VERSION_CREATED", "DRAFT_APPROVED", "DRAFT_REJECTED", "PROPOSAL_APPROVED",
-                                           "PROPOSAL_REJECTED", "APPROVAL_REFUSED"]] = None,
+                                           "PROPOSAL_REJECTED", "APPROVAL_REFUSED", "REVIEW_CREATED", "REVIEW_APPROVED",
+                                           "REVIEW_REJECTED"]] = None,
               conn=Depends(get_conn)):
     _call(engine.get_product, conn, product_id)
     return {"product_id": product_id, "events": audit.list_log(conn, product_id, event_type)}
 
+
+# ---------- decision review orchestrator ----------
+class ReviewIn(MetricSpec):
+    """Source, counts and dates are plain values on purpose: bad input is recorded as BLOCKED, not a 422."""
+    submitted_by: str = Field(min_length=1)
+    numerator: int
+    denominator: int
+    source: str = ""
+    notes: str = ""
+
+
+class RevisionIn(BaseModel):
+    verdict: Literal["GO", "NO_GO", "HOLD", "KEEP", "REVISED", "REVERSED"]
+    decision_text: str = ""
+    rationale: str = ""
+    criteria: Optional[Criteria] = None
+
+
+class ReviewApproveIn(ApproveIn):
+    acknowledge_warnings: bool = False
+    revision: Optional[RevisionIn] = None
+
+
+class ReviewRejectIn(RejectIn):
+    reason: str = ""
+
+
+@app.post("/products/{product_id}/reviews", status_code=201)
+def start_review(product_id: int, body: ReviewIn, conn=Depends(get_conn)):
+    d = body.model_dump()
+    return _call(orchestrator.start_review, conn, product_id, d.pop("submitted_by"), d)
+
+
+@app.get("/products/{product_id}/reviews")
+def list_reviews(product_id: int, status: Optional[Literal["PENDING", "APPROVED", "REJECTED"]] = None,
+                 conn=Depends(get_conn)):
+    return {"reviews": _call(orchestrator.list_reviews, conn, product_id, status)}
+
+
+@app.get("/reviews/{review_id}")
+def get_review(review_id: int, conn=Depends(get_conn)):
+    return _call(orchestrator.get_review, conn, review_id)
+
+
+@app.post("/reviews/{review_id}/approve")
+def approve_review(review_id: int, body: ReviewApproveIn, conn=Depends(get_conn)):
+    revision = body.revision.model_dump(exclude_unset=True) if body.revision else None
+    return _call(orchestrator.approve_review, conn, review_id, body.approver, body.confirm,
+                 body.acknowledge_warnings, revision)
+
+
+@app.post("/reviews/{review_id}/reject")
+def reject_review(review_id: int, body: ReviewRejectIn, conn=Depends(get_conn)):
+    return _call(orchestrator.reject_review, conn, review_id, body.reviewer, body.reason)

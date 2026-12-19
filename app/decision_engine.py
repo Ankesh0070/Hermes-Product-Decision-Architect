@@ -24,6 +24,8 @@ DIFF_FIELDS = ["verdict", "decision_text", *METRIC_FIELDS, "baseline_numerator",
 def _origin(conn, row) -> str:
     if row["proposal_id"] is not None:
         return "AI_PROPOSAL"
+    if row["review_id"] is not None:
+        return "REVIEW"
     if conn.execute("SELECT 1 FROM decision_drafts WHERE product_id=? AND approved_version=?",
                     (row["product_id"], row["version"])).fetchone():
         return "HUMAN_DRAFT"
