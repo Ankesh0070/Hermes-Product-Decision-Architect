@@ -1,0 +1,48 @@
+# Architecture
+
+```
+ Streamlit UI  ──HTTP──>  FastAPI (app/api.py)
+                              │
+                         app/service.py   (workflow, the only place that writes)
+        ┌──────────┬──────────┼───────────────┬───────────────┐
+ validation.py  calculations.py  contradictions.py   agent.py (Claude)   db.py (SQLite)
+   (code)          (code)           (code)           (LLM, structured)    (+ triggers)
+```
+
+## Layers
+| Module | Responsibility | Uses LLM? |
+|---|---|---|
+| `validation.py` | Compare evidence vs decision baseline: metric name/definition, numerator & denominator definition, cohort, window. Output: `COMPARABLE` / `PARTIAL` / `NOT_COMPARABLE` + issues | No |
+| `calculations.py` | rates, absolute change (pp), relative change, 95% CI, two-proportion z-test | No |
+| `contradictions.py` | Check evidence vs decision criteria (e.g. "ship if conversion >= 12%") and vs decision verdict | No |
+| `agent.py` | Claude turns the analysis into a proposal (Hinglish). Structured output, no tools, no web | Yes |
+| `service.py` | Orchestrates the flow; enforces guardrails; sole writer | No |
+| `db.py` | Connection, schema, hash chain helpers | No |
+
+## Flow
+1. `POST /products/{id}/evidence` stores evidence (raw facts, as given).
+2. `POST /evidence/{id}/analyze` -> validation + calculation + contradictions -> `analyses` row (deterministic, reproducible).
+3. `POST /analyses/{id}/propose` -> Claude -> post-checks (guardrails) -> `proposals` row, status `PENDING`.
+4. `POST /proposals/{id}/approve` {approver, confirm: "APPROVE v{N}"} -> inserts `decision_versions` N+1.
+   `POST /proposals/{id}/reject` marks proposal `REJECTED`. Nothing else changes.
+
+## Guardrails (code, after the LLM)
+- Comparability `NOT_COMPARABLE` -> action forced to `NEED_MORE_EVIDENCE`.
+- Sample too small (either arm n < MIN_N) -> forced to `NEED_MORE_EVIDENCE`.
+- `evidence_ids_cited` must be a subset of the evidence in the analysis, else proposal rejected.
+- Proposal stores `base_version`; approve fails with 409 if the latest version moved.
+- Claude's text is shown next to the engine's numbers; the engine numbers are the source of truth.
+
+## Immutability
+- `decision_versions`, `evidence`, `analyses`: triggers `RAISE(ABORT)` on UPDATE and DELETE.
+- Only `proposals.status` can change (PENDING -> APPROVED/REJECTED, once; trigger enforces).
+- Each version stores `content_hash = sha256(canonical json + prev_hash)`; `verify_chain()` recomputes.
+
+## Facts / assumptions / calculations
+Every proposal has three separate lists:
+- **facts**: copied from stored evidence/decision (with evidence id),
+- **calculations**: copied from the engine output,
+- **assumptions**: anything not proven by data; labelled, never mixed with facts.
+
+## Config
+`.env`: `ANTHROPIC_API_KEY` (or `ant auth login`), `HERMES_MODEL`, `HERMES_DB_PATH`, `HERMES_MIN_N`.
