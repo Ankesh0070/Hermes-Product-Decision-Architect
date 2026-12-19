@@ -53,6 +53,25 @@ Evidence can be attached to a PENDING decision draft: `POST /drafts/{id}/evidenc
 | `WARNING` | usable, human should look (e.g. `TIME_WINDOW_PARTIAL`) |
 | `BLOCKED` | not usable: `MISSING_SOURCE`, `DENOMINATOR_MISMATCH`, `COHORT_MISMATCH`, `METRIC_DEFINITION_MISMATCH`, `TIME_WINDOW_MISMATCH` (no overlap), `WINDOW_INVALID`, `INVALID_COUNTS` |
 
-Blocked evidence is still stored (flagged), never dropped. Records are append-only. Validation does not
-yet gate draft approval.
+Blocked evidence is still stored (flagged), never dropped. Records are append-only.
+
+## Approval workflow, versions and audit log
+
+Draft approval is gated by the worst status of the evidence attached to the draft
+(`GET /drafts/{id}/gate` previews it):
+
+| Evidence | Gate | Approval |
+|---|---|---|
+| none, or all `VALID` | `ALLOW` | normal (`APPROVE v{n}` phrase) |
+| any `WARNING` | `NEEDS_ACKNOWLEDGEMENT` | only with `"acknowledge_warnings": true` (else 422) |
+| any `BLOCKED` | `BLOCKED` | refused (409), no override. Reject and write a new draft with correct evidence |
+
+Each approved version stores approver, timestamp, evidence ids (`draft_evidence_ids`) and an
+engine-generated `change_summary` (what changed vs the previous version, plus the draft's reason).
+All of it is covered by the hash chain and frozen by triggers.
+
+`audit_log` (append-only, `GET /products/{id}/audit-log?event_type=`) records `VERSION_CREATED`,
+`DRAFT_APPROVED`, `DRAFT_REJECTED`, `PROPOSAL_APPROVED`, `PROPOSAL_REJECTED` and `APPROVAL_REFUSED`
+(gate refusals). Rows are written in the same transaction as the action. The AI-proposal path keeps
+its own comparability guardrails; the evidence gate applies to human drafts.
 

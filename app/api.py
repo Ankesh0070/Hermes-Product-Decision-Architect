@@ -4,6 +4,7 @@ from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from . import config, service
+from . import audit
 from . import decision_engine as engine
 from . import evidence_validation as evval
 from .agent import make_claude_proposer
@@ -76,6 +77,10 @@ class DraftEvidenceIn(MetricSpec):
 class ApproveIn(BaseModel):
     approver: str
     confirm: str   # must be exactly "APPROVE v<next version>"
+
+
+class DraftApproveIn(ApproveIn):
+    acknowledge_warnings: bool = False   # required when the draft's evidence has WARNINGs
 
 
 class RejectIn(BaseModel):
@@ -195,8 +200,15 @@ def get_draft(draft_id: int, conn=Depends(get_conn)):
 
 
 @app.post("/drafts/{draft_id}/approve")
-def approve_draft(draft_id: int, body: ApproveIn, conn=Depends(get_conn)):
-    return _call(engine.approve_draft, conn, draft_id, body.approver, body.confirm)
+def approve_draft(draft_id: int, body: DraftApproveIn, conn=Depends(get_conn)):
+    return _call(engine.approve_draft, conn, draft_id, body.approver, body.confirm, body.acknowledge_warnings)
+
+
+@app.get("/drafts/{draft_id}/gate")
+def draft_gate(draft_id: int, conn=Depends(get_conn)):
+    """Preview: would approval be allowed, needs acknowledgement, or be blocked?"""
+    _call(engine.get_draft, conn, draft_id)
+    return _call(engine.approval_gate, conn, draft_id)
 
 
 @app.post("/drafts/{draft_id}/reject")
@@ -218,3 +230,14 @@ def list_draft_evidence(draft_id: int, conn=Depends(get_conn)):
 @app.get("/draft-evidence/{evidence_id}")
 def get_draft_evidence(evidence_id: int, conn=Depends(get_conn)):
     return _call(evval.get_evidence, conn, evidence_id)
+
+
+# ---------- audit log ----------
+@app.get("/products/{product_id}/audit-log")
+def audit_log(product_id: int,
+              event_type: Optional[Literal["VERSION_CREATED", "DRAFT_APPROVED", "DRAFT_REJECTED", "PROPOSAL_APPROVED",
+                                           "PROPOSAL_REJECTED", "APPROVAL_REFUSED"]] = None,
+              conn=Depends(get_conn)):
+    _call(engine.get_product, conn, product_id)
+    return {"product_id": product_id, "events": audit.list_log(conn, product_id, event_type)}
+

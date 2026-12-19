@@ -2,7 +2,7 @@
 import json
 import sqlite3
 
-from . import config
+from . import audit, config
 from .agent import ProposalDraft, build_context
 from .calculations import compute_change
 from .contradictions import detect_contradictions
@@ -17,9 +17,40 @@ class NotFound(Exception): ...
 class Conflict(Exception): ...            # base version moved / proposal already decided
 class InvalidApproval(Exception): ...     # wrong confirm phrase, missing approver, not approvable
 class ProposalRejected(Exception): ...    # LLM output failed a guardrail (e.g. invented evidence id)
+class EvidenceBlocked(Conflict): ...      # draft has BLOCKED evidence: approval refused (409)
+class WarningsNotAcknowledged(InvalidApproval): ...   # WARNING evidence needs explicit acknowledgement (422)
 
 
 # ---------- products & decisions ----------
+def _rate(n, d) -> str:
+    return f"{n / d:.1%} ({n}/{d})"
+
+
+def describe_change(prev, new: dict, reason: str = "") -> str:
+    """Plain-text summary of what a new version changes. Generated from the data, never by the LLM."""
+    if prev is None:
+        text = f"Initial decision: {new['verdict']}, baseline {_rate(new['baseline_numerator'], new['baseline_denominator'])}"
+    else:
+        parts = []
+        if prev["verdict"] != new["verdict"]:
+            parts.append(f"verdict {prev['verdict']} -> {new['verdict']}")
+        if prev["decision_text"] != new["decision_text"]:
+            parts.append("decision text updated")
+        if (prev["baseline_numerator"], prev["baseline_denominator"]) != (new["baseline_numerator"], new["baseline_denominator"]):
+            parts.append(f"baseline {_rate(prev['baseline_numerator'], prev['baseline_denominator'])}"
+                         f" -> {_rate(new['baseline_numerator'], new['baseline_denominator'])}")
+        if (prev["window_start"], prev["window_end"]) != (new["window_start"], new["window_end"]):
+            parts.append(f"window {prev['window_start']}..{prev['window_end']} -> {new['window_start']}..{new['window_end']}")
+        defs = [f for f in METRIC_FIELDS[:5] if prev[f] != new[f]]
+        if defs:
+            parts.append("metric definition changed: " + ", ".join(defs))
+        old_c = json.loads(prev["criteria_json"]) if prev["criteria_json"] else None
+        if old_c != (new.get("criteria") or None):
+            parts.append(f"criteria {old_c} -> {new.get('criteria')}")
+        text = "; ".join(parts) or "no field changes"
+    return text + (f". Reason: {reason.strip()}" if reason.strip() else "")
+
+
 def create_product_with_decision(conn, name: str, decision: dict, approved_by: str) -> dict:
     """Bootstrap version 1. A human states the initial decision; it is stored as approved by them."""
     if not approved_by.strip():
@@ -28,11 +59,13 @@ def create_product_with_decision(conn, name: str, decision: dict, approved_by: s
         raise InvalidApproval(f"verdict must be one of {sorted(VERDICTS)}")
     with conn:
         pid = conn.execute("INSERT INTO products(name, created_at) VALUES (?,?)", (name, now())).lastrowid
-        _insert_version(conn, pid, 1, decision, [], None, None, approved_by, prev_hash="")
+        _insert_version(conn, pid, 1, decision, [], None, None, approved_by, prev_hash="",
+                        change_summary=describe_change(None, decision))
     return {"product_id": pid, "version": 1}
 
 
-def _insert_version(conn, product_id, version, d, evidence_ids, analysis_id, proposal_id, approved_by, prev_hash):
+def _insert_version(conn, product_id, version, d, evidence_ids, analysis_id, proposal_id, approved_by, prev_hash,
+                    change_summary="", draft_evidence_ids=()):
     rec = {
         "product_id": product_id, "version": version, "verdict": d["verdict"],
         "decision_text": d["decision_text"],
@@ -40,12 +73,17 @@ def _insert_version(conn, product_id, version, d, evidence_ids, analysis_id, pro
         "baseline_numerator": d["baseline_numerator"], "baseline_denominator": d["baseline_denominator"],
         "criteria_json": json.dumps(d["criteria"], sort_keys=True) if d.get("criteria") else None,
         "evidence_ids_json": json.dumps(sorted(evidence_ids)),
+        "draft_evidence_ids_json": json.dumps(sorted(draft_evidence_ids)),
+        "change_summary": change_summary,
         "analysis_id": analysis_id, "proposal_id": proposal_id,
         "approved_by": approved_by, "approved_at": now(), "prev_hash": prev_hash,
     }
     rec["content_hash"] = compute_hash(rec)
     cols = ",".join(rec)
     conn.execute(f"INSERT INTO decision_versions({cols}) VALUES ({','.join('?' * len(rec))})", list(rec.values()))
+    audit.record(conn, "VERSION_CREATED", product_id, approved_by, "decision_version", None, version,
+                 {"change_summary": change_summary, "evidence_ids": sorted(evidence_ids),
+                  "draft_evidence_ids": sorted(draft_evidence_ids), "content_hash": rec["content_hash"]})
     return rec
 
 
@@ -216,9 +254,12 @@ def approve(conn, proposal_id: int, approver: str, confirm: str) -> dict:
     evidence_ids = json.loads(latest["evidence_ids_json"]) + [ev["id"]]
     with conn:   # one transaction: new version + proposal status, or nothing
         _insert_version(conn, p["product_id"], latest["version"] + 1, new, evidence_ids,
-                        p["analysis_id"], proposal_id, approver.strip(), prev_hash=latest["content_hash"])
+                        p["analysis_id"], proposal_id, approver.strip(), prev_hash=latest["content_hash"],
+                        change_summary=describe_change(latest, new, prop["rationale"]))
         conn.execute("UPDATE proposals SET status='APPROVED', decided_by=?, decided_at=? WHERE id=?",
                      (approver.strip(), now(), proposal_id))
+        audit.record(conn, "PROPOSAL_APPROVED", p["product_id"], approver.strip(), "proposal", proposal_id,
+                     latest["version"] + 1, {"action": p["action"], "evidence_id": ev["id"]})
     return {"product_id": p["product_id"], "new_version": latest["version"] + 1}
 
 
@@ -231,6 +272,8 @@ def reject(conn, proposal_id: int, reviewer: str) -> dict:
     with conn:
         conn.execute("UPDATE proposals SET status='REJECTED', decided_by=?, decided_at=? WHERE id=?",
                      (reviewer.strip(), now(), proposal_id))
+        audit.record(conn, "PROPOSAL_REJECTED", p["product_id"], reviewer.strip(), "proposal", proposal_id,
+                     None, {"action": p["action"]})
     return get_proposal(conn, proposal_id)
 
 
