@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 
 from . import config, service
 from . import decision_engine as engine
+from . import evidence_validation as evval
 from .agent import make_claude_proposer
 from .db import connect, verify_chain
 
@@ -60,6 +61,15 @@ class EvidenceIn(MetricSpec):
     numerator: int = Field(ge=0)
     denominator: int = Field(gt=0)
     source: str = Field(min_length=1)
+    notes: str = ""
+
+
+class DraftEvidenceIn(MetricSpec):
+    """Source may be empty on purpose: the engine records it as BLOCKED (MISSING_SOURCE) instead of a 422.
+    Counts and dates are plain values for the same reason."""
+    numerator: int
+    denominator: int
+    source: str = ""
     notes: str = ""
 
 
@@ -192,3 +202,19 @@ def approve_draft(draft_id: int, body: ApproveIn, conn=Depends(get_conn)):
 @app.post("/drafts/{draft_id}/reject")
 def reject_draft(draft_id: int, body: RejectIn, conn=Depends(get_conn)):
     return _call(engine.reject_draft, conn, draft_id, body.reviewer)
+
+
+# ---------- evidence validation (linked to a draft) ----------
+@app.post("/drafts/{draft_id}/evidence", status_code=201)
+def add_draft_evidence(draft_id: int, body: DraftEvidenceIn, conn=Depends(get_conn)):
+    return _call(evval.add_evidence, conn, draft_id, body.model_dump())
+
+
+@app.get("/drafts/{draft_id}/evidence")
+def list_draft_evidence(draft_id: int, conn=Depends(get_conn)):
+    return _call(evval.list_evidence, conn, draft_id)
+
+
+@app.get("/draft-evidence/{evidence_id}")
+def get_draft_evidence(evidence_id: int, conn=Depends(get_conn)):
+    return _call(evval.get_evidence, conn, evidence_id)

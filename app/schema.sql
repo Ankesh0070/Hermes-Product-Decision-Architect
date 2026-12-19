@@ -162,3 +162,33 @@ WHEN OLD.status <> 'PENDING'
 BEGIN SELECT RAISE(ABORT, 'draft content is frozen; status can leave PENDING once'); END;
 CREATE TRIGGER IF NOT EXISTS decision_drafts_no_delete BEFORE DELETE ON decision_drafts
 BEGIN SELECT RAISE(ABORT, 'drafts cannot be deleted'); END;
+
+-- Evidence attached to a decision DRAFT, with the validation result computed at submit time.
+-- Blocked evidence is still recorded (audit trail); it is flagged, never silently dropped.
+-- No CHECK on counts/dates on purpose: bad input must be storable so it can be marked BLOCKED.
+-- Append-only: a record is never edited; submit corrected evidence as a new record.
+CREATE TABLE IF NOT EXISTS draft_evidence (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    draft_id          INTEGER NOT NULL REFERENCES decision_drafts(id),
+    product_id        INTEGER NOT NULL REFERENCES products(id),
+    source            TEXT NOT NULL,        -- may be '' (then MISSING_SOURCE -> BLOCKED)
+    metric_name       TEXT NOT NULL,
+    definition        TEXT NOT NULL,
+    numerator_def     TEXT NOT NULL,
+    denominator_def   TEXT NOT NULL,
+    cohort            TEXT NOT NULL,
+    window_start      TEXT NOT NULL,
+    window_end        TEXT NOT NULL,
+    numerator         INTEGER NOT NULL,
+    denominator       INTEGER NOT NULL,
+    notes             TEXT NOT NULL DEFAULT '',
+    validation_status TEXT NOT NULL CHECK (validation_status IN ('VALID','WARNING','BLOCKED')),
+    issues_json       TEXT NOT NULL,
+    created_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_draft_evidence_draft ON draft_evidence(draft_id);
+
+CREATE TRIGGER IF NOT EXISTS draft_evidence_no_update BEFORE UPDATE ON draft_evidence
+BEGIN SELECT RAISE(ABORT, 'draft evidence is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS draft_evidence_no_delete BEFORE DELETE ON draft_evidence
+BEGIN SELECT RAISE(ABORT, 'draft evidence is immutable'); END;

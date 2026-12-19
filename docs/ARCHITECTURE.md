@@ -60,3 +60,12 @@ Draft content is frozen by trigger; status leaves `PENDING` once (APPROVED + `ap
 Each version reports an `origin`: `BOOTSTRAP` (v1), `HUMAN_DRAFT`, or `AI_PROPOSAL`.
 Reads: `GET /products`, `/products/{id}`, `/products/{id}/decision`, `/products/{id}/decisions/{version}`,
 `/products/{id}/diff?from_version=&to_version=`, `/products/{id}/drafts`, `/drafts/{id}`.
+
+## Evidence validation engine
+
+`app/evidence_validation.py` (pure code, no LLM). Evidence rows live in `draft_evidence`, linked to a
+`decision_drafts` row. `validate_evidence(draft, evidence)` compares metric definition, denominator,
+cohort and time window (text: case/whitespace-insensitive, like `validation.py`) and checks source and
+counts. Window rule: identical = ok, partial overlap = WARNING, no overlap or bad dates = BLOCKED.
+Rows are append-only (triggers); attaching evidence never changes the draft or any decision version.
+

@@ -41,3 +41,18 @@ Read: `GET /products`, `/products/{id}/decision`, `/products/{id}/decisions/{ver
 - Metric text strict compare hota hai (case/whitespace ignore). Paraphrase ko mismatch maana jata hai: sahi hai to baseline wording mein dobara submit karo.
 - Criteria (e.g. `>= 0.12`) approve par carry forward hota hai; badalna ho to naya product/decision v1 se.
 - Auth nahi hai; `approved_by` self-declared hai. Production se pehle login lagao.
+
+## Evidence validation (linked to a draft)
+
+Evidence can be attached to a PENDING decision draft: `POST /drafts/{id}/evidence`, list with
+`GET /drafts/{id}/evidence`. Each record is checked against the draft and gets a status:
+
+| Status | Meaning |
+|---|---|
+| `VALID` | no issues |
+| `WARNING` | usable, human should look (e.g. `TIME_WINDOW_PARTIAL`) |
+| `BLOCKED` | not usable: `MISSING_SOURCE`, `DENOMINATOR_MISMATCH`, `COHORT_MISMATCH`, `METRIC_DEFINITION_MISMATCH`, `TIME_WINDOW_MISMATCH` (no overlap), `WINDOW_INVALID`, `INVALID_COUNTS` |
+
+Blocked evidence is still stored (flagged), never dropped. Records are append-only. Validation does not
+yet gate draft approval.
+
