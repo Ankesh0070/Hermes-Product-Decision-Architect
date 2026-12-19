@@ -15,6 +15,11 @@ HASH_FIELDS = [
 ]
 
 
+# Added later. Left out of the hash payload while empty, so versions written before these fields
+# existed keep the exact hash they were stored with.
+OPTIONAL_HASH_FIELDS = ["draft_evidence_ids_json", "change_summary"]
+
+
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -24,11 +29,26 @@ def connect(path: str) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Databases created before the approval workflow lack two decision_versions columns."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(decision_versions)")}
+    for name, ddl in (
+        ("draft_evidence_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("change_summary", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE decision_versions ADD COLUMN {name} {ddl}")
+    conn.commit()
+
+
 def compute_hash(record: dict) -> str:
-    payload = json.dumps({k: record.get(k) for k in HASH_FIELDS}, sort_keys=True, separators=(",", ":"))
+    fields = {k: record.get(k) for k in HASH_FIELDS}
+    fields.update({k: record[k] for k in OPTIONAL_HASH_FIELDS if record.get(k) not in (None, "", "[]")})
+    payload = json.dumps(fields, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 

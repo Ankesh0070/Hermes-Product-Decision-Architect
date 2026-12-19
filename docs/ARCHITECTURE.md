@@ -69,3 +69,13 @@ cohort and time window (text: case/whitespace-insensitive, like `validation.py`)
 counts. Window rule: identical = ok, partial overlap = WARNING, no overlap or bad dates = BLOCKED.
 Rows are append-only (triggers); attaching evidence never changes the draft or any decision version.
 
+## Approval workflow and audit
+
+`decision_engine.approval_gate` maps the evidence roll-up to ALLOW / NEEDS_ACKNOWLEDGEMENT / BLOCKED;
+`approve_draft` enforces it before writing anything. `service._insert_version` is still the only writer of
+`decision_versions`; it now also stores `change_summary` and `draft_evidence_ids_json` and emits a
+`VERSION_CREATED` audit row. Both new columns join the content hash only when non-empty, so versions
+written before this change still verify. `db.connect` adds the columns to older databases.
+Audit rows share the action's transaction (`audit.record` never commits); only a refused approval is
+logged in its own transaction, since there is nothing to roll back.
+

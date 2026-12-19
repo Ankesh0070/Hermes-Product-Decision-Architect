@@ -10,8 +10,11 @@ Reads never mutate anything. Versions are append-only (DB triggers + hash chain)
 import json
 from datetime import date
 
+from . import audit
+from . import evidence_validation as evval
 from .db import latest_version, now, verify_chain
-from .service import (METRIC_FIELDS, VERDICTS, Conflict, InvalidApproval, NotFound, _insert_version)
+from .service import (METRIC_FIELDS, VERDICTS, Conflict, EvidenceBlocked, InvalidApproval, NotFound,
+                      WarningsNotAcknowledged, _insert_version, describe_change)
 
 OPERATORS = {">=", ">", "<=", "<"}
 DIFF_FIELDS = ["verdict", "decision_text", *METRIC_FIELDS, "baseline_numerator", "baseline_denominator", "criteria"]
@@ -31,6 +34,7 @@ def _present(conn, row) -> dict:
     d = dict(row)
     d["criteria"] = json.loads(d.pop("criteria_json")) if d["criteria_json"] else None
     d["evidence_ids"] = json.loads(d.pop("evidence_ids_json"))
+    d["draft_evidence_ids"] = json.loads(d.pop("draft_evidence_ids_json"))
     d["baseline_rate"] = d["baseline_numerator"] / d["baseline_denominator"]
     d["origin"] = _origin(conn, row)
     return d
@@ -140,7 +144,30 @@ def list_drafts(conn, product_id: int, status: str | None = None) -> list[dict]:
 
 
 # ---------- approve / reject: the only write paths for drafts ----------
-def approve_draft(conn, draft_id: int, approver: str, confirm: str) -> dict:
+def approval_gate(conn, draft_id: int) -> dict:
+    """Can this draft be approved, given the validation status of its evidence?
+      ALLOW                  evidence all VALID, or none attached
+      NEEDS_ACKNOWLEDGEMENT  worst status is WARNING: approver must explicitly accept the warnings
+      BLOCKED                at least one BLOCKED record: approval refused, no override
+    Evidence is append-only, so a BLOCKED record stays; fix it by rejecting and writing a new draft."""
+    summary = evval.list_evidence(conn, draft_id)
+    overall = summary["overall_status"]
+    decision = {"BLOCKED": "BLOCKED", "WARNING": "NEEDS_ACKNOWLEDGEMENT"}.get(overall, "ALLOW")
+    flagged = [{"evidence_id": e["id"], "status": e["validation_status"],
+                "codes": [i["code"] for i in e["issues"]]}
+               for e in summary["evidence"] if e["validation_status"] != evval.VALID]
+    return {"draft_id": draft_id, "evidence_status": overall, "decision": decision,
+            "counts": summary["counts"], "flagged": flagged,
+            "evidence_ids": [e["id"] for e in summary["evidence"]]}
+
+
+def _refuse(conn, d, approver, reason, gate):
+    with conn:
+        audit.record(conn, "APPROVAL_REFUSED", d["product_id"], approver.strip(), "draft", d["id"], None,
+                     {"reason": reason, "evidence_status": gate["evidence_status"], "flagged": gate["flagged"]})
+
+
+def approve_draft(conn, draft_id: int, approver: str, confirm: str, acknowledge_warnings: bool = False) -> dict:
     d = get_draft(conn, draft_id)
     if not approver.strip():
         raise InvalidApproval("approver ka naam zaroori hai")
@@ -149,18 +176,31 @@ def approve_draft(conn, draft_id: int, approver: str, confirm: str) -> dict:
     latest = latest_version(conn, d["product_id"])
     if latest["version"] != d["base_version"]:
         raise Conflict("Decision ka version aage badh chuka hai; naya draft banao.")
+    gate = approval_gate(conn, draft_id)
+    if gate["decision"] == "BLOCKED":
+        _refuse(conn, d, approver, "EVIDENCE_BLOCKED", gate)
+        raise EvidenceBlocked("Evidence BLOCKED hai: approval nahi ho sakta. Draft reject karke sahi evidence ke saath naya draft banao.")
+    if gate["decision"] == "NEEDS_ACKNOWLEDGEMENT" and not acknowledge_warnings:
+        _refuse(conn, d, approver, "WARNINGS_NOT_ACKNOWLEDGED", gate)
+        raise WarningsNotAcknowledged("Evidence mein WARNING hai: approve karne ke liye acknowledge_warnings=true se explicitly maano.")
     expected = f"APPROVE v{latest['version'] + 1}"
     if confirm.strip() != expected:
         raise InvalidApproval(f"Explicit approval ke liye confirm mein exactly '{expected}' likho.")
 
     new = {k: d[k] for k in ("verdict", "decision_text", *METRIC_FIELDS, "baseline_numerator",
                              "baseline_denominator", "criteria")}
-    with conn:   # new version + draft status in one transaction, or nothing
+    with conn:   # new version + draft status + audit rows in one transaction, or nothing
         _insert_version(conn, d["product_id"], latest["version"] + 1, new,
                         json.loads(latest["evidence_ids_json"]), None, None, approver.strip(),
-                        prev_hash=latest["content_hash"])
+                        prev_hash=latest["content_hash"],
+                        change_summary=describe_change(latest, new, d["rationale"]),
+                        draft_evidence_ids=gate["evidence_ids"])
         conn.execute("UPDATE decision_drafts SET status='APPROVED', decided_by=?, decided_at=?, approved_version=? WHERE id=?",
                      (approver.strip(), now(), latest["version"] + 1, draft_id))
+        audit.record(conn, "DRAFT_APPROVED", d["product_id"], approver.strip(), "draft", draft_id,
+                     latest["version"] + 1,
+                     {"evidence_status": gate["evidence_status"], "draft_evidence_ids": gate["evidence_ids"],
+                      "warnings_acknowledged": gate["decision"] == "NEEDS_ACKNOWLEDGEMENT" and acknowledge_warnings})
     return {"product_id": d["product_id"], "new_version": latest["version"] + 1}
 
 
@@ -173,4 +213,6 @@ def reject_draft(conn, draft_id: int, reviewer: str) -> dict:
     with conn:
         conn.execute("UPDATE decision_drafts SET status='REJECTED', decided_by=?, decided_at=? WHERE id=?",
                      (reviewer.strip(), now(), draft_id))
+        audit.record(conn, "DRAFT_REJECTED", d["product_id"], reviewer.strip(), "draft", draft_id, None,
+                     {"base_version": d["base_version"]})
     return get_draft(conn, draft_id)
