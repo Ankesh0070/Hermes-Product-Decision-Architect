@@ -32,6 +32,10 @@ $env:RUN_LIVE="1"; pytest tests/test_live_eval.py -s    # real Claude (paid)
 `POST /products` (v1) -> `POST /products/{id}/evidence` -> `POST /evidence/{id}/analyze` ->
 `POST /analyses/{id}/propose` -> `POST /proposals/{id}/approve` `{approver, confirm: "APPROVE v2"}`
 
+## Decision engine (human drafts)
+`POST /products/{id}/drafts` -> `POST /drafts/{id}/approve` `{approver, confirm: "APPROVE v2"}`.
+Read: `GET /products`, `/products/{id}/decision`, `/products/{id}/decisions/{version}`, `/products/{id}/diff?from_version=1&to_version=2`.
+
 ## Known limits (v0.1)
 - Sirf proportion metrics (numerator/denominator). Mean/revenue metrics abhi nahi.
 - Metric text strict compare hota hai (case/whitespace ignore). Paraphrase ko mismatch maana jata hai: sahi hai to baseline wording mein dobara submit karo.

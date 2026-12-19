@@ -17,6 +17,7 @@
 | `contradictions.py` | Check evidence vs decision criteria (e.g. "ship if conversion >= 12%") and vs decision verdict | No |
 | `agent.py` | Claude turns the analysis into a proposal (Hinglish). Structured output, no tools, no web | Yes |
 | `service.py` | Orchestrates the flow; enforces guardrails; sole writer | No |
+| `decision_engine.py` | Read decisions (latest/version/diff/products), create human-authored drafts, approve/reject drafts | No |
 | `db.py` | Connection, schema, hash chain helpers | No |
 
 ## Flow
@@ -46,3 +47,16 @@ Every proposal has three separate lists:
 
 ## Config
 `.env`: `ANTHROPIC_API_KEY` (or `ant auth login`), `HERMES_MODEL`, `HERMES_DB_PATH`, `HERMES_MIN_N`.
+
+## Decision engine (human drafts, reads, diffs)
+Two gated ways to create version N+1; both need approver + `APPROVE v{N+1}` and a still-latest base version:
+
+| Path | Created by | Needs evidence/analysis | Approve with |
+|---|---|---|---|
+| AI proposal | Claude, after analysis | yes | `POST /proposals/{id}/approve` |
+| Human draft | a person (`decision_drafts`) | no, but `rationale` is mandatory | `POST /drafts/{id}/approve` |
+
+Draft content is frozen by trigger; status leaves `PENDING` once (APPROVED + `approved_version`, or REJECTED).
+Each version reports an `origin`: `BOOTSTRAP` (v1), `HUMAN_DRAFT`, or `AI_PROPOSAL`.
+Reads: `GET /products`, `/products/{id}`, `/products/{id}/decision`, `/products/{id}/decisions/{version}`,
+`/products/{id}/diff?from_version=&to_version=`, `/products/{id}/drafts`, `/drafts/{id}`.
