@@ -12,28 +12,92 @@
 
 Every command prints ONE JSON document on stdout. Exit codes: 0 = ok, 1 = the operation failed, 2 = bad usage,
 3 = the command ran but found a problem (a failed integrity check, an unverified backup). Nothing here prints an API key.
+
+backup, restore, migrate and restore-drill also append two lines (started, finished) to `operator-audit.jsonl` in the
+backup directory: who ran what, when, on which file, and how it ended. See docs/OPERATIONS.md, "Operator audit trail".
 """
 import argparse
 import json
 import os
+import socket
 import sqlite3
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .. import config
 from ..db import SCHEMA_VERSION
 from ..hardening import production
 from ..hardening.settings import ConfigError, Settings
-from .backup import BackupError, create_backup, list_backups, restore_backup, verify_backup
+from .backup import BackupError, _private, create_backup, list_backups, restore_backup, verify_backup
 from .database import is_memory, readonly_uri
 from .integrity import check_database
 from .startup import INTERRUPTED_TABLES, StartupError, inspect_database, run_startup_checks
 
 EXIT_OK, EXIT_FAILED, EXIT_PROBLEM = 0, 1, 3
 
+AUDIT_FILE = "operator-audit.jsonl"
+AUDITED = ("backup", "restore", "migrate", "restore-drill")       # the commands that copy, replace or expose the whole database
+_FACT_KEYS = ("verified", "ok", "schema_version", "found_version", "state", "needs_migration", "scratch_removed")
+_PATH_FACTS = ("path", "restored", "from_backup", "previous_database_saved_as", "pre_migration_backup", "backup")
+_last_document: dict = {}
+
 
 def _emit(document: dict, stream=None) -> None:
+    if stream is None:
+        _last_document.clear()
+        _last_document.update(document)
     (stream or sys.stdout).write(json.dumps(document, indent=2, sort_keys=True, default=str) + "\n")
+
+
+def _os_user() -> str:
+    try:
+        import getpass
+        return getpass.getuser()[:64]
+    except Exception:                                              # no passwd entry, no USER: still record the action
+        return "unknown"
+
+
+def _audit_directory(args) -> str:
+    """Beside the backups the command works on, so the record survives a restore (which replaces the database)."""
+    if args.command == "restore" or (args.command == "restore-drill" and args.backup):
+        return str(Path(args.backup).resolve().parent)
+    return args.out
+
+
+def _audit(directory: str, args, phase: str, **more):
+    """Append one JSON line: True written, False could not be written, None there is no directory to attach it to (the
+    command failed before creating one; a typo must not create folders). Best effort by design: the operator is already
+    doing the thing, so a full disk must not turn a finished restore into a failure; the caller says so on stderr instead.
+    No secret, no full path, no data."""
+    record = {"record": "operator_action", "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+              "command": args.command, "phase": phase, "user": _os_user(), "host": socket.gethostname()[:64], "pid": os.getpid()}
+    for key, source in (("database", "db"), ("backup", "backup")):
+        value = getattr(args, source, None)
+        if value:
+            record[key] = Path(value).name
+    if getattr(args, "force", False):
+        record["force"] = True
+    record.update(more)
+    try:
+        folder = Path(directory)
+        if not folder.is_dir():
+            return None
+        target = folder / AUDIT_FILE
+        with open(target, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, sort_keys=True, default=str) + "\n")
+        _private(target)
+        return True
+    except OSError:
+        return False
+
+
+def _facts(document: dict) -> dict:
+    facts = {key: document[key] for key in _FACT_KEYS if isinstance(document.get(key), (bool, int, str))}
+    facts.update({key: Path(str(document[key])).name for key in _PATH_FACTS if document.get(key)})
+    if isinstance(document.get("problems"), list):
+        facts["problems"] = len(document["problems"])
+    return facts
 
 
 def _default_db() -> str:
@@ -254,14 +318,27 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    audited, written = args.command in AUDITED, True              # written: False only if a write was attempted and failed
+    directory = _audit_directory(args) if audited else ""
+    if audited:
+        written = _audit(directory, args, "started") is not False
+        _last_document.clear()
+    error = None
     try:
-        return args.fn(args)
+        code = args.fn(args)
     except (BackupError, StartupError, ConfigError) as exc:
-        _emit({"ok": False, "error": str(exc)}, sys.stderr)
-        return EXIT_FAILED
+        error, code = str(exc), EXIT_FAILED
+        _emit({"ok": False, "error": error}, sys.stderr)
     except sqlite3.Error as exc:
-        _emit({"ok": False, "error": f"database error: {type(exc).__name__}"}, sys.stderr)
-        return EXIT_FAILED
+        error, code = f"database error: {type(exc).__name__}", EXIT_FAILED
+        _emit({"ok": False, "error": error}, sys.stderr)
+    if audited:
+        outcome = {EXIT_OK: "ok", EXIT_PROBLEM: "problem"}.get(code, "failed")
+        extra = {"error": error[:300]} if error else _facts(_last_document)
+        written = (_audit(directory, args, "finished", outcome=outcome, exit_code=code, **extra) is not False) and written
+        if not written:
+            sys.stderr.write(json.dumps({"warning": "the operator audit record could not be written to the backup directory"}) + "\n")
+    return code
 
 
 if __name__ == "__main__":                       # pragma: no cover

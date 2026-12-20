@@ -307,6 +307,35 @@ Rules the tooling enforces:
 
 Schedule it (section 6 of the RUNBOOK) and **practise a restore**: a backup you have never restored is a hope.
 
+A backup of a database that **lost its append-only protections** (section 8) is marked unverified like one with a broken
+hash chain: `backup` exits `3`, the manifest lists the finding, `--keep` never prunes it, `restore` refuses it. So the hourly
+backup job's alert is also the earliest signal that someone has been inside the file.
+
+### Operator audit trail
+
+`backup`, `restore`, `migrate` and `restore-drill` are the commands that copy, replace or expose the whole database, so each
+appends two lines, `started` and `finished`, to **`operator-audit.jsonl` in the backup directory** (for `restore` and
+`restore-drill --backup F`: the directory of that backup file). It lives beside the backups on purpose: a restore replaces the
+database, and a record kept inside it would go with it.
+
+```json
+{"at": "2026-12-21T09:14:02+00:00", "command": "restore", "record": "operator_action", "phase": "finished", "outcome": "ok",
+ "exit_code": 0, "user": "hermes-ops", "host": "app-1", "pid": 4121, "database": "hermes.db", "backup": "hermes-20261221T081500Z.db",
+ "force": true, "previous_database_saved_as": "hermes.pre-restore-20261221T091401Z.db"}
+```
+
+`outcome` is `ok` (exit 0), `problem` (exit 3: it ran and found something) or `failed` (exit 1, with `error`). A `started` line
+with no `finished` line means the process was killed part-way: look at that restore first. `user` is the operating-system
+account that ran the command, which is only as good as your OS accounts (do not share the service account for interactive
+work). Records hold file **names**, never paths, keys or data.
+
+What this is and is not: an append-only text file written best-effort, owner-only where the OS has modes. A failure to write
+it is reported on stderr (`{"warning": ...}`) and never changes the exit code, because the operation has already happened.
+It is **not tamper-evident**: anyone who can write the backup directory can edit it. Copy the directory off the machine with
+the backups (section 7 of the RUNBOOK), and treat a gap or an edit as an incident. Read-only commands (`check`, `list-backups`,
+`verify-backup`, `check-config`) are not recorded; the API's own actions are recorded by the audit log and the security events
+(sections 4 and 6).
+
 ## 8. Start-up checks and migrations (fail closed)
 
 Before the first request is accepted, start-up checks the database. Anything that fails **stops the start**: no port is opened,

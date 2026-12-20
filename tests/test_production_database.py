@@ -172,7 +172,8 @@ def test_the_drill_restores_starts_and_cleans_up_without_touching_the_live_datab
     assert out["counts"] == {"products": 1, "versions": 3, "audit_rows": out["counts"]["audit_rows"]} and out["counts"]["audit_rows"] > 0
     assert out["startup"]["integrity"] == "ok" and out["startup"]["state"] == "current" and out["schema_version"] == SCHEMA_VERSION
     assert out["scratch_removed"] is True and made and not Path(made[0]).exists()
-    assert sha(db) == before_live and sorted(p.name for p in backups.rglob("*")) == before_backup
+    assert sha(db) == before_live
+    assert sorted(p.name for p in backups.rglob("*") if p.name != cli.AUDIT_FILE) == before_backup     # only the audit record is new
 
 
 def test_the_drill_fails_when_there_is_nothing_to_restore(tmp_path, capsys):
@@ -201,8 +202,11 @@ def test_the_drill_flags_a_backup_that_is_too_old_to_be_useful(db, backups, caps
 def test_the_drill_catches_a_backup_whose_protections_were_stripped_before_it_was_taken(db, tmp_path, capsys):
     edit(db, "DROP TRIGGER decision_versions_no_update")
     out_dir = tmp_path / "stripped-backups"
-    create_backup(db, str(out_dir))
-    code, out = run_cli(capsys, "restore-drill", "--out", str(out_dir))
+    made = create_backup(db, str(out_dir))
+    assert made["verified"] is False                                        # the backup job already said so (exit 3)
+    code = cli.main(["restore-drill", "--out", str(out_dir)])               # so the drill has no verified backup to use
+    assert code == cli.EXIT_FAILED and "no verified backup" in capsys.readouterr().err
+    code, out = run_cli(capsys, "restore-drill", "--backup", made["path"])  # and if pointed at it anyway, restore refuses it
     assert code == cli.EXIT_PROBLEM and any("decision_versions_no_update" in p for p in out["problems"])
     assert out["scratch_removed"] is True
 
@@ -214,3 +218,103 @@ def test_the_drill_survives_a_backup_from_an_older_schema_by_migrating_the_scrat
     code, out = run_cli(capsys, "restore-drill", "--out", str(out_dir))
     assert code == cli.EXIT_OK and out["needs_migration"] is True and out["startup"]["state"] == "migrated"
     assert list_backups(str(out_dir))                               # the real backup is untouched
+
+
+# ============================================================================================ the operator audit trail
+def audit_lines(folder) -> list:
+    path = Path(folder) / cli.AUDIT_FILE
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
+def test_a_backup_leaves_a_finished_record_with_who_what_and_how_it_ended(db, tmp_path, capsys):
+    out_dir = tmp_path / "backups"
+    out_dir.mkdir()
+    code, out = run_cli(capsys, "backup", "--db", db, "--out", str(out_dir))
+    started, finished = audit_lines(out_dir)
+    assert code == cli.EXIT_OK and (started["phase"], finished["phase"]) == ("started", "finished")
+    for record in (started, finished):
+        assert record["record"] == "operator_action" and record["command"] == "backup"
+        assert record["database"] == "hermes.db" and record["user"] and record["host"] and record["pid"] > 0
+        assert record["at"].endswith("+00:00")
+    assert finished["outcome"] == "ok" and finished["exit_code"] == 0 and finished["verified"] is True
+    assert finished["path"] == Path(out["path"]).name                                     # a name, never a full path
+
+
+def test_a_failed_restore_is_recorded_with_the_reason(db, backups, tmp_path, capsys):
+    target = tmp_path / "already-there.db"
+    shutil.copy(db, target)
+    backup = next(p for p in backups.iterdir() if p.suffix == ".db")
+    code = cli.main(["restore", str(backup), "--db", str(target)])                         # no --force: refused
+    capsys.readouterr()
+    last = audit_lines(backups)[-1]
+    assert code == cli.EXIT_FAILED and last["phase"] == "finished" and last["outcome"] == "failed" and last["exit_code"] == 1
+    assert "already exists" in last["error"] and last["backup"] == backup.name
+
+
+def test_a_restore_is_recorded_next_to_the_backups_so_it_survives_the_replacement_of_the_database(db, backups, tmp_path, capsys):
+    target = tmp_path / "replaced.db"
+    shutil.copy(db, target)
+    backup = next(p for p in backups.iterdir() if p.suffix == ".db")
+    code, out = run_cli(capsys, "restore", str(backup), "--db", str(target), "--force")
+    started, finished = audit_lines(backups)[-2:]
+    assert code == cli.EXIT_OK and started["force"] is True and finished["force"] is True
+    assert finished["outcome"] == "ok" and finished["restored"] == "replaced.db"
+    assert finished["previous_database_saved_as"].startswith("replaced.pre-restore-")     # the set-aside copy can be found from the record
+    assert str(tmp_path) not in json.dumps(audit_lines(backups))                          # no directory layout leaks into it
+
+
+def test_a_backup_of_a_database_without_its_protections_exits_3_is_never_pruned_and_is_recorded_as_a_problem(db, tmp_path, capsys):
+    edit(db, "DROP TRIGGER audit_log_no_update")
+    out_dir = tmp_path / "bad-backups"
+    out_dir.mkdir()
+    code, out = run_cli(capsys, "backup", "--db", db, "--out", str(out_dir), "--keep", "1")
+    finished = audit_lines(out_dir)[-1]
+    assert code == cli.EXIT_PROBLEM and out["ok"] is False and out["verified"] is False       # the hourly job's alert fires
+    assert any("audit_log_no_update" in f for f in out["findings"])
+    assert finished["outcome"] == "problem" and finished["exit_code"] == 3 and finished["verified"] is False
+    assert [b["verified"] for b in list_backups(str(out_dir))] == [False]
+
+
+def test_the_drill_and_migrate_are_recorded_and_the_read_only_commands_are_not(db, backups, capsys):
+    run_cli(capsys, "restore-drill", "--out", str(backups))
+    run_cli(capsys, "list-backups", "--out", str(backups))
+    run_cli(capsys, "verify-backup", str(next(p for p in backups.iterdir() if p.suffix == ".db")))
+    run_cli(capsys, "check", "--db", db)
+    commands = [r["command"] for r in audit_lines(backups)]
+    assert commands == ["restore-drill", "restore-drill"]
+
+
+def test_migrate_is_recorded(db, tmp_path, capsys):
+    edit(db, "PRAGMA user_version = 1")
+    out_dir = tmp_path / "mig"
+    out_dir.mkdir()
+    code, out = run_cli(capsys, "migrate", "--db", db, "--out", str(out_dir))
+    finished = audit_lines(out_dir)[-1]
+    assert code == cli.EXIT_OK and finished["command"] == "migrate" and finished["state"] == "migrated"
+    assert finished["pre_migration_backup"].startswith("hermes-") and "/" not in finished["pre_migration_backup"]
+
+
+def test_a_command_that_fails_before_any_directory_exists_creates_none(tmp_path, capsys):
+    out_dir = tmp_path / "typo-dir"
+    code = cli.main(["backup", "--db", str(tmp_path / "missing.db"), "--out", str(out_dir)])
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_FAILED and not out_dir.exists() and json.loads(err)["ok"] is False   # one JSON document, no warning
+
+
+def test_a_record_that_cannot_be_written_warns_on_stderr_but_never_changes_the_result(db, tmp_path, capsys, monkeypatch):
+    out_dir = tmp_path / "ro"
+    out_dir.mkdir()
+    monkeypatch.setattr(cli, "AUDIT_FILE", "no-such-folder/operator-audit.jsonl")          # opening it raises FileNotFoundError
+    code = cli.main(["backup", "--db", db, "--out", str(out_dir)])
+    captured = capsys.readouterr()
+    assert code == cli.EXIT_OK and json.loads(captured.out)["verified"] is True            # the backup itself is unaffected
+    assert "could not be written" in captured.err and captured.err.count("warning") == 1
+
+
+def test_the_audit_record_holds_no_secret_or_data(db, backups, tmp_path, capsys, monkeypatch):
+    anthropic_like, hermes_like = "sk-" + "ant-CANARY" + "0" * 24, "hpk" + "_CANARY" + "0" * 28      # built at run time: not secret-shaped in the repo
+    monkeypatch.setenv("ANTHROPIC_API_KEY", anthropic_like)
+    monkeypatch.setenv("HERMES_API_KEYS_JSON", json.dumps({hermes_like: "x"}))
+    run_cli(capsys, "restore-drill", "--out", str(backups))
+    text = (backups / cli.AUDIT_FILE).read_text(encoding="utf-8")
+    assert "CANARY" not in text and "decision_text" not in text and "REWRITTEN" not in text
