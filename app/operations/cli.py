@@ -6,6 +6,7 @@
     restore         put a verified backup in place (STOP THE SERVICE FIRST; the old file is kept, not deleted)
     check           read-only health check of a database file: schema version, integrity, hash chains
     migrate         bring an older database up to this version (a verified backup is taken first)
+    check-config    judge the configuration as a production deployment (errors stop `serve`); never prints a secret
     serve           run the API with production defaults (JSON logs, graceful shutdown, no duplicate access log)
 
 Every command prints ONE JSON document on stdout. Exit codes: 0 = ok, 1 = the operation failed, 2 = bad usage,
@@ -20,6 +21,7 @@ from pathlib import Path
 
 from .. import config
 from ..db import SCHEMA_VERSION
+from ..hardening import production
 from ..hardening.settings import ConfigError, Settings
 from .backup import BackupError, create_backup, list_backups, restore_backup, verify_backup
 from .database import is_memory, readonly_uri
@@ -99,11 +101,33 @@ def cmd_migrate(args) -> int:
     return EXIT_OK
 
 
+def _read_env_file(path: str) -> dict:
+    """KEY=VALUE lines of a deployment's environment file, parsed (never executed, never `${}`-expanded)."""
+    from dotenv import dotenv_values
+    if not Path(path).is_file():
+        raise ConfigError("the environment file does not exist")
+    return {k: v for k, v in dotenv_values(path, interpolate=False).items() if v is not None}
+
+
+def cmd_check_config(args) -> int:
+    environ = _read_env_file(args.env_file) if args.env_file else dict(os.environ)
+    try:
+        settings = Settings.from_env(environ).validate()
+    except ConfigError as exc:
+        _emit({"ok": False, "profile": None, "errors": [{"severity": production.ERROR, "variable": None, "message": str(exc)}],
+               "warnings": [], "keys": None, "config": None})
+        return EXIT_PROBLEM
+    document = production.report(settings, environ, filesystem=not args.no_filesystem)
+    _emit(document)
+    return EXIT_OK if document["ok"] else EXIT_PROBLEM
+
+
 def cmd_serve(args) -> int:
     import uvicorn
 
     from .logs import configure_logging
     settings = Settings.from_env().validate()
+    production.enforce(settings)                  # production only: every ERROR of `check-config` stops the start here
     configure_logging(settings.log_level, settings.log_format, loggers=("hermes", "uvicorn", "uvicorn.error"))
     uvicorn.run("app.api:app", host=args.host, port=args.port, log_config=None, access_log=False,   # our access log replaces uvicorn's
                 lifespan="on", server_header=False, timeout_graceful_shutdown=max(1, settings.shutdown_grace_seconds))
@@ -147,6 +171,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("migrate", help="migrate an older database (backs it up first)")
     with_db(p), with_out(p)
     p.set_defaults(fn=cmd_migrate)
+
+    p = sub.add_parser("check-config", help="judge the configuration as a production deployment (exit 3 on any error)")
+    p.add_argument("--env-file", help="judge this KEY=VALUE file instead of the process environment")
+    p.add_argument("--no-filesystem", action="store_true",
+                   help="skip checks that need this machine's disk (validate a file from another machine, e.g. in CI)")
+    p.set_defaults(fn=cmd_check_config)
 
     p = sub.add_parser("serve", help="run the API with production defaults")
     p.add_argument("--host", default="127.0.0.1", help="interface to listen on (default 127.0.0.1; use 0.0.0.0 deliberately)")

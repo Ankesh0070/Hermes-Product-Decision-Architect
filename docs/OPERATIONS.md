@@ -30,6 +30,10 @@ unsafe value stops the start with a message naming the variable; nothing is sile
 | `HERMES_IDEMPOTENCY_LOCK_SECONDS` | `60` | How long an unfinished request holds its key. |
 | `HERMES_ENABLE_DOCS` | off when auth is enforced | `true` serves `/docs`, `/redoc`, `/openapi.json`. |
 | `HERMES_OPS_DB_PATH` | `HERMES_DB_PATH` | Security events and idempotency keys (own connection). Same file by default. |
+| `HERMES_TRUSTED_PROXIES` | unset | Comma-separated IP addresses or CIDR networks of the reverse proxies in front of the API. Only a request that arrives FROM one of them has its `X-Forwarded-For` / `X-Forwarded-Proto` believed (DEPLOYMENT.md). |
+| `HERMES_REQUIRE_HTTPS` | `false` | `true` refuses (403 `HTTPS_REQUIRED`) a request a trusted proxy says arrived over plain `http`. |
+| `HERMES_HSTS_SECONDS` | `0` | `1` to `63072000` sends `Strict-Transport-Security` with that max-age; `0` = not sent. |
+| `HERMES_CORS_ALLOWED_ORIGINS` | unset | Comma-separated browser origins (`https://hermes.example.com`) allowed to call the API. Unset = no CORS headers at all. A wildcard is refused. |
 
 ### Operations (this document)
 
@@ -43,6 +47,8 @@ unsafe value stops the start with a message naming the variable; nothing is sile
 | `HERMES_SHUTDOWN_GRACE_SECONDS` | `20` | 0 to 300 | How long to wait for running requests when stopping (section 9). |
 | `HERMES_BACKUP_DIR` | `backups` | a directory | Where the pre-migration backup, crash images and the CLI's default backups go. |
 | `HERMES_DB_BUSY_TIMEOUT_MS` | `5000` | 100 to 60000 | The longest a request waits for the database (another request, or a lock a backup holds) before it answers `503`. |
+| `HERMES_AI_TIMEOUT_SECONDS` | `60` | 1 to 600 | The longest one attempt of the Claude call may take. |
+| `HERMES_AI_MAX_RETRIES` | `2` | 0 to 5 | Automatic retries of a failed Claude call (connection error, 429, 5xx). The proposal endpoint answers `503 UPSTREAM_UNAVAILABLE` when they run out. |
 
 ### Application (not operational, listed so nothing is undocumented)
 
@@ -52,7 +58,9 @@ unsafe value stops the start with a message naming the variable; nothing is sile
 | `HERMES_MIN_N` | `100` | Minimum denominator per arm for a firm verdict. |
 | `HERMES_API_URL` | `http://127.0.0.1:8000` | Where the operator console finds the API. |
 | `HERMES_API_KEY` | unset | A key for the console. **Ignored** unless `HERMES_UI_ALLOW_ENV_KEY` is `true`: people sign in with their own key (CONSOLE.md). |
-| `HERMES_UI_ALLOW_ENV_KEY` | `false` | `true` lets the console sign in with `HERMES_API_KEY` without a form. Single-user development only: everyone who can open the page would act as that one person. |
+| `HERMES_UI_ALLOW_ENV_KEY` | `false` | `true` lets the console sign in with `HERMES_API_KEY` without a form. Single-user development only: everyone who can open the page would act as that one person. Refused when `HERMES_ENV=production`. |
+| `HERMES_UI_SESSION_IDLE_MINUTES` | `30` | A console session that has been idle this long is signed out (`1` to `1440`). |
+| `HERMES_UI_SESSION_MAX_HOURS` | `8` | The longest a console session lives, active or not; then the person signs in again (`1` to `168`). |
 
 `ANTHROPIC_API_KEY` is read from the environment too. Treat the host as trusted: Hermes protects the API, not the machine.
 
@@ -70,6 +78,16 @@ HERMES_SHUTDOWN_GRACE_SECONDS=20
 Leave `HERMES_ENV`, `HERMES_AUTH_MODE`, `HERMES_STARTUP_CHECKS` and `HERMES_AUTO_MIGRATE` unset: their defaults are the safe ones.
 
 ## 2. Running the server
+
+Check the configuration first. This is the same check `serve` runs, and it never prints a secret:
+
+```powershell
+python -m app.operations check-config                              # judge the environment as it is
+python -m app.operations check-config --env-file /etc/hermes/hermes.env   # or a file, before deploying it
+python -m app.operations check-config --env-file hermes.env --no-filesystem   # in CI: skip checks that need the target disk
+```
+
+Exit `0` = no errors (read the warnings), `3` = at least one error. With `HERMES_ENV=production`, `serve` (and `uvicorn app.api:app`) refuse to start on any error; section 1a lists every rule.
 
 ```powershell
 python -m app.operations serve                       # 127.0.0.1:8000
@@ -162,6 +180,8 @@ probes are `DEBUG` when healthy and `WARNING` when not, everything else `INFO`.
 
 | `event` | Level | Meaning |
 |---|---|---|
+| `config_loaded` | INFO | The settings in force at start-up, as one `config` object. Secrets are masked: inline key JSON is replaced, key files appear as a path. |
+| `production_check` | WARNING/ERROR | One per finding of `check-config` for a production start (`variable`, `severity`). An `ERROR` stops the start; a `WARNING` is a weaker posture to read. |
 | `startup_complete` | INFO | Start-up checks passed: `schema_version`, `db_state` (`fresh` = new file, `current` = already this version, `migrated` = upgraded just now), `integrity`, `pre_migration_backup` (path or null). |
 | `drain_started` | WARNING | A stop signal arrived. Writes are refused from now on. |
 | `shutdown_complete` | INFO | Stopped cleanly; the databases are closed. |

@@ -14,6 +14,7 @@ from . import evidence_validation as evval
 from .agent import make_claude_proposer
 from .db import SCHEMA_VERSION, verify_chain
 from .hardening import context as request_context
+from .hardening import production
 from .hardening.auth import KeyStore
 from .hardening.errors import EVENT_TYPES, ApiError, ErrorCode, install_handlers
 from .hardening.limits import (LEN_ACTOR, LEN_CONFIRM, LEN_DATE, LEN_LONG, LEN_NAME, LEN_SHORT, LEN_TEXT,
@@ -577,9 +578,15 @@ def _add_openapi_security(app: FastAPI) -> None:
     app.openapi = openapi
 
 
-def create_app(settings: Optional[Settings] = None, *, rate_limiter: Optional[RateLimiter] = None) -> FastAPI:
+def create_app(settings: Optional[Settings] = None, *, rate_limiter: Optional[RateLimiter] = None,
+               enforce_production: bool = False) -> FastAPI:
     """Build the API. `settings` defaults to the environment; `rate_limiter` is the hook for a shared (e.g. Redis)
-    limiter. Raises ConfigError on an unsafe or malformed configuration (see hardening/settings.py)."""
+    limiter. Raises ConfigError on an unsafe or malformed configuration (see hardening/settings.py).
+
+    enforce_production: the server REFUSES TO START (in the lifespan) if HERMES_ENV=production and the stricter
+    production checks find an error (hardening/production.py). The module-level `app` that uvicorn imports sets it, so
+    `uvicorn app.api:app` and `python -m app.operations serve` are held to the same gate; tests that build their own
+    app from explicit Settings are not."""
     settings = (settings if settings is not None else Settings.from_env()).validate()
     keystore = KeyStore.from_settings(settings)
     ops = OpsStore(settings.ops_db_path, timeout_seconds=settings.db_busy_timeout_ms / 1000.0)
@@ -597,6 +604,9 @@ def create_app(settings: Optional[Settings] = None, *, rate_limiter: Optional[Ra
         logging_handle = configure_logging(settings.log_level, settings.log_format)
         restore_signals, started = (lambda: None), False
         try:
+            if enforce_production:
+                production.enforce(settings)
+            _log_configuration(settings)
             if settings.auth_mode == "enforced" and len(keystore) == 0:
                 raise ConfigError("Authentication is enforced but no API keys are configured. Create one with "
                                   "`python -m app.hardening.keytool new --id <id> --role <role>` and point "
@@ -660,4 +670,18 @@ def create_app(settings: Optional[Settings] = None, *, rate_limiter: Optional[Ra
     return app
 
 
-app = create_app()
+def _log_configuration(settings: Settings) -> None:
+    """What is in force (secrets masked) and, in production, what an operator should read: once, at start-up."""
+    log_event(log, logging.INFO, "config_loaded", "configuration loaded", config=production.effective_config(settings))
+    if settings.env != "production":
+        return
+    try:
+        for finding in production.assess(settings):
+            log_event(log, logging.WARNING if finding.severity == production.WARNING else logging.ERROR,
+                      "production_check", f"{finding.variable}: {finding.message}", variable=finding.variable,
+                      severity=finding.severity)
+    except Exception:                                                  # noqa: BLE001 - a report must never stop the start
+        log.exception("could not assess the production configuration")
+
+
+app = create_app(enforce_production=True)
