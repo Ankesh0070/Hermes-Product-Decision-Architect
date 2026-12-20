@@ -40,10 +40,13 @@ Product managers and founders who own decisions and need a defensible audit trai
 - Generate proposal: Claude turns the analysis into a proposed revision -> `proposal` (status PENDING).
 - Approve / reject proposal. Approve creates version N+1 referencing the evidence and analysis.
 - Browse decision history and verify the hash chain.
+- Operate it in production: health probes, structured logs, metrics, a cross-product audit query, verified backup and restore,
+  fail-closed start-up checks and graceful shutdown ([OPERATIONS.md](OPERATIONS.md), [RUNBOOK.md](RUNBOOK.md), [INCIDENT_RESPONSE.md](INCIDENT_RESPONSE.md)).
 
 ## 6. Non-goals (v0.1)
 Multi-tenant / per-product permissions, SSO, automatic evidence ingestion from analytics tools, non-proportion metrics
-(means, revenue per user) beyond a stubbed interface, Bayesian analysis.
+(means, revenue per user) beyond a stubbed interface, Bayesian analysis. Also out of scope for operations: multi-process or
+clustered deployment, shipping logs, metrics or backups off the host, and hot key reload.
 
 ## 7. Verdict vocabulary
 `KEEP` (evidence supports current decision), `REVISE`, `REVERSE`, `NEED_MORE_EVIDENCE`.

@@ -34,7 +34,9 @@ FORBIDDEN_NAMES = ("*.db", "*.db-wal", "*.db-shm", "*.db-journal", "*.sqlite", "
                    "*apikeys*.json")
 ENV_ALLOWED = {".env.example", ".env.sample", ".env.template"}
 MUST_BE_IGNORED = (".env", ".env.local", ".env.production", "hermes.db", "hermes.db-wal", "hermes.db-shm",
-                   "data.sqlite3", "server.pem", "private.key", "api_keys.json", "keys.json")
+                   "data.sqlite3", "server.pem", "private.key", "api_keys.json", "keys.json",
+                   "backups/hermes-20261220T100000Z.db", "backups/hermes-20261220T100000Z.db.manifest.json",
+                   "crash-image-20261220T100000Z/hermes.db", "hermes.pre-restore-20261220T100000Z.db")
 MUST_NOT_BE_IGNORED = (".env.example",)
 
 

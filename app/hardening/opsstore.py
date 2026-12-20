@@ -85,6 +85,12 @@ class OpsStore:
                 self._conn.close()
                 self._conn = None
 
+    def ping(self) -> bool:
+        """True if the operational store can be read (used by /health/ready). Raises sqlite3.Error if it cannot."""
+        with self._lock:
+            self._db().execute("SELECT 1 FROM security_events LIMIT 1").fetchall()
+        return True
+
     # ---------- security events ----------
     def record_event(self, *, request_id: str, event_type: str, error_code: str, status: int, method: str,
                      route: str, path: str, principal_id: Optional[str], role: Optional[str],

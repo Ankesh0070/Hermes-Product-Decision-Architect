@@ -24,12 +24,40 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+# The schema generation this code reads and writes, stored in the database file itself (PRAGMA user_version).
+#   0 = never stamped (a fresh file, or a database written before versions existed)
+#   1 = every schema up to and including the production-hardening milestone
+#   2 = adds the audit query indexes (operations milestone)
+# Bump it whenever schema.sql or _migrate() changes. connect() refuses a database stamped NEWER than this: an old
+# build must never write into a schema it does not understand (fail closed; see docs/OPERATIONS.md).
+SCHEMA_VERSION = 2
+
+
+class SchemaTooNew(Exception):
+    """The database file was written by a newer version of the application."""
+
+    def __init__(self, found: int, supported: int = SCHEMA_VERSION):
+        super().__init__(f"database schema version {found} is newer than this application supports "
+                         f"({supported}); upgrade the application or restore a compatible backup")
+        self.found, self.supported = found, supported
+
+
 def connect(path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.executescript(SCHEMA)
-    _migrate(conn)
+    try:
+        found = conn.execute("PRAGMA user_version").fetchone()[0]
+        if found > SCHEMA_VERSION:
+            raise SchemaTooNew(found)
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.executescript(SCHEMA)
+        _migrate(conn)
+        if found < SCHEMA_VERSION:
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")     # an int constant: PRAGMA takes no bind parameter
+            conn.commit()
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -52,6 +80,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
             DROP TRIGGER IF EXISTS audit_log_no_update;
             DROP TRIGGER IF EXISTS audit_log_no_delete;
             DROP INDEX IF EXISTS idx_audit_product;
+            DROP INDEX IF EXISTS idx_audit_event;
+            DROP INDEX IF EXISTS idx_audit_actor;
+            DROP INDEX IF EXISTS idx_audit_entity;
             ALTER TABLE audit_log RENAME TO audit_log_old;
         """)
         conn.executescript(SCHEMA)

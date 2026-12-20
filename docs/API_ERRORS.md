@@ -71,7 +71,7 @@ Statuses in this table are checked against the code by the test suite.
 | `PROPOSAL_REJECTED` | 422 | `ACTION_REJECTED` | The AI proposal failed the server's guardrails (it cited evidence that does not exist, or a revise/reverse proposal had no revised text) and was not stored. |
 | `INVALID_INPUT` | 422 | `ACTION_REJECTED` | The values are well-formed but the domain refuses them. See the message. |
 | `INTERNAL_ERROR` | 500 | `SERVER_ERROR` | An unexpected server error. Nothing about it is revealed to the client; quote `request_id` to the operator. Safe to retry only reads, or writes that carried an `Idempotency-Key`. |
-| `SERVICE_UNAVAILABLE` | 503 | `SERVER_ERROR` | A dependency (the database) is busy or unavailable. Retry after `Retry-After`. |
+| `SERVICE_UNAVAILABLE` | 503 | `SERVER_ERROR` | A dependency (the database) is busy or unavailable, **or the server is shutting down and refuses new writes** (`POST`/`PUT`/`PATCH`/`DELETE`; reads are still served). Retry after `Retry-After`; a retry with the same `Idempotency-Key` is safe. A refusal while shutting down is expected, so it is not recorded as a security event. |
 
 ## Which status for which situation
 

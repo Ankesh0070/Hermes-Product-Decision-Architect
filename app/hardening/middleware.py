@@ -25,6 +25,8 @@ from starlette.routing import Match
 from . import context
 from .auth import DEV_PRINCIPAL, KeyStore
 from .context import RequestContext
+from ..operations.lifecycle import Lifecycle
+from ..operations.metrics import DECISION_ROUTES, REFUSAL_CODES, Metrics, method_label, rate_limit_scope
 from .errors import ApiError, ErrorCode, error_response, event_type_for
 from .opsstore import OpsStore
 from .policy import PUBLIC, ROLE_PERMISSIONS, ROUTE_POLICY
@@ -41,6 +43,7 @@ SECURITY_HEADERS = {
     "Referrer-Policy": "no-referrer",
 }
 MUTATING = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+HEALTH_ROUTES = frozenset({"/health", "/health/live", "/health/ready"})   # probes: quiet when fine, never a security event
 BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 IDEMPOTENCY_KEY_RE = re.compile(r"[A-Za-z0-9._:-]{8,128}")
 MAX_STORED_RESPONSE = 1024 * 1024
@@ -54,9 +57,11 @@ async def _reject(scope, receive, send, err: ApiError) -> None:
 
 # ---------------------------------------------------------------------------------------------------------------
 class RequestContextMiddleware:
-    def __init__(self, app, *, ops: OpsStore):
+    def __init__(self, app, *, ops: OpsStore, metrics: Optional[Metrics] = None, lifecycle: Optional[Lifecycle] = None):
         self.app = app
         self.ops = ops
+        self.metrics = metrics
+        self.lifecycle = lifecycle
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -68,6 +73,8 @@ class RequestContextMiddleware:
             method=scope["method"], path=scope["path"], client_ip=str(client[0]))
         scope["hermes.ctx"] = ctx
         token = context.activate(ctx)
+        if self.lifecycle is not None:
+            self.lifecycle.enter()
         started = False
 
         async def send_wrapper(message):
@@ -83,7 +90,16 @@ class RequestContextMiddleware:
 
         try:
             try:
-                await self.app(scope, receive, send_wrapper)
+                if self.lifecycle is not None and self.lifecycle.draining and scope["method"] in MUTATING:
+                    # Shutting down: a write started now could be cut off half way. Refuse it cleanly so the caller
+                    # retries on another instance (idempotency keys make that retry safe). Reads still work.
+                    ctx.route, ctx.record_event = "(draining)", False
+                    resp = error_response(ErrorCode.SERVICE_UNAVAILABLE, 503,
+                                          "The server is shutting down. Retry shortly; it will be handled by another instance.",
+                                          headers={"Retry-After": "5", "Connection": "close"})
+                    await resp(scope, receive, send_wrapper)
+                else:
+                    await self.app(scope, receive, send_wrapper)
             except Exception as exc:                                  # noqa: BLE001 - last line of defence
                 log.error("unhandled %s on %s %s request_id=%s", type(exc).__name__, ctx.method, ctx.route or ctx.path,
                           ctx.request_id, exc_info=True)
@@ -98,15 +114,25 @@ class RequestContextMiddleware:
                 await resp(scope, receive, send_wrapper)
         finally:
             context.deactivate(token)
-            self._finish(ctx)
+            try:
+                self._finish(ctx)
+            finally:
+                if self.lifecycle is not None:
+                    self.lifecycle.leave()
 
     def _finish(self, ctx: RequestContext) -> None:
         status = ctx.status or 0
         principal = ctx.principal
-        access_log.info(json.dumps({
-            "request_id": ctx.request_id, "method": ctx.method, "route": ctx.route or "(unmatched)", "status": status,
-            "ms": round((time.monotonic() - ctx.started) * 1000, 1), "principal": getattr(principal, "id", None),
-            "error": ctx.error_code, "replay": ctx.idempotent_replay or None}))
+        route = ctx.route or "(unmatched)"
+        latency = time.perf_counter() - ctx.started
+        try:
+            self._access_log(ctx, status, route, principal, latency)
+        except Exception:                                             # noqa: BLE001 - observability must never fail a request
+            log.exception("could not write the access log")
+        try:
+            self._count(ctx, status, route, latency)
+        except Exception:                                             # noqa: BLE001
+            log.exception("could not update metrics")
         if status < 400 or not ctx.record_event:
             return
         if ctx.method in ("GET", "HEAD") and status == 404:           # a missing record on a read is not a security event
@@ -117,6 +143,51 @@ class RequestContextMiddleware:
             method=ctx.method, route=ctx.route or "(unmatched)", path=ctx.path,
             principal_id=getattr(principal, "id", None), role=getattr(principal, "role", None),
             client_ip=ctx.client_ip, detail=ctx.event_detail)
+
+    @staticmethod
+    def _access_log(ctx: RequestContext, status: int, route: str, principal, latency: float) -> None:
+        """One structured line per request (docs/OPERATIONS.md, 'Logs'). The route is the TEMPLATE, never the URL, and
+        nothing from the request body or query string is logged."""
+        if route in HEALTH_ROUTES:
+            level = logging.DEBUG if status < 400 else logging.WARNING      # probes every few seconds: silent unless failing
+        elif status >= 500 and ctx.record_event:
+            level = logging.ERROR
+        elif status >= 500:
+            level = logging.WARNING                                         # a refusal while draining is expected, not an incident
+        else:
+            level = logging.INFO
+        fields = {
+            "request_id": ctx.request_id, "actor": getattr(principal, "actor", None),
+            "principal": getattr(principal, "id", None), "role": getattr(principal, "role", None),
+            "method": ctx.method, "route": route, "status_code": status, "latency_ms": round(latency * 1000, 1),
+            "client_ip": ctx.client_ip, "error_code": ctx.error_code}
+        if ctx.idempotent_replay:
+            fields["idempotent_replay"] = True
+        access_log.log(level, "%s %s -> %s", ctx.method, route, status, extra={"event": "http_request", "fields": fields})
+
+    def _count(self, ctx: RequestContext, status: int, route: str, latency: float) -> None:
+        m = self.metrics
+        if m is None:
+            return
+        method = method_label(ctx.method)
+        m.inc("hermes_http_requests_total", {"method": method, "route": route, "status": status})
+        m.observe("hermes_http_request_duration_seconds", latency, {"method": method, "route": route})
+        if ctx.idempotent_replay:
+            m.inc("hermes_idempotent_replays_total")
+        if status >= 400 and route not in HEALTH_ROUTES:                    # a 503 from /health/ready is a report, not an error
+            code = ctx.error_code or "HTTP_ERROR"
+            m.inc("hermes_http_errors_total", {"error_code": code, "status": status})
+            if route != "(draining)" and not (ctx.method in ("GET", "HEAD") and status == 404):
+                m.inc("hermes_security_events_total", {"event_type": event_type_for(code)})
+            if code == ErrorCode.RATE_LIMITED.value:
+                m.inc("hermes_rate_limit_events_total", {"scope": rate_limit_scope(ctx.event_detail)})
+        decision = DECISION_ROUTES.get((ctx.method, route))
+        if decision and not ctx.idempotent_replay:                           # a replay is the same decision, counted once
+            kind, outcome = decision
+            if 200 <= status < 300:
+                m.inc("hermes_decisions_total", {"kind": kind, "outcome": outcome})
+            elif status >= 400 and ctx.error_code in REFUSAL_CODES:
+                m.inc("hermes_decisions_total", {"kind": kind, "outcome": "refused"})
 
 
 # ---------------------------------------------------------------------------------------------------------------

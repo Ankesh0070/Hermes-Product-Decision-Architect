@@ -136,3 +136,36 @@ Design decisions worth knowing:
   codes; messages and statuses are unchanged.
 * **`create_app(settings, rate_limiter=...)`** builds an isolated app (tests build many); `app.api:app` is `create_app()`
   from the environment.
+
+## Production operations layer
+
+`app/operations/` adds what running the service needs, on top of the hardening layer and without changing the decision engine.
+Full detail and every setting: [OPERATIONS.md](OPERATIONS.md); procedures: [RUNBOOK.md](RUNBOOK.md), [INCIDENT_RESPONSE.md](INCIDENT_RESPONSE.md).
+
+| Module | Responsibility |
+|---|---|
+| `logs.py` | JSON / text formatters, secret redaction, `configure_logging` (idempotent, restorable), `log_event`. |
+| `metrics.py` | In-process registry (counters, gauges, a histogram), bounded cardinality, Prometheus text. `CATALOG` is the single list of metrics. |
+| `lifecycle.py` | `STARTING -> READY -> DRAINING -> STOPPED`, in-flight accounting, `wait_idle`, signal handlers. |
+| `database.py` | The decision database handle (one lazily opened connection per app, a read-only ping, a clean close). |
+| `health.py` | `ReadinessProbe`: the checks behind `/health/ready`, cached for a second, with thin bodies. |
+| `integrity.py` | Read-only checks shared by start-up, backup and `check`: SQLite integrity, hash chains, row counts. |
+| `startup.py` | Fail-closed start-up: crash recovery, read-only integrity check, backup-then-migrate, version checks. |
+| `backup.py` | Online backup with a manifest, verification, retention, and restore that never deletes. |
+| `auditquery.py` | `GET /audit/events`: validated filters, keyset pagination, fully parameterised SQL. |
+| `cli.py` | `python -m app.operations <backup|list-backups|verify-backup|restore|check|migrate|serve>`. |
+
+Where it plugs in: `RequestContextMiddleware` (the outermost one) counts in-flight requests, refuses new writes while draining,
+writes the access log line and updates the metrics, all in one place (`_finish`); `create_app` builds the `Database`,
+`Metrics`, `Lifecycle` and `ReadinessProbe`, runs the start-up checks in the lifespan, and tears everything down in order.
+
+Design decisions worth knowing:
+
+* **Fail closed, and say why.** A database that is newer, interrupted, unreadable, or fails its hash chains stops the start;
+  nothing is "fixed" silently. The refusal never modifies the file (the check reads it read-only, before `connect()` can re-create a trigger).
+* **A schema version stamp** (`PRAGMA user_version`, `db.SCHEMA_VERSION`) lets an old build refuse a newer database and lets start-up decide, before touching anything, whether to back up and migrate.
+* **Backups are verified artefacts**, not copies: manifest + checksum + re-verification before any restore. An unverified backup is kept but can never be restored or pruned.
+* **Probes are public and thin; reasons go to the log.** Liveness checks nothing but the event loop, so a busy database cannot cause a restart storm.
+* **Metrics labels are templates, never values**: no person, key, product or URL ever becomes a label.
+* **`get_conn` reads `app.state.database`** (it used to be a module global), so every app instance owns and closes its own connection.
+* **A hot journal is recovered, not refused**: a read-only open cannot recover one, so start-up copies the crash image and lets SQLite roll back.
