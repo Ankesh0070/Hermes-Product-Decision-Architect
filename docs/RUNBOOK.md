@@ -73,8 +73,9 @@ treat it as an incident (INCIDENT_RESPONSE.md section 5).
 
 ## 4. Upgrade
 
-1. **Read the release notes** for a schema change. A new schema number means the database is migrated on first start and
-   **the old code can no longer open it**: rolling back then means restoring the backup from step 2.
+1. **Read the release notes** for a schema change. A new schema number means the database is migrated on first start, and a
+   build that has the version guard (this release and every later one) **refuses to open a newer schema**: rolling back then
+   means restoring the backup from step 2. (The release *before* this one has no guard: see section 5.)
 2. **Back up, and verify the backup.**
    ```powershell
    python -m app.operations backup
@@ -97,8 +98,13 @@ Decide by what changed:
 | Code only, same schema (the log said `"db_state":"current"`) | Deploy the previous code and start it. Nothing else. |
 | The schema changed (the log said `"db_state":"migrated"`) | Stop the service. Deploy the previous code. **Restore the pre-upgrade backup** (section 7). Start. Verify. Anything written since the upgrade is **not** in that backup: list it first (`GET /audit/events?since=<upgrade time>`) so it can be re-entered. |
 
-The previous code will refuse to start on the newer schema (`... supports up to N`). That refusal is deliberate and is
-how you know you need the restore.
+A build with the version guard (this release and later) refuses to start on a newer schema (`... supports up to N`). That
+refusal is deliberate and is how you know you need the restore.
+
+**The one exception is the very first upgrade, from the release before the guard existed** (commit `a547a20`, "production
+hardening", and anything older). That code has no version check, so it will open a migrated database without complaint. The
+v2 migration only adds indexes, and in the rehearsal that older code read the migrated file and its hash chain verified, but
+nothing guarantees it for later schemas: restore the pre-upgrade backup anyway, so you roll back to a file that code actually wrote.
 
 ## 6. Backups
 

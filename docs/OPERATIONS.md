@@ -306,7 +306,8 @@ unreadable-file refusals always apply. Use `warn` only to get an investigation e
 **Schema versions** are stamped in SQLite's `user_version`. Migrations are additive and idempotent (new tables, new
 indexes); nothing a version already wrote is ever rewritten. A database from before versioning (`user_version` 0) is
 backed up, migrated and stamped on its first start. **Rolling back the code after a migration means restoring the
-pre-migration backup**: the old build refuses a newer schema, deliberately.
+pre-migration backup**: a build with this guard refuses a newer schema, deliberately. (The release before the guard existed
+has no such check and opens a migrated file silently: restore the backup anyway; see RUNBOOK section 5.)
 
 **After a crash.** A power cut in the middle of a write leaves a rollback journal (`hermes.db-journal`). SQLite undoes the
 half-written transaction the next time the file is opened read-write, but a read-only open cannot, and fails. So start-up
