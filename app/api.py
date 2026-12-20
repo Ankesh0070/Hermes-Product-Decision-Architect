@@ -39,9 +39,36 @@ router = APIRouter()
 _state: dict = {}
 
 
-def get_conn(request: Request):
-    """The decision database of the app serving this request. Opened on first use; closed on shutdown."""
-    return request.app.state.database.connection()
+async def get_conn(request: Request):
+    """The decision database of the app serving this request, held EXCLUSIVELY until the request is finished (a
+    second request waits, up to HERMES_DB_BUSY_TIMEOUT_MS, then gets 503). Opened on first use; closed on shutdown.
+
+    An async dependency on purpose: waiting for the lock happens on the event loop, never on a pool thread, and the
+    endpoint itself still runs in the pool. See operations/database.py for why the connection cannot be shared freely."""
+    database = request.app.state.database
+    lease = await database.lease()
+    request.state.db_lease = lease
+    try:
+        yield database.connection()
+    finally:
+        lease.release()
+
+
+def _without_database(request: Request, fn):
+    """Wrap a slow callable that does not touch the database (the AI call, up to its timeout) so the request hands the
+    connection back while it waits: one slow proposal must not freeze every other request. The lease is taken again
+    before the caller continues. No lease (tests that override get_conn) means nothing to hand back."""
+    lease = getattr(request.state, "db_lease", None)
+    if lease is None:
+        return fn
+
+    def wrapped(*args, **kwargs):
+        lease.release()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            lease.reacquire()
+    return wrapped
 
 
 def get_proposer():
@@ -217,8 +244,8 @@ def analyze(evidence_id: PathId, conn=Depends(get_conn)):
 
 
 @router.post("/analyses/{analysis_id}/propose")
-def propose(analysis_id: PathId, conn=Depends(get_conn), proposer=Depends(get_proposer)):
-    return _call(service.propose, conn, analysis_id, proposer)
+def propose(analysis_id: PathId, request: Request, conn=Depends(get_conn), proposer=Depends(get_proposer)):
+    return _call(service.propose, conn, analysis_id, _without_database(request, proposer))
 
 
 @router.get("/proposals/{proposal_id}")
@@ -555,9 +582,9 @@ def create_app(settings: Optional[Settings] = None, *, rate_limiter: Optional[Ra
     limiter. Raises ConfigError on an unsafe or malformed configuration (see hardening/settings.py)."""
     settings = (settings if settings is not None else Settings.from_env()).validate()
     keystore = KeyStore.from_settings(settings)
-    ops = OpsStore(settings.ops_db_path)
+    ops = OpsStore(settings.ops_db_path, timeout_seconds=settings.db_busy_timeout_ms / 1000.0)
     limiter = rate_limiter if rate_limiter is not None else InMemoryRateLimiter()   # not `or`: an empty limiter is falsy
-    database = Database(settings.db_path)
+    database = Database(settings.db_path, settings.db_busy_timeout_ms)
     metrics_registry = Metrics()
     lifecycle = Lifecycle()
     state_holder: dict = {"startup_report": None}

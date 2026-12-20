@@ -73,6 +73,7 @@ class Settings:
     auto_migrate: bool = True                 # False: a database that needs migrating stops start-up until you migrate it
     shutdown_grace_seconds: int = 20          # how long to wait for running requests before closing the databases
     backup_dir: str = "backups"               # where start-up writes its pre-migration backup (and the CLI default)
+    db_busy_timeout_ms: int = 5000            # longest a request waits for the database (lock or SQLite busy) before 503
 
     @property
     def docs_enabled(self) -> bool:
@@ -102,6 +103,7 @@ class Settings:
             auto_migrate=True if _bool(env, "HERMES_AUTO_MIGRATE") is None else bool(_bool(env, "HERMES_AUTO_MIGRATE")),
             shutdown_grace_seconds=_int(env, "HERMES_SHUTDOWN_GRACE_SECONDS", 20),
             backup_dir=(env.get("HERMES_BACKUP_DIR") or "").strip() or "backups",
+            db_busy_timeout_ms=_int(env, "HERMES_DB_BUSY_TIMEOUT_MS", 5000),
         )
 
     def validate(self) -> "Settings":
@@ -126,4 +128,6 @@ class Settings:
             raise ConfigError(f"HERMES_STARTUP_CHECKS must be one of {STARTUP_CHECK_MODES}, got {self.startup_checks!r}")
         if not 0 <= self.shutdown_grace_seconds <= 300:
             raise ConfigError("HERMES_SHUTDOWN_GRACE_SECONDS must be between 0 and 300")
+        if not 100 <= self.db_busy_timeout_ms <= 60_000:
+            raise ConfigError("HERMES_DB_BUSY_TIMEOUT_MS must be between 100 and 60000")
         return self

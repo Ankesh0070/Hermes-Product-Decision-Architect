@@ -42,6 +42,7 @@ unsafe value stops the start with a message naming the variable; nothing is sile
 | `HERMES_AUTO_MIGRATE` | `true` | `true`, `false` | `false`: a database that needs migrating stops the start until you run `migrate` yourself. |
 | `HERMES_SHUTDOWN_GRACE_SECONDS` | `20` | 0 to 300 | How long to wait for running requests when stopping (section 9). |
 | `HERMES_BACKUP_DIR` | `backups` | a directory | Where the pre-migration backup, crash images and the CLI's default backups go. |
+| `HERMES_DB_BUSY_TIMEOUT_MS` | `5000` | 100 to 60000 | The longest a request waits for the database (another request, or a lock a backup holds) before it answers `503`. |
 
 ### Application (not operational, listed so nothing is undocumented)
 
