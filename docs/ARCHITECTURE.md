@@ -1,7 +1,7 @@
 # Architecture
 
 ```
- Streamlit UI  ──HTTP──>  FastAPI (app/api.py)
+ Operator console (Streamlit, ui/)  ──HTTP──>  FastAPI (app/api.py)
                               │
                          app/service.py   (workflow, the only place that writes)
         ┌──────────┬──────────┼───────────────┬───────────────┐
@@ -26,6 +26,15 @@
 3. `POST /analyses/{id}/propose` -> Claude -> post-checks (guardrails) -> `proposals` row, status `PENDING`.
 4. `POST /proposals/{id}/approve` {approver, confirm: "APPROVE v{N}"} -> inserts `decision_versions` N+1.
    `POST /proposals/{id}/reject` marks proposal `REJECTED`. Nothing else changes.
+
+## Operator console (`ui/`)
+`ui/streamlit_app.py` is the single entry point (`st.navigation`); `ui/console_pages/` holds one-line launchers and `ui/hermes_console/`
+the code: `client.py` (the only thing that talks to the API: typed methods, error classification, key kept private, an
+`Idempotency-Key` on every `POST`), `auth.py` / `identity.py` (sign-in; who the API says you are), `format.py` (pure wording and
+row-building functions, unit-tested), `components.py` / `renderers.py` (loading, empty, error and permission-denied states; evidence, comparison
+and intelligence widgets) and `views/` (one module per page). It never opens the database or imports `app/`.
+Read-only endpoints added for it live in `app/console.py` (`GET /console/overview`, `/decisions`, `/reviews`, `/operations/backups`).
+See [CONSOLE.md](CONSOLE.md).
 
 ## Guardrails (code, after the LLM)
 - Comparability `NOT_COMPARABLE` -> action forced to `NEED_MORE_EVIDENCE`.

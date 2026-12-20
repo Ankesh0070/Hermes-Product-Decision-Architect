@@ -88,6 +88,11 @@ ROUTE_POLICY = {
     ("GET", "/products/{product_id}/audit-check"): AUDIT_READ,
     ("GET", "/security-events"): SECURITY_READ,
     ("GET", "/audit/events"): AUDIT_READ,    # cross-product audit query: filters + pagination
+    # operator console reads (read-only, bounded, keyset-paged; app/console.py)
+    ("GET", "/console/overview"): DECISION_READ,
+    ("GET", "/decisions"): DECISION_READ,
+    ("GET", "/reviews"): DECISION_READ,
+    ("GET", "/operations/backups"): METRICS_READ,
     # operations
     ("GET", "/metrics"): METRICS_READ,
 }

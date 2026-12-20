@@ -71,7 +71,7 @@ the permission it needs; every role is a fixed set of permissions.
 | Permission | viewer | analyst | approver | auditor | admin |
 |---|:-:|:-:|:-:|:-:|:-:|
 | `self:read` (`GET /me`) | yes | yes | yes | yes | yes |
-| `decision:read` (products, decisions, diffs, drafts, reviews, evidence, proposals, gate) | yes | yes | yes | yes | yes |
+| `decision:read` (products, decisions, diffs, drafts, reviews, evidence, proposals, gate, `GET /decisions`, `GET /reviews`, `GET /console/overview`) | yes | yes | yes | yes | yes |
 | `intelligence:read` (review intelligence, trend) | yes | yes | yes | yes | yes |
 | `evidence:write` (submit evidence, analyze) | | yes | yes | | yes |
 | `draft:write` (create drafts, attach evidence) | | yes | yes | | yes |
@@ -81,7 +81,7 @@ the permission it needs; every role is a fixed set of permissions.
 | `product:create` (create a product with its first approved decision) | | | yes | | yes |
 | `audit:read` (`audit-log`, `audit-check`, `GET /audit/events`) | | | | yes | yes |
 | `security:read` (`GET /security-events`) | | | | yes | yes |
-| `metrics:read` (`GET /metrics`) | | | | yes | yes |
+| `metrics:read` (`GET /metrics`, `GET /operations/backups`) | | | | yes | yes |
 
 Design intent: the people who **prepare** a decision (analyst), **make** it (approver) and **audit** it (auditor)
 are different roles. An approver cannot read the audit trail of their own approvals; an auditor cannot change anything.
@@ -227,8 +227,9 @@ searched across products with `GET /audit/events` (section 6 there).
 4. Run **one worker process** (`python -m app.operations serve`, or `uvicorn app.api:app` with no `--workers`): the in-process
    rate limiter is per process and the decision database uses one shared connection. Put the database and `HERMES_OPS_DB_PATH`
    on a backed-up volume, and **schedule `python -m app.operations backup`** (and copy the result off the machine).
-5. Give each person their own key and `actor` name; give the Streamlit UI a key whose `actor` is the person using it
-   (`HERMES_API_KEY`), because a name typed into the UI must equal the key's actor.
+5. Give each person their own key and `actor` name. People sign in to the operator console with their own key
+   (see [CONSOLE.md](CONSOLE.md)); do not set `HERMES_UI_ALLOW_ENV_KEY=true` on a shared host, because the shared
+   `HERMES_API_KEY` would make everyone act as one person.
 6. Ship the JSON logs somewhere durable; review `GET /security-events` regularly. Point the load balancer at `/health/ready`,
    the supervisor at `/health/live`, and Prometheus at `/metrics` with its own `auditor` key.
 7. Leave `HERMES_STARTUP_CHECKS` at `enforce` and `HERMES_AUTO_MIGRATE` at `true` (the migration is backed up first); never run
@@ -253,6 +254,9 @@ documentation names every setting, metric and command.
 
 ## 11. Known limitations
 
+* **The operator console** ([CONSOLE.md](CONSOLE.md)) keeps the signed-in key in the Streamlit server's memory for the
+  session (no cookie, no disk, no URL) and has no logout-everywhere or idle timeout; restarting Streamlit signs everyone out.
+  Hiding a button for a role is a convenience, not a control: the API decides. "Reject needs a reason" is enforced by the console, not the API.
 * **Roles are global.** There are no per-product permissions or tenants: any approver may approve any product.
 * **No four-eyes rule.** The person who authored a draft may also approve it if their role allows both. Separation is
   by role, not by person.
