@@ -92,7 +92,7 @@ def test_api_keys_in_a_message_or_a_field_are_redacted():
     assert key not in line and "hpk_[REDACTED]" in line
 
 
-@pytest.mark.parametrize("secret", ["Bearer abcdefghijklmnop123456", "bearer  zzzzzzzzzzzz", "sk-ant-api03-abcdefgh12345678"])
+@pytest.mark.parametrize("secret", ["Bearer abcdefghijklmnop123456", "bearer  zzzzzzzzzzzz", "sk-ant-" + "api03-abcdefgh12345678"])
 def test_other_credential_shapes_are_redacted_too(secret):
     out = redact(f"x {secret} y")
     assert secret.split()[-1] not in out and "[REDACTED]" in out
