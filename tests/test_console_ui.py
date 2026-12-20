@@ -683,3 +683,44 @@ def test_a_product_name_cannot_inject_into_the_detail_page_either(env):
     sources = rendered_markdown(at)
     assert any("Pricing" in s for s in sources) and [s for s in sources if _re.search(r"(?<!\\)[\[<]", s)] == []
     assert not at.exception
+
+
+def live_markup(sources: list) -> list:
+    """Markdown sources that would render a live link, image or tag. Text inside a code span is literal, so it is not counted."""
+    return [s for s in sources if _re.search(r"(?<!\\)[\[<]", _re.sub(r"`[^`]*`", "", s))]
+
+
+def beacon(field: str, room: int = 500) -> str:
+    return f"![](http://e.t/{field}.png)"[:room]
+
+
+def test_every_free_text_field_of_a_review_is_shown_as_typed_including_the_window(env):
+    """The review page must not turn ANY analyst-controlled field into a live image or link. The window fields are free text in the
+    API (the engine blocks bad dates but still stores and shows them), so they are the easy ones to forget."""
+    pid = env.make_product("Pricing")
+    env.approve_next(pid)
+    body = env.review_body(**{f: beacon(f) for f in ("metric_name", "cohort", "source", "notes")},
+                           window_start=beacon("window_start", 32), window_end="[Approve](http://e.t/go)")
+    created = env.post(f"/products/{pid}/reviews", "analyst", json=body)
+    assert created.status_code == 201, created.text                                    # the API accepts it: the console must cope
+    review = created.json()
+    at = env.sign_in("approver", "reviews")
+    open_review_panel(at, review["id"], evidence=review["validation_status"])
+    sources = rendered_markdown(at)
+    assert any("Window" in s and "window_start.png" in s for s in sources)              # shown...
+    assert live_markup(sources) == [], live_markup(sources)                             # ...but never live
+    assert not at.exception
+
+
+def test_every_free_text_field_of_a_decision_is_shown_as_typed_on_the_detail_page(env):
+    body = env.product_body("Pricing " + beacon("name", 60))
+    for field in ("metric_name", "definition", "numerator_def", "denominator_def", "cohort", "decision_text"):
+        body["decision"][field] = beacon(field)
+    body["decision"]["window_start"], body["decision"]["window_end"] = beacon("window_start", 32), "[Approve](http://e.t/go)"
+    created = env.post("/products", "approver", json=body)
+    assert created.status_code == 200, created.text
+    at = env.sign_in("viewer", "detail")
+    sources = rendered_markdown(at)
+    assert any("Window" in s and "window_start.png" in s for s in sources) and any("Cohort" in s for s in sources)
+    assert live_markup(sources) == [], live_markup(sources)
+    assert not at.exception

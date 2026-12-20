@@ -25,7 +25,7 @@ def decision_summary(decision: dict) -> None:
     with right:
         st.markdown(f"**Decision.** {md(decision['decision_text'])}")
         st.markdown(f"**Metric.** {code(decision['metric_name'])} — {md(decision['definition'])}")
-        st.markdown(f"**Cohort.** {md(decision['cohort'])} · **Window** {decision['window_start']} → {decision['window_end']}")
+        st.markdown(f"**Cohort.** {md(decision['cohort'])} · **Window** {md(decision['window_start'])} → {md(decision['window_end'])}")
         st.markdown(f"**Baseline.** {count_rate(decision['baseline_numerator'], decision['baseline_denominator'])}")
         criteria = decision.get("criteria")
         st.markdown("**Criterion.** " + (f"rate {criteria['operator']} {criteria['threshold']:.4g}" if criteria else "none saved: no pass/fail check"))
@@ -41,7 +41,7 @@ def evidence_item(item: dict, heading: str = "Evidence") -> None:
     """One evidence record: a draft-evidence row, or the evidence carried by a review."""
     st.markdown(f"**{heading}** · {badge(item.get('validation_status'))}")
     st.markdown(f"Source: {md(item.get('source')) or '⚠ none given'} · Cohort: {md(item.get('cohort', DASH))} · "
-                f"Window {item.get('window_start', DASH)} → {item.get('window_end', DASH)}")
+                f"Window {md(item.get('window_start', DASH))} → {md(item.get('window_end', DASH))}")
     st.markdown(f"Result: **{count_rate(item.get('numerator'), item.get('denominator'))}** · metric {code(item.get('metric_name', DASH))}")
     if item.get("notes"):
         st.caption(f"Notes: {md(item['notes'])}")
