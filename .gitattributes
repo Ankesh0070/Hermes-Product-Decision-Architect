@@ -1,0 +1,2 @@
+# Git hooks must keep LF endings even on Windows checkouts (a CRLF shebang breaks them).
+scripts/git-hooks/* text eol=lf

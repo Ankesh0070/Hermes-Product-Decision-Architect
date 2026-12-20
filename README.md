@@ -6,7 +6,8 @@ revision propose karta hai, **explicit approval** maangta hai, aur tabhi naya **
 
 - Maths aur validation **code** karta hai (reproducible). Claude sirf proposal likhta hai (structured, Hinglish).
 - Approval ke bina koi decision nahi badalta. Purana version kabhi edit/delete nahi hota (DB triggers + hash chain).
-- Docs: [PRD](docs/PRD.md) | [Architecture](docs/ARCHITECTURE.md) | [Schema](app/schema.sql)
+- Docs: [PRD](docs/PRD.md) | [Architecture](docs/ARCHITECTURE.md) | [Schema](app/schema.sql) |
+  [Security model](docs/SECURITY.md) | [API error contract](docs/API_ERRORS.md)
 
 ## Setup
 ```powershell
@@ -17,15 +18,25 @@ copy .env.example .env      # phir ANTHROPIC_API_KEY bharo, ya: ant auth login
 ```
 
 ## Run
+The API **requires an API key by default** (see [Production hardening](#production-hardening)). Create one, then start:
 ```powershell
-uvicorn app.api:app --reload          # API: http://127.0.0.1:8000/docs
+python -m app.hardening.keytool new --id me --role admin --actor "Your Name"   # prints the key once + a JSON entry
+# save the entry as keys.json ({"keys": [ ...entry... ]}; git-ignored), then in .env:
+#   HERMES_API_KEYS_FILE=keys.json
+#   HERMES_API_KEY=<the key it printed>      (used by the Streamlit UI)
+uvicorn app.api:app --reload          # API (docs page is off while auth is enforced; see HERMES_ENABLE_DOCS)
 streamlit run ui/streamlit_app.py     # UI
+```
+Local-only shortcut with **no** authentication (refused unless you set both, so it cannot happen by accident):
+```powershell
+$env:HERMES_ENV="development"; $env:HERMES_AUTH_MODE="disabled"; uvicorn app.api:app --reload   # http://127.0.0.1:8000/docs
 ```
 
 ## Tests
 ```powershell
 pytest                                 # offline, fake Claude
 $env:RUN_LIVE="1"; pytest tests/test_live_eval.py -s    # real Claude (paid)
+python scripts/check_repo_hygiene.py   # no secrets / .env / database files tracked by git (also runs in CI)
 ```
 
 ## Flow
@@ -40,7 +51,7 @@ Read: `GET /products`, `/products/{id}/decision`, `/products/{id}/decisions/{ver
 - Sirf proportion metrics (numerator/denominator). Mean/revenue metrics abhi nahi.
 - Metric text strict compare hota hai (case/whitespace ignore). Paraphrase ko mismatch maana jata hai: sahi hai to baseline wording mein dobara submit karo.
 - Criteria (e.g. `>= 0.12`) approve par carry forward hota hai; badalna ho to naya product/decision v1 se.
-- Auth nahi hai; `approved_by` self-declared hai. Production se pehle login lagao.
+- Auth ab hai (API keys + roles), lekin login/SSO nahi, roles global hain (per-product nahi), aur rate limiter per-process hai. Poori list: [docs/SECURITY.md](docs/SECURITY.md#11-known-limitations).
 
 ## Evidence validation (linked to a draft)
 
@@ -116,3 +127,25 @@ review. Pure code, advisory only: it never changes gates or approval rules.
   `REVIEW_APPROVED` and `REVIEW_REJECTED`. `GET /products/{id}/audit-check` reconciles the log against versions,
   reviews, drafts and proposals and lists anything missing.
 
+## Production hardening
+
+Every endpoint except `GET /health` needs `Authorization: Bearer <key>`. Details, defaults and the deployment
+checklist are in [docs/SECURITY.md](docs/SECURITY.md); the error format is in [docs/API_ERRORS.md](docs/API_ERRORS.md).
+
+| What | How it behaves |
+|---|---|
+| Authentication | Static API keys; only their SHA-256 digests are stored. Enforced by default; cannot be disabled in `HERMES_ENV=production`. No keys configured = the server refuses to start. |
+| Authorization | Roles `viewer`, `analyst`, `approver`, `auditor`, `admin`. Default deny: a route with no rule is `403`. Analysts prepare, approvers decide, auditors read the audit trail and `GET /security-events`. |
+| Names on decisions | `approver` / `reviewer` / `author` / `submitted_by` / `approved_by` must be the caller's own name (`403 ACTOR_MISMATCH`). |
+| Idempotency | `Idempotency-Key` header on any `POST`: a retry returns the original answer and never acts twice. `HERMES_REQUIRE_IDEMPOTENCY_KEY=true` makes it mandatory. |
+| Errors | One envelope `{"error": {"code", "message", "status", "request_id"}, "detail"}` with stable codes. Nothing from the server's internals or from your input is echoed back. |
+| Limits | Body 256 KiB, JSON only, field length / range caps, strict booleans, no `NaN`. |
+| Rate limits | In-process token bucket (120 reads and 30 writes per minute per key; 10 failed logins per minute per address). `create_app(rate_limiter=...)` swaps in your own. |
+| Correlation | `X-Request-ID` on every response, on the error body, on every audit row it caused and on its security event. |
+| Security events | Denied / invalid / refused requests are stored append-only (`GET /security-events`). Keys, bodies and idempotency keys are never stored. |
+| Secrets | `.env`, databases, key files and private keys are git-ignored; `scripts/check_repo_hygiene.py` fails CI if one is tracked or a token shape appears in any tracked file. |
+
+Settings (all optional; see `.env.example`): `HERMES_ENV`, `HERMES_AUTH_MODE`, `HERMES_API_KEYS_FILE`,
+`HERMES_RATE_LIMIT_PER_MINUTE`, `HERMES_RATE_LIMIT_WRITES_PER_MINUTE`, `HERMES_AUTH_FAIL_LIMIT_PER_MINUTE`,
+`HERMES_MAX_BODY_BYTES`, `HERMES_REQUIRE_IDEMPOTENCY_KEY`, `HERMES_IDEMPOTENCY_TTL_SECONDS`, `HERMES_ENABLE_DOCS`,
+`HERMES_OPS_DB_PATH`.

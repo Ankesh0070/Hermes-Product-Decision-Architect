@@ -4,11 +4,22 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:   # manual run on any branch, e.g. to check a branch before its pull request exists
 
 permissions:
   contents: read
 
 jobs:
+  hygiene:
+    # Fails if a secret, .env file or database file is tracked by git (see docs/SECURITY.md, section 8).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python scripts/check_repo_hygiene.py
+
   test:
     runs-on: ubuntu-latest
     strategy:

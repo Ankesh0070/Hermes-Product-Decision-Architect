@@ -14,7 +14,7 @@ import json
 from datetime import date
 
 from .db import now
-from .service import METRIC_FIELDS, Conflict, NotFound
+from .service import METRIC_FIELDS, AlreadyDecided, Conflict, NotFound
 from .validation import BLOCKING, WARNING, _norm
 
 VALID, WARN, BLOCKED = "VALID", "WARNING", "BLOCKED"
@@ -125,7 +125,7 @@ def add_evidence(conn, draft_id: int, ev: dict) -> dict:
     if not draft:
         raise NotFound("draft not found")
     if draft["status"] != "PENDING":
-        raise Conflict(f"draft already {draft['status']}; evidence sirf PENDING draft par lag sakta hai")
+        raise AlreadyDecided(f"draft already {draft['status']}; evidence sirf PENDING draft par lag sakta hai")
     missing = [k for k in _REQUIRED if k not in ev]
     if missing:
         raise ValueError("missing fields: " + ", ".join(missing))

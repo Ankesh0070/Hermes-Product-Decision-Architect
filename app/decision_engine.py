@@ -13,8 +13,8 @@ from datetime import date
 from . import audit
 from . import evidence_validation as evval
 from .db import latest_version, now, verify_chain
-from .service import (METRIC_FIELDS, VERDICTS, Conflict, EvidenceBlocked, InvalidApproval, NotFound,
-                      WarningsNotAcknowledged, _insert_version, describe_change)
+from .service import (METRIC_FIELDS, VERDICTS, AlreadyDecided, Conflict, EvidenceBlocked, InvalidApproval, NotFound,
+                      StaleVersion, WarningsNotAcknowledged, _insert_version, describe_change)
 
 OPERATORS = {">=", ">", "<=", "<"}
 DIFF_FIELDS = ["verdict", "decision_text", *METRIC_FIELDS, "baseline_numerator", "baseline_denominator", "criteria"]
@@ -174,10 +174,10 @@ def approve_draft(conn, draft_id: int, approver: str, confirm: str, acknowledge_
     if not approver.strip():
         raise InvalidApproval("approver ka naam zaroori hai")
     if d["status"] != "PENDING":
-        raise Conflict(f"draft already {d['status']}")
+        raise AlreadyDecided(f"draft already {d['status']}")
     latest = latest_version(conn, d["product_id"])
     if latest["version"] != d["base_version"]:
-        raise Conflict("Decision ka version aage badh chuka hai; naya draft banao.")
+        raise StaleVersion("Decision ka version aage badh chuka hai; naya draft banao.")
     gate = approval_gate(conn, draft_id)
     if gate["decision"] == "BLOCKED":
         _refuse(conn, d, approver, "EVIDENCE_BLOCKED", gate)
@@ -211,7 +211,7 @@ def reject_draft(conn, draft_id: int, reviewer: str) -> dict:
     if not reviewer.strip():
         raise InvalidApproval("reviewer ka naam zaroori hai")
     if d["status"] != "PENDING":
-        raise Conflict(f"draft already {d['status']}")
+        raise AlreadyDecided(f"draft already {d['status']}")
     with conn:
         conn.execute("UPDATE decision_drafts SET status='REJECTED', decided_by=?, decided_at=? WHERE id=?",
                      (reviewer.strip(), now(), draft_id))

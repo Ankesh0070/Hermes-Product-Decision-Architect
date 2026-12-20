@@ -1,7 +1,9 @@
-from typing import Literal, Optional
+import logging
+from contextlib import asynccontextmanager
+from typing import Annotated, Literal, Optional
 
-from fastapi import Depends, FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, FastAPI, Path, Query, Request
+from pydantic import BaseModel, Field, StrictBool
 
 from . import config, service
 from . import audit
@@ -10,8 +12,20 @@ from . import decision_engine as engine
 from . import evidence_validation as evval
 from .agent import make_claude_proposer
 from .db import connect, verify_chain
+from .hardening import context as request_context
+from .hardening.auth import KeyStore
+from .hardening.errors import EVENT_TYPES, ApiError, ErrorCode, install_handlers
+from .hardening.limits import (LEN_ACTOR, LEN_CONFIRM, LEN_DATE, LEN_LONG, LEN_NAME, LEN_SHORT, LEN_TEXT,
+                               MAX_COUNT, MAX_ID, MAX_THRESHOLD, text)
+from .hardening.middleware import (IdempotencyMiddleware, InputGuardMiddleware, RequestContextMiddleware,
+                                   SecurityGateMiddleware)
+from .hardening.opsstore import OpsStore
+from .hardening.ratelimit import InMemoryRateLimiter, RateLimiter
+from .hardening.settings import ConfigError, Settings
 
-app = FastAPI(title="Hermes Product Decision Architect", version="0.1.0")
+log = logging.getLogger("hermes.api")
+
+router = APIRouter()
 
 _state: dict = {}
 
@@ -29,213 +43,263 @@ def get_proposer():
     return _state["proposer"]
 
 
+# ---------- input types: every string is length-capped, every number range-capped ----------
+Name = text(LEN_NAME)
+Actor = text(LEN_ACTOR)
+Short = text(LEN_SHORT)
+Txt = text(LEN_TEXT)
+Long = text(LEN_LONG)
+Day = text(LEN_DATE)           # free text on purpose: the engine validates dates (and BLOCKs bad evidence) itself
+Confirm = text(LEN_CONFIRM)
+Count = Annotated[int, Field(ge=-MAX_COUNT, le=MAX_COUNT)]   # lenient: out-of-range-for-statistics is recorded as BLOCKED
+# Ids keep the old behaviour (an unknown id is a 404) but can no longer overflow SQLite's INTEGER and crash the query.
+PathId = Annotated[int, Path(ge=-MAX_ID, le=MAX_ID)]
+QueryVersion = Annotated[int, Query(ge=-MAX_ID, le=MAX_ID)]
+
+
 # ---------- request models ----------
 class Criteria(BaseModel):
     operator: Literal[">=", ">", "<=", "<"]
-    threshold: float
+    threshold: float = Field(allow_inf_nan=False, ge=-MAX_THRESHOLD, le=MAX_THRESHOLD)
 
 
 class MetricSpec(BaseModel):
-    metric_name: str = Field(min_length=1)
-    definition: str = Field(min_length=1)
-    numerator_def: str = Field(min_length=1)
-    denominator_def: str = Field(min_length=1)
-    cohort: str = Field(min_length=1)
-    window_start: str
-    window_end: str
+    metric_name: Name = Field(min_length=1)
+    definition: Txt = Field(min_length=1)
+    numerator_def: Txt = Field(min_length=1)
+    denominator_def: Txt = Field(min_length=1)
+    cohort: Short = Field(min_length=1)
+    window_start: Day
+    window_end: Day
 
 
 class DecisionIn(MetricSpec):
     verdict: Literal["GO", "NO_GO", "HOLD"]
-    decision_text: str = Field(min_length=1)
-    baseline_numerator: int = Field(ge=0)
-    baseline_denominator: int = Field(gt=0)
+    decision_text: Long = Field(min_length=1)
+    baseline_numerator: int = Field(ge=0, le=MAX_COUNT)
+    baseline_denominator: int = Field(gt=0, le=MAX_COUNT)
     criteria: Optional[Criteria] = None
 
 
 class ProductIn(BaseModel):
-    name: str = Field(min_length=1)
-    approved_by: str = Field(min_length=1)
+    name: Name = Field(min_length=1)
+    approved_by: Actor = Field(min_length=1)
     decision: DecisionIn
 
 
 class EvidenceIn(MetricSpec):
-    numerator: int = Field(ge=0)
-    denominator: int = Field(gt=0)
-    source: str = Field(min_length=1)
-    notes: str = ""
+    numerator: int = Field(ge=0, le=MAX_COUNT)
+    denominator: int = Field(gt=0, le=MAX_COUNT)
+    source: Short = Field(min_length=1)
+    notes: Long = ""
 
 
 class DraftEvidenceIn(MetricSpec):
     """Source may be empty on purpose: the engine records it as BLOCKED (MISSING_SOURCE) instead of a 422.
-    Counts and dates are plain values for the same reason."""
-    numerator: int
-    denominator: int
-    source: str = ""
-    notes: str = ""
+    Counts and dates are plain values for the same reason (but still range- and length-capped)."""
+    numerator: Count
+    denominator: Count
+    source: Short = ""
+    notes: Long = ""
 
 
 class ApproveIn(BaseModel):
-    approver: str
-    confirm: str   # must be exactly "APPROVE v<next version>"
+    approver: Actor
+    confirm: Confirm   # must be exactly "APPROVE v<next version>"
 
 
 class DraftApproveIn(ApproveIn):
-    acknowledge_warnings: bool = False   # required when the draft's evidence has WARNINGs
+    acknowledge_warnings: StrictBool = False   # a real JSON true is required: "yes" or 1 do not count as consent
 
 
 class RejectIn(BaseModel):
-    reviewer: str
+    reviewer: Actor
+
+
+# ---------- errors and identity ----------
+# Most specific first: subclasses must be tested before their parents.
+_DOMAIN_ERRORS = (
+    (service.EvidenceBlocked, ErrorCode.EVIDENCE_BLOCKED),
+    (service.AlreadyDecided, ErrorCode.ALREADY_DECIDED),
+    (service.StaleVersion, ErrorCode.STALE_VERSION),
+    (service.Conflict, ErrorCode.CONFLICT),
+    (service.NotFound, ErrorCode.NOT_FOUND),
+    (service.WarningsNotAcknowledged, ErrorCode.WARNINGS_NOT_ACKNOWLEDGED),
+    (service.InvalidApproval, ErrorCode.INVALID_APPROVAL),
+    (service.ProposalRejected, ErrorCode.PROPOSAL_REJECTED),
+    (ValueError, ErrorCode.INVALID_INPUT),
+)
 
 
 def _call(fn, *a, **kw):
     try:
         return fn(*a, **kw)
-    except service.NotFound as e:
-        raise HTTPException(404, str(e))
-    except service.Conflict as e:
-        raise HTTPException(409, str(e))
-    except (service.InvalidApproval, service.ProposalRejected) as e:
-        raise HTTPException(422, str(e))
-    except ValueError as e:
-        raise HTTPException(422, str(e))
+    except Exception as e:                                   # noqa: BLE001 - re-raised unless it is a known domain error
+        for exc_type, code in _DOMAIN_ERRORS:
+            if isinstance(e, exc_type):
+                raise ApiError(code, str(e)) from e
+        raise
+
+
+def _actor(claimed: str, field: str) -> str:
+    """With authentication on, the name recorded on an approval / draft / review must be the authenticated caller's
+    own: a key holder cannot approve "as" someone else. In local-dev mode (auth disabled) the name is taken as given."""
+    ctx = request_context.current()
+    principal = ctx.principal if ctx else None
+    if principal is None or principal.anonymous:
+        return claimed
+    if principal.actor is None or claimed != principal.actor:      # a key with no name can never vouch for one: fail closed
+        raise ApiError(ErrorCode.ACTOR_MISMATCH, f"'{field}' must be the authenticated caller's own name.",
+                       event_detail={"field": field})
+    return claimed
 
 
 # ---------- endpoints ----------
-@app.get("/health")
+@router.get("/health")
 def health():
     return {"ok": True}
 
 
-@app.post("/products")
+@router.get("/me")
+def whoami(request: Request):
+    """Who the server thinks you are, and what you may do."""
+    ctx = request_context.current()
+    p = ctx.principal if ctx else None
+    return {"id": p.id, "actor": p.actor, "role": p.role, "permissions": sorted(p.permissions),
+            "auth_mode": request.app.state.settings.auth_mode}
+
+
+@router.post("/products")
 def create_product(body: ProductIn, conn=Depends(get_conn)):
-    d = body.decision.model_dump()
-    return _call(service.create_product_with_decision, conn, body.name, d, body.approved_by)
+    approved_by = _actor(body.approved_by, "approved_by")
+    return _call(service.create_product_with_decision, conn, body.name, body.decision.model_dump(), approved_by)
 
 
-@app.get("/products/{product_id}/decisions")
-def decisions(product_id: int, conn=Depends(get_conn)):
+@router.get("/products/{product_id}/decisions")
+def decisions(product_id: PathId, conn=Depends(get_conn)):
     return {"versions": service.history(conn, product_id), "chain": verify_chain(conn, product_id)}
 
 
-@app.post("/products/{product_id}/evidence")
-def add_evidence(product_id: int, body: EvidenceIn, conn=Depends(get_conn)):
+@router.post("/products/{product_id}/evidence")
+def add_evidence(product_id: PathId, body: EvidenceIn, conn=Depends(get_conn)):
     return {"evidence_id": _call(service.submit_evidence, conn, product_id, body.model_dump())}
 
 
-@app.post("/evidence/{evidence_id}/analyze")
-def analyze(evidence_id: int, conn=Depends(get_conn)):
+@router.post("/evidence/{evidence_id}/analyze")
+def analyze(evidence_id: PathId, conn=Depends(get_conn)):
     return _call(service.analyze, conn, evidence_id)
 
 
-@app.post("/analyses/{analysis_id}/propose")
-def propose(analysis_id: int, conn=Depends(get_conn), proposer=Depends(get_proposer)):
+@router.post("/analyses/{analysis_id}/propose")
+def propose(analysis_id: PathId, conn=Depends(get_conn), proposer=Depends(get_proposer)):
     return _call(service.propose, conn, analysis_id, proposer)
 
 
-@app.get("/proposals/{proposal_id}")
-def get_proposal(proposal_id: int, conn=Depends(get_conn)):
+@router.get("/proposals/{proposal_id}")
+def get_proposal(proposal_id: PathId, conn=Depends(get_conn)):
     return _call(service.get_proposal, conn, proposal_id)
 
 
-@app.post("/proposals/{proposal_id}/approve")
-def approve(proposal_id: int, body: ApproveIn, conn=Depends(get_conn)):
-    return _call(service.approve, conn, proposal_id, body.approver, body.confirm)
+@router.post("/proposals/{proposal_id}/approve")
+def approve(proposal_id: PathId, body: ApproveIn, conn=Depends(get_conn)):
+    return _call(service.approve, conn, proposal_id, _actor(body.approver, "approver"), body.confirm)
 
 
-@app.post("/proposals/{proposal_id}/reject")
-def reject(proposal_id: int, body: RejectIn, conn=Depends(get_conn)):
-    return _call(service.reject, conn, proposal_id, body.reviewer)
+@router.post("/proposals/{proposal_id}/reject")
+def reject(proposal_id: PathId, body: RejectIn, conn=Depends(get_conn)):
+    return _call(service.reject, conn, proposal_id, _actor(body.reviewer, "reviewer"))
 
 
 # ---------- decision engine: read, draft, version ----------
 class DraftIn(MetricSpec):
-    author: str = Field(min_length=1)
+    author: Actor = Field(min_length=1)
     verdict: Literal["GO", "NO_GO", "HOLD", "KEEP", "REVISED", "REVERSED"]
-    decision_text: str = Field(min_length=1)
-    rationale: str = Field(min_length=1)
-    baseline_numerator: int = Field(ge=0)
-    baseline_denominator: int = Field(gt=0)
+    decision_text: Long = Field(min_length=1)
+    rationale: Long = Field(min_length=1)
+    baseline_numerator: int = Field(ge=0, le=MAX_COUNT)
+    baseline_denominator: int = Field(gt=0, le=MAX_COUNT)
     criteria: Optional[Criteria] = None
 
 
-@app.get("/products")
+@router.get("/products")
 def list_products(conn=Depends(get_conn)):
     return {"products": engine.list_products(conn)}
 
 
-@app.get("/products/{product_id}")
-def get_product(product_id: int, conn=Depends(get_conn)):
+@router.get("/products/{product_id}")
+def get_product(product_id: PathId, conn=Depends(get_conn)):
     return _call(engine.get_product, conn, product_id)
 
 
-@app.get("/products/{product_id}/decision")
-def current_decision(product_id: int, conn=Depends(get_conn)):
+@router.get("/products/{product_id}/decision")
+def current_decision(product_id: PathId, conn=Depends(get_conn)):
     return _call(engine.get_decision, conn, product_id)
 
 
-@app.get("/products/{product_id}/decisions/{version}")
-def decision_version(product_id: int, version: int, conn=Depends(get_conn)):
+@router.get("/products/{product_id}/decisions/{version}")
+def decision_version(product_id: PathId, version: PathId, conn=Depends(get_conn)):
     return _call(engine.get_decision, conn, product_id, version)
 
 
-@app.get("/products/{product_id}/diff")
-def diff(product_id: int, from_version: int, to_version: int, conn=Depends(get_conn)):
+@router.get("/products/{product_id}/diff")
+def diff(product_id: PathId, from_version: QueryVersion, to_version: QueryVersion, conn=Depends(get_conn)):
     return _call(engine.diff_versions, conn, product_id, from_version, to_version)
 
 
-@app.post("/products/{product_id}/drafts")
-def create_draft(product_id: int, body: DraftIn, conn=Depends(get_conn)):
+@router.post("/products/{product_id}/drafts")
+def create_draft(product_id: PathId, body: DraftIn, conn=Depends(get_conn)):
     d = body.model_dump()
-    return _call(engine.create_draft, conn, product_id, d.pop("author"), d)
+    author = _actor(d.pop("author"), "author")
+    return _call(engine.create_draft, conn, product_id, author, d)
 
 
-@app.get("/products/{product_id}/drafts")
-def list_drafts(product_id: int, status: Optional[Literal["PENDING", "APPROVED", "REJECTED"]] = None, conn=Depends(get_conn)):
+@router.get("/products/{product_id}/drafts")
+def list_drafts(product_id: PathId, status: Optional[Literal["PENDING", "APPROVED", "REJECTED"]] = None, conn=Depends(get_conn)):
     return {"drafts": engine.list_drafts(conn, product_id, status)}
 
 
-@app.get("/drafts/{draft_id}")
-def get_draft(draft_id: int, conn=Depends(get_conn)):
+@router.get("/drafts/{draft_id}")
+def get_draft(draft_id: PathId, conn=Depends(get_conn)):
     return _call(engine.get_draft, conn, draft_id)
 
 
-@app.post("/drafts/{draft_id}/approve")
-def approve_draft(draft_id: int, body: DraftApproveIn, conn=Depends(get_conn)):
-    return _call(engine.approve_draft, conn, draft_id, body.approver, body.confirm, body.acknowledge_warnings)
+@router.post("/drafts/{draft_id}/approve")
+def approve_draft(draft_id: PathId, body: DraftApproveIn, conn=Depends(get_conn)):
+    return _call(engine.approve_draft, conn, draft_id, _actor(body.approver, "approver"), body.confirm,
+                 body.acknowledge_warnings)
 
 
-@app.get("/drafts/{draft_id}/gate")
-def draft_gate(draft_id: int, conn=Depends(get_conn)):
+@router.get("/drafts/{draft_id}/gate")
+def draft_gate(draft_id: PathId, conn=Depends(get_conn)):
     """Preview: would approval be allowed, needs acknowledgement, or be blocked?"""
     _call(engine.get_draft, conn, draft_id)
     return _call(engine.approval_gate, conn, draft_id)
 
 
-@app.post("/drafts/{draft_id}/reject")
-def reject_draft(draft_id: int, body: RejectIn, conn=Depends(get_conn)):
-    return _call(engine.reject_draft, conn, draft_id, body.reviewer)
+@router.post("/drafts/{draft_id}/reject")
+def reject_draft(draft_id: PathId, body: RejectIn, conn=Depends(get_conn)):
+    return _call(engine.reject_draft, conn, draft_id, _actor(body.reviewer, "reviewer"))
 
 
 # ---------- evidence validation (linked to a draft) ----------
-@app.post("/drafts/{draft_id}/evidence", status_code=201)
-def add_draft_evidence(draft_id: int, body: DraftEvidenceIn, conn=Depends(get_conn)):
+@router.post("/drafts/{draft_id}/evidence", status_code=201)
+def add_draft_evidence(draft_id: PathId, body: DraftEvidenceIn, conn=Depends(get_conn)):
     return _call(evval.add_evidence, conn, draft_id, body.model_dump())
 
 
-@app.get("/drafts/{draft_id}/evidence")
-def list_draft_evidence(draft_id: int, conn=Depends(get_conn)):
+@router.get("/drafts/{draft_id}/evidence")
+def list_draft_evidence(draft_id: PathId, conn=Depends(get_conn)):
     return _call(evval.list_evidence, conn, draft_id)
 
 
-@app.get("/draft-evidence/{evidence_id}")
-def get_draft_evidence(evidence_id: int, conn=Depends(get_conn)):
+@router.get("/draft-evidence/{evidence_id}")
+def get_draft_evidence(evidence_id: PathId, conn=Depends(get_conn)):
     return _call(evval.get_evidence, conn, evidence_id)
 
 
 # ---------- audit log ----------
-@app.get("/products/{product_id}/audit-log")
-def audit_log(product_id: int,
+@router.get("/products/{product_id}/audit-log")
+def audit_log(product_id: PathId,
               event_type: Optional[Literal["VERSION_CREATED", "DRAFT_APPROVED", "DRAFT_REJECTED", "PROPOSAL_APPROVED",
                                            "PROPOSAL_REJECTED", "APPROVAL_REFUSED", "REVIEW_CREATED", "REVIEW_APPROVED",
                                            "REVIEW_REJECTED"]] = None,
@@ -247,73 +311,149 @@ def audit_log(product_id: int,
 # ---------- decision review orchestrator ----------
 class ReviewIn(MetricSpec):
     """Source, counts and dates are plain values on purpose: bad input is recorded as BLOCKED, not a 422."""
-    submitted_by: str = Field(min_length=1)
-    numerator: int
-    denominator: int
-    source: str = ""
-    notes: str = ""
+    submitted_by: Actor = Field(min_length=1)
+    numerator: Count
+    denominator: Count
+    source: Short = ""
+    notes: Long = ""
 
 
 class RevisionIn(BaseModel):
     verdict: Literal["GO", "NO_GO", "HOLD", "KEEP", "REVISED", "REVERSED"]
-    decision_text: str = ""
-    rationale: str = ""
+    decision_text: Long = ""
+    rationale: Long = ""
     criteria: Optional[Criteria] = None
 
 
 class ReviewApproveIn(ApproveIn):
-    acknowledge_warnings: bool = False
+    acknowledge_warnings: StrictBool = False
     revision: Optional[RevisionIn] = None
 
 
 class ReviewRejectIn(RejectIn):
-    reason: str = ""
+    reason: Txt = ""
 
 
-@app.post("/products/{product_id}/reviews", status_code=201)
-def start_review(product_id: int, body: ReviewIn, conn=Depends(get_conn)):
+@router.post("/products/{product_id}/reviews", status_code=201)
+def start_review(product_id: PathId, body: ReviewIn, conn=Depends(get_conn)):
     d = body.model_dump()
-    return _call(orchestrator.start_review, conn, product_id, d.pop("submitted_by"), d)
+    submitted_by = _actor(d.pop("submitted_by"), "submitted_by")
+    return _call(orchestrator.start_review, conn, product_id, submitted_by, d)
 
 
-@app.get("/products/{product_id}/reviews")
-def list_reviews(product_id: int, status: Optional[Literal["PENDING", "APPROVED", "REJECTED"]] = None,
+@router.get("/products/{product_id}/reviews")
+def list_reviews(product_id: PathId, status: Optional[Literal["PENDING", "APPROVED", "REJECTED"]] = None,
                  conn=Depends(get_conn)):
     return {"reviews": _call(orchestrator.list_reviews, conn, product_id, status)}
 
 
-@app.get("/reviews/{review_id}")
-def get_review(review_id: int, conn=Depends(get_conn)):
+@router.get("/reviews/{review_id}")
+def get_review(review_id: PathId, conn=Depends(get_conn)):
     return _call(orchestrator.get_review, conn, review_id)
 
 
-@app.post("/reviews/{review_id}/approve")
-def approve_review(review_id: int, body: ReviewApproveIn, conn=Depends(get_conn)):
+@router.post("/reviews/{review_id}/approve")
+def approve_review(review_id: PathId, body: ReviewApproveIn, conn=Depends(get_conn)):
     revision = body.revision.model_dump(exclude_unset=True) if body.revision else None
-    return _call(orchestrator.approve_review, conn, review_id, body.approver, body.confirm,
+    return _call(orchestrator.approve_review, conn, review_id, _actor(body.approver, "approver"), body.confirm,
                  body.acknowledge_warnings, revision)
 
 
-@app.post("/reviews/{review_id}/reject")
-def reject_review(review_id: int, body: ReviewRejectIn, conn=Depends(get_conn)):
-    return _call(orchestrator.reject_review, conn, review_id, body.reviewer, body.reason)
+@router.post("/reviews/{review_id}/reject")
+def reject_review(review_id: PathId, body: ReviewRejectIn, conn=Depends(get_conn)):
+    return _call(orchestrator.reject_review, conn, review_id, _actor(body.reviewer, "reviewer"), body.reason)
 
 
 # ---------- decision intelligence ----------
-@app.get("/reviews/{review_id}/intelligence")
-def review_intelligence(review_id: int, conn=Depends(get_conn)):
+@router.get("/reviews/{review_id}/intelligence")
+def review_intelligence(review_id: PathId, conn=Depends(get_conn)):
     """Findings, severity, trend, confidence and executive recommendation, as frozen at review creation."""
     return _call(orchestrator.get_intelligence, conn, review_id)
 
 
-@app.get("/products/{product_id}/trend")
-def product_trend(product_id: int, conn=Depends(get_conn)):
+@router.get("/products/{product_id}/trend")
+def product_trend(product_id: PathId, conn=Depends(get_conn)):
     return _call(orchestrator.product_trend, conn, product_id)
 
 
-@app.get("/products/{product_id}/audit-check")
-def audit_check(product_id: int, conn=Depends(get_conn)):
+@router.get("/products/{product_id}/audit-check")
+def audit_check(product_id: PathId, conn=Depends(get_conn)):
     """Does the audit log account for every version and every decided review/draft/proposal?"""
     _call(engine.get_product, conn, product_id)
     return audit.reconcile(conn, product_id)
 
+
+# ---------- security events (denied / invalid actions) ----------
+@router.get("/security-events")
+def security_events(request: Request,
+                    event_type: Optional[Literal[EVENT_TYPES]] = None,
+                    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+                    before_id: Annotated[Optional[int], Query(ge=0, le=MAX_ID)] = None):
+    """Refused and invalid requests, newest first. Page backwards with before_id = next_before_id."""
+    events = request.app.state.ops.list_events(event_type, limit, before_id)
+    return {"events": events, "next_before_id": events[-1]["id"] if len(events) == limit else None}
+
+
+# ---------- application factory ----------
+def _add_openapi_security(app: FastAPI) -> None:
+    original = app.openapi
+
+    def openapi():
+        schema = original()
+        schema.setdefault("components", {}).setdefault("securitySchemes", {})["bearerAuth"] = {
+            "type": "http", "scheme": "bearer", "description": "Hermes API key. See docs/SECURITY.md."}
+        if app.state.settings.auth_mode == "enforced":
+            schema["security"] = [{"bearerAuth": []}]
+        return schema
+    app.openapi = openapi
+
+
+def create_app(settings: Optional[Settings] = None, *, rate_limiter: Optional[RateLimiter] = None) -> FastAPI:
+    """Build the API. `settings` defaults to the environment; `rate_limiter` is the hook for a shared (e.g. Redis)
+    limiter. Raises ConfigError on an unsafe or malformed configuration (see hardening/settings.py)."""
+    settings = (settings if settings is not None else Settings.from_env()).validate()
+    keystore = KeyStore.from_settings(settings)
+    ops = OpsStore(settings.ops_db_path)
+    limiter = rate_limiter if rate_limiter is not None else InMemoryRateLimiter()   # not `or`: an empty limiter is falsy
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        if settings.auth_mode == "enforced" and len(keystore) == 0:
+            raise ConfigError("Authentication is enforced but no API keys are configured. Create one with "
+                              "`python -m app.hardening.keytool new --id <id> --role <role>` and point "
+                              "HERMES_API_KEYS_FILE at the key file.")
+        if settings.auth_mode == "disabled":
+            log.warning("AUTHENTICATION IS DISABLED (HERMES_AUTH_MODE=disabled, HERMES_ENV=%s): local development only.",
+                        settings.env)
+        yield
+        ops.close()
+
+    docs = settings.docs_enabled
+    app = FastAPI(title="Hermes Product Decision Architect", version="0.1.0", lifespan=lifespan,
+                  docs_url="/docs" if docs else None, redoc_url="/redoc" if docs else None,
+                  openapi_url="/openapi.json" if docs else None)
+    app.state.settings, app.state.keystore, app.state.ops, app.state.limiter = settings, keystore, ops, limiter
+    install_handlers(app)
+    app.include_router(router)
+    _add_openapi_security(app)
+
+    def leaf_routes() -> list:
+        """Every concrete route, whatever the FastAPI version: newer releases wrap include_router() in one opaque
+        lazy entry in app.router.routes, older ones copy the routes in. Our own router's routes are always flat;
+        anything registered directly on the app (docs, or a route added later) is picked up from app.router.routes."""
+        out, seen = [], set()
+        for r in [*router.routes, *app.router.routes]:
+            if hasattr(r, "path") and hasattr(r, "matches") and (r.path, tuple(sorted(getattr(r, "methods", None) or ()))) not in seen:
+                seen.add((r.path, tuple(sorted(getattr(r, "methods", None) or ()))))
+                out.append(r)
+        return out
+    app.state.leaf_routes = leaf_routes
+    # add_middleware puts the LAST one added outermost: request context wraps gate wraps input guard wraps idempotency.
+    app.add_middleware(IdempotencyMiddleware, settings=settings, ops=ops)
+    app.add_middleware(InputGuardMiddleware, settings=settings)
+    app.add_middleware(SecurityGateMiddleware, settings=settings, routes=leaf_routes, keystore=keystore, limiter=limiter)
+    app.add_middleware(RequestContextMiddleware, ops=ops)
+    return app
+
+
+app = create_app()

@@ -210,6 +210,20 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_product ON audit_log(product_id, id);
 
+-- Correlation: which API request caused an audit event. A side table, not a column on audit_log, so the audit_log
+-- layout (and every database written before this existed) stays exactly as it was. No FOREIGN KEY on purpose:
+-- SQLite rewrites child foreign keys during db._migrate's ALTER TABLE ... RENAME rebuild of old audit tables.
+-- The row is written in the same transaction as the event it describes (audit.record).
+CREATE TABLE IF NOT EXISTS audit_request (
+    audit_id   INTEGER PRIMARY KEY,
+    request_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_request ON audit_request(request_id);
+CREATE TRIGGER IF NOT EXISTS audit_request_no_update BEFORE UPDATE ON audit_request
+BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS audit_request_no_delete BEFORE DELETE ON audit_request
+BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+
 CREATE TRIGGER IF NOT EXISTS audit_log_no_update BEFORE UPDATE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log

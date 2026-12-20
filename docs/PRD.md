@@ -29,6 +29,9 @@ Product managers and founders who own decisions and need a defensible audit trai
 | R4 | Facts, assumptions, calculations are separate | Separate sections in the proposal schema and UI |
 | R5 | Comparability gate | Not-comparable evidence can never produce REVISE/REVERSE |
 | R6 | Language | Simple Hinglish, serious verdict first, light humour only on low-stakes outcomes |
+| R7 | Only authorised, identified humans change a decision | API keys with roles (default deny); the name on an approval must be the caller's own; refusals and denials are recorded as security events ([SECURITY.md](SECURITY.md)) |
+| R8 | A retry never acts twice | `Idempotency-Key` on POST, plus domain guards against double approval and stale versions |
+| R9 | Failures are predictable | One error envelope with stable codes ([API_ERRORS.md](API_ERRORS.md)); every response and audit row carries a request id |
 
 ## 5. Functional scope (v0.1)
 - Create a product with a first decision (version 1, bootstrapped by a human; recorded as approved by them).
@@ -39,7 +42,7 @@ Product managers and founders who own decisions and need a defensible audit trai
 - Browse decision history and verify the hash chain.
 
 ## 6. Non-goals (v0.1)
-Auth/multi-tenant, automatic evidence ingestion from analytics tools, non-proportion metrics
+Multi-tenant / per-product permissions, SSO, automatic evidence ingestion from analytics tools, non-proportion metrics
 (means, revenue per user) beyond a stubbed interface, Bayesian analysis.
 
 ## 7. Verdict vocabulary

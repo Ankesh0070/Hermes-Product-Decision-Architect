@@ -99,3 +99,40 @@ stored inside the review's frozen `result_json`. New statistics live in `calcula
 Known gap: draft creation, draft evidence and the AI-proposal pipeline steps (submit / analyze / propose) are not
 audited yet; existing tests assert exact audit event lists, so closing that gap needs deliberate test updates.
 
+## Production hardening layer
+
+`app/hardening/` wraps the API without changing the decision engine. Requests pass through four pure-ASGI middlewares
+(outermost first), then the FastAPI routes:
+
+```
+ request -> RequestContext  : request id, security headers, last-resort 500, access log, security-event recording
+         -> SecurityGate    : authenticate (keys.py) -> authorize (policy.py) -> rate limit (ratelimit.py)
+         -> InputGuard      : body size (declared and streamed), content type
+         -> Idempotency     : claim / replay / release an Idempotency-Key (opsstore.py)
+         -> FastAPI routes  : pydantic limits, _actor() name binding, _call() maps domain errors to ApiError codes
+```
+
+| Module | Responsibility |
+|---|---|
+| `settings.py` | Environment -> frozen `Settings`; refuses unsafe combinations (auth disabled in production, both key sources). |
+| `auth.py`, `keytool.py` | Key generation, SHA-256 digests, constant-time lookup, expiry, the key-management CLI. |
+| `policy.py` | The single `ROUTE_POLICY` table and role -> permission sets. Default deny. A test keeps it equal to the real routes. |
+| `ratelimit.py` | `RateLimiter` protocol and the in-memory token bucket. |
+| `errors.py` | `ErrorCode` catalogue, `ApiError`, the one error envelope, exception handlers. |
+| `limits.py` | Size and range constants shared by models, middleware and docs. |
+| `context.py` | Per-request context (a `ContextVar`), so `audit.record` can stamp the request id without importing the web layer. |
+| `opsstore.py` | Append-only `security_events` and `idempotency_keys` on **their own** SQLite connection. |
+| `middleware.py` | The four middlewares above. A single place (`RequestContext._finish`) records security events. |
+
+Design decisions worth knowing:
+
+* **The ops store is separate from the domain connection.** The middleware runs on the event loop and the endpoints on
+  worker threads; one shared connection would let the security layer commit another request's half-finished decision.
+* **Correlation ids live in a side table** (`audit_request`, append-only, no foreign key), not a new `audit_log` column, so
+  the audit log's layout, and every database written before this layer, is unchanged and migrates by just opening it.
+* **Routes are matched from an explicit leaf-route list** (`app.state.leaf_routes`), because recent FastAPI versions hide
+  included routes behind a lazy router object.
+* **Domain exceptions gained two subclasses** of `Conflict` (`AlreadyDecided`, `StaleVersion`) so the API can report distinct
+  codes; messages and statuses are unchanged.
+* **`create_app(settings, rate_limiter=...)`** builds an isolated app (tests build many); `app.api:app` is `create_app()`
+  from the environment.
