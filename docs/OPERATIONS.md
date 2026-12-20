@@ -170,7 +170,7 @@ input cannot forge a log line.
 | `method`, `route` | The route **template** (`/drafts/{draft_id}/approve`), never the URL. Unknown paths are `(unmatched)`; requests refused while shutting down are `(draining)`. |
 | `status_code`, `error_code` | The HTTP status and the stable code from API_ERRORS.md. |
 | `latency_ms` | Time from the first byte received to the response sent. |
-| `client_ip` | The socket peer (behind a proxy this is the proxy). |
+| `client_ip` | The caller's address: the socket peer, or, when the peer is one of `HERMES_TRUSTED_PROXIES`, the client address the proxy forwarded (`X-Forwarded-For`, read from the right; DEPLOYMENT.md). |
 | `idempotent_replay` | `true` only when the answer came from the idempotency store. |
 
 Levels: `5xx` is `ERROR` (a refusal while shutting down is `WARNING`: nobody should be paged for an expected 503), health

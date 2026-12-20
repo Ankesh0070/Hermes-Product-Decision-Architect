@@ -49,6 +49,7 @@ Statuses in this table are checked against the code by the test suite.
 | `AUTH_INVALID` | 401 | `AUTH_FAILED` | The key is unknown, malformed or expired. The response does not say which. Get a valid key. |
 | `AUTH_NOT_CONFIGURED` | 503 | `AUTH_FAILED` | Server misconfiguration: authentication is enforced but no API keys are configured. Operator action; clients cannot fix it. |
 | `FORBIDDEN` | 403 | `ACCESS_DENIED` | The key is valid but its role may not call this endpoint. Do not retry. Ask for the right role. |
+| `HTTPS_REQUIRED` | 403 | `ACCESS_DENIED` | Only with `HERMES_REQUIRE_HTTPS=true`: a trusted reverse proxy reported that the request reached it over plain `http`. Use `https://`. Do not retry the same URL. |
 | `ACTOR_MISMATCH` | 403 | `ACCESS_DENIED` | A name in the body (`approver`, `reviewer`, `author`, `submitted_by`, `approved_by`) is not the authenticated caller's own name. Send your own name. |
 | `RATE_LIMITED` | 429 | `RATE_LIMITED` | Too many requests (or too many failed authentications from one address). Wait `Retry-After` seconds. |
 | `PAYLOAD_TOO_LARGE` | 413 | `INPUT_REJECTED` | The body is larger than the server limit (default 262144 bytes). |

@@ -19,7 +19,7 @@ from .hardening.auth import KeyStore
 from .hardening.errors import EVENT_TYPES, ApiError, ErrorCode, install_handlers
 from .hardening.limits import (LEN_ACTOR, LEN_CONFIRM, LEN_DATE, LEN_LONG, LEN_NAME, LEN_SHORT, LEN_TEXT,
                                MAX_COUNT, MAX_ID, MAX_THRESHOLD, text)
-from .hardening.middleware import (IdempotencyMiddleware, InputGuardMiddleware, RequestContextMiddleware,
+from .hardening.middleware import (CorsMiddleware, IdempotencyMiddleware, InputGuardMiddleware, RequestContextMiddleware,
                                    SecurityGateMiddleware)
 from .hardening.opsstore import OpsStore
 from .hardening.ratelimit import InMemoryRateLimiter, RateLimiter
@@ -662,11 +662,13 @@ def create_app(settings: Optional[Settings] = None, *, rate_limiter: Optional[Ra
                 out.append(r)
         return out
     app.state.leaf_routes = leaf_routes
-    # add_middleware puts the LAST one added outermost: request context wraps gate wraps input guard wraps idempotency.
+    # add_middleware puts the LAST one added outermost:
+    # request context wraps CORS wraps gate wraps input guard wraps idempotency.
     app.add_middleware(IdempotencyMiddleware, settings=settings, ops=ops)
     app.add_middleware(InputGuardMiddleware, settings=settings)
     app.add_middleware(SecurityGateMiddleware, settings=settings, routes=leaf_routes, keystore=keystore, limiter=limiter)
-    app.add_middleware(RequestContextMiddleware, ops=ops, metrics=metrics_registry, lifecycle=lifecycle)
+    app.add_middleware(CorsMiddleware, settings=settings)          # inside the context (logged, request id) but before the gate
+    app.add_middleware(RequestContextMiddleware, ops=ops, metrics=metrics_registry, lifecycle=lifecycle, settings=settings)
     return app
 
 
