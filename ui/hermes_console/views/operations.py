@@ -4,7 +4,7 @@ import streamlit as st
 
 from .. import auth, components, pages
 from ..client import ApiProblem
-from ..format import (DASH, SECURITY_EVENT_TYPES, backup_health, duration_text, fmt_time, pct, readiness_rows, security_rows,
+from ..format import (DASH, SECURITY_EVENT_TYPES, backup_health, code, duration_text, fmt_time, pct, readiness_rows, security_rows,
                       summarize_metrics)
 
 TONE_BOX = {"success": st.success, "warning": st.warning, "error": st.error}
@@ -127,5 +127,5 @@ def _errors(identity, client) -> None:
     labels = {e["id"]: f"{fmt_time(e['created_at'])} · {e['event_type']} · {e.get('error_code') or ''}" for e in events}
     chosen_id = st.selectbox("Event detail", list(labels), format_func=lambda k: labels.get(k, str(k)), key="hcw_err_open")
     chosen = next(e for e in events if e["id"] == chosen_id)
-    st.markdown(f"Request ID `{chosen.get('request_id')}` · client `{chosen.get('client_ip') or DASH}`")
+    st.markdown(f"Request ID {code(chosen.get('request_id'))} · client {code(chosen.get('client_ip') or DASH)}")
     st.json(chosen.get("detail") or {})

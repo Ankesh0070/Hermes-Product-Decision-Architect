@@ -2,7 +2,7 @@
 decision detail page, the review queue and the workbench, so a number is always shown the same way."""
 import streamlit as st
 
-from .format import DASH, badge, count_rate, fmt_time, pct, short_hash, signed_pp
+from .format import DASH, badge, code, count_rate, fmt_time, md, pct, short_hash, signed_pp
 
 SEVERITY_ICON = {"BLOCKED": "🔴", "HIGH": "🔴", "WARNING": "🟠", "MEDIUM": "🟠", "LOW": "🟡", "INFO": "ℹ️", "NONE": "🟢"}
 
@@ -13,7 +13,7 @@ def issues(items: list, empty_text: str = "No validation issues.") -> None:
         return
     for item in items:
         icon = SEVERITY_ICON.get(item.get("severity", ""), "•")
-        st.markdown(f"{icon} **{item.get('severity', '')}** · {item.get('message', '')} `{item.get('code', '')}`")
+        st.markdown(f"{icon} **{item.get('severity', '')}** · {md(item.get('message', ''))} {code(item.get('code', ''))}")
 
 
 def decision_summary(decision: dict) -> None:
@@ -21,16 +21,16 @@ def decision_summary(decision: dict) -> None:
     with left:
         st.metric("Verdict", decision["verdict"])
         st.caption(f"v{decision['version']} · origin: {decision.get('origin', DASH)}")
-        st.caption(f"Approved by **{decision['approved_by']}** · {fmt_time(decision['approved_at'])}")
+        st.caption(f"Approved by **{md(decision['approved_by'])}** · {fmt_time(decision['approved_at'])}")
     with right:
-        st.markdown(f"**Decision.** {decision['decision_text']}")
-        st.markdown(f"**Metric.** `{decision['metric_name']}` — {decision['definition']}")
-        st.markdown(f"**Cohort.** {decision['cohort']} · **Window** {decision['window_start']} → {decision['window_end']}")
+        st.markdown(f"**Decision.** {md(decision['decision_text'])}")
+        st.markdown(f"**Metric.** {code(decision['metric_name'])} — {md(decision['definition'])}")
+        st.markdown(f"**Cohort.** {md(decision['cohort'])} · **Window** {decision['window_start']} → {decision['window_end']}")
         st.markdown(f"**Baseline.** {count_rate(decision['baseline_numerator'], decision['baseline_denominator'])}")
         criteria = decision.get("criteria")
         st.markdown("**Criterion.** " + (f"rate {criteria['operator']} {criteria['threshold']:.4g}" if criteria else "none saved: no pass/fail check"))
     if decision.get("change_summary"):
-        st.markdown(f"**What changed.** {decision['change_summary']}")
+        st.markdown(f"**What changed.** {md(decision['change_summary'])}")
     with st.expander("Integrity"):
         st.markdown(f"Content hash `{decision['content_hash']}`")
         st.markdown(f"Previous hash `{decision['prev_hash'] or DASH}`")
@@ -40,11 +40,11 @@ def decision_summary(decision: dict) -> None:
 def evidence_item(item: dict, heading: str = "Evidence") -> None:
     """One evidence record: a draft-evidence row, or the evidence carried by a review."""
     st.markdown(f"**{heading}** · {badge(item.get('validation_status'))}")
-    st.markdown(f"Source: {item.get('source') or '⚠ none given'} · Cohort: {item.get('cohort', DASH)} · "
+    st.markdown(f"Source: {md(item.get('source')) or '⚠ none given'} · Cohort: {md(item.get('cohort', DASH))} · "
                 f"Window {item.get('window_start', DASH)} → {item.get('window_end', DASH)}")
-    st.markdown(f"Result: **{count_rate(item.get('numerator'), item.get('denominator'))}** · metric `{item.get('metric_name', DASH)}`")
+    st.markdown(f"Result: **{count_rate(item.get('numerator'), item.get('denominator'))}** · metric {code(item.get('metric_name', DASH))}")
     if item.get("notes"):
-        st.caption(f"Notes: {item['notes']}")
+        st.caption(f"Notes: {md(item['notes'])}")
     issues(item.get("issues", []))
 
 
@@ -83,7 +83,7 @@ def contradictions(block: dict) -> None:
         return
     for item in items:
         icon = SEVERITY_ICON.get(item.get("severity", ""), "•")
-        st.markdown(f"{icon} **{item.get('severity', '')}** · {item.get('message', '')} `{item.get('code', '')}`")
+        st.markdown(f"{icon} **{item.get('severity', '')}** · {md(item.get('message', ''))} {code(item.get('code', ''))}")
 
 
 def intelligence(intel: dict) -> None:
@@ -96,16 +96,16 @@ def intelligence(intel: dict) -> None:
     b.metric("Severity", sev["level"])
     c.metric("Recommended action", rec["action"], rec["urgency"], delta_color="off")
     st.progress(min(max(conf["score"] / 100, 0.0), 1.0), text=f"Confidence ({conf['method']}): {conf['label']}")
-    st.markdown(f"**{rec['headline']}**")
+    st.markdown(f"**{md(rec['headline'])}**")
     for line in conf.get("explanation", []):
-        st.caption("• " + line)
+        st.caption("• " + md(line))
     if sev.get("drivers") or sev.get("reason"):
-        st.markdown("**Why this severity.** " + ("; ".join(map(str, sev.get("drivers", []))) or str(sev.get("reason"))))
+        st.markdown("**Why this severity.** " + md("; ".join(map(str, sev.get("drivers", []))) or str(sev.get("reason"))))
     findings = intel.get("findings", [])
     if findings:
         st.markdown("**Findings**")
         for f in findings:
-            st.markdown(f"{SEVERITY_ICON.get(f.get('severity', ''), '•')} {f.get('message', '')} `{f.get('code', '')}` · _{f.get('source', '')}_")
+            st.markdown(f"{SEVERITY_ICON.get(f.get('severity', ''), '•')} {md(f.get('message', ''))} {code(f.get('code', ''))} · _{md(f.get('source', ''))}_")
     trend = intel.get("trend") or {}
     if trend.get("n_points"):
         st.markdown(f"**Trend** · {trend['direction']} over {trend['n_points']} measurements" +
@@ -113,17 +113,17 @@ def intelligence(intel: dict) -> None:
         st.dataframe([{"Measurement": p["label"], "Window": f"{p['window'][0]} → {p['window'][1]}", "Rate": pct(p["rate"]), "n": p["n"]}
                       for p in trend["points"]], hide_index=True)
         if trend.get("note"):
-            st.caption(trend["note"])
+            st.caption(md(trend["note"]))
     why = rec.get("rationale", {})
     for title, key in (("Facts", "facts"), ("Calculations", "calculations"), ("Assumptions", "assumptions"), ("Caveats", "caveats")):
         if why.get(key):
             with st.expander(title):
                 for line in why[key]:
-                    st.markdown(f"- {line}")
+                    st.markdown(f"- {md(line)}")
     if rec.get("next_steps"):
         st.markdown("**Next steps**")
         for step in rec["next_steps"]:
-            st.markdown(f"- {step}")
+            st.markdown(f"- {md(step)}")
     if rec.get("requires_human_approval", True):
         st.caption("A human must approve any change: this recommendation never changes a decision by itself.")
 
@@ -149,31 +149,31 @@ def proposal(pr: dict) -> None:
     """An AI proposal (POST /analyses/{id}/propose), as the original console showed it."""
     p = pr["proposal"]
     st.subheader(f"Verdict: {p['action']}")
-    st.markdown(f"**{p['verdict_line']}**")
+    st.markdown(f"**{md(p['verdict_line'])}**")
     if p.get("light_humour"):
-        st.caption(p["light_humour"])
+        st.caption(md(p["light_humour"]))
     for note in p.get("guardrail_notes", []):
-        st.warning(note)
+        st.warning(md(note))
     c1, c2, c3 = st.columns(3)
     with c1:
         st.markdown("##### Facts")
         for f in p.get("facts", []):
-            st.write(f"- {f['text']}  _(evidence #{f['evidence_id']})_" if f.get("evidence_id") else f"- {f['text']}  _(decision)_")
+            st.markdown(f"- {md(f['text'])}  _(evidence #{f['evidence_id']})_" if f.get("evidence_id") else f"- {md(f['text'])}  _(decision)_")
     with c2:
         st.markdown("##### Calculations (engine)")
         for c in p.get("calculations", []):
-            st.write(f"- **{c['label']}**: {c['value']}")
+            st.markdown(f"- **{md(c['label'])}**: {md(c['value'])}")
     with c3:
         st.markdown("##### Assumptions")
         for a in p.get("assumptions", []):
-            st.write(f"- {a}")
-    st.markdown(f"**Comparability:** {p.get('comparability', DASH)}")
+            st.markdown(f"- {md(a)}")
+    st.markdown(f"**Comparability:** {md(p.get('comparability', DASH))}")
     for i in p.get("issues", []):
-        st.write(f"- [{i['severity']}] {i['message']}")
+        st.markdown(f"- {md('[' + str(i['severity']) + ']')} {md(i['message'])}")
     for c in (p.get("contradictions") or {}).get("items", []):
-        st.write(f"- Contradiction [{c['severity']}]: {c['message']}")
-    st.markdown("**Rationale:** " + p.get("rationale", ""))
+        st.markdown(f"- Contradiction {md('[' + str(c['severity']) + ']')}: {md(c['message'])}")
+    st.markdown("**Rationale:** " + md(p.get("rationale", "")))
     if p.get("revised_decision_text"):
-        st.info(p["revised_decision_text"])
+        st.info(md(p["revised_decision_text"]))
     if p.get("open_questions"):
-        st.markdown("**Open questions:** " + "; ".join(p["open_questions"]))
+        st.markdown("**Open questions:** " + md("; ".join(p["open_questions"])))

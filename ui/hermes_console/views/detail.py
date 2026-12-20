@@ -2,7 +2,7 @@
 import streamlit as st
 
 from .. import auth, components, pages, renderers
-from ..format import DASH, fmt_time, pct
+from ..format import DASH, fmt_time, md, pct
 
 MAX_EVIDENCE_SHOWN = 20
 
@@ -95,7 +95,7 @@ def render() -> None:
     if decision is None or history is None:
         return
     chain = history["chain"]
-    st.markdown(f"### {name} · v{decision['version']}")
+    st.markdown(f"### {md(name)} · v{decision['version']}")
     (st.success if chain["ok"] else st.error)(
         f"Hash chain intact across {chain['versions']} versions." if chain["ok"]
         else f"HASH CHAIN BROKEN at v{chain['broken_at_version']}: history was altered. Do not rely on this product until it is investigated.")

@@ -84,6 +84,8 @@ page shows backup **names** only, never server paths, and shows the result recor
 (integrity and hash-chain checks); it does not re-hash the files (run `python -m app.operations verify-backup <file>` for that).
 Pages never render the API key, and a test signs in with every role and scans every page for every key.
 
+**Text typed by people is shown as typed.** Evidence sources and notes, product and decision names, reasons, actor names and API error messages go through `format.md()` before they reach a Markdown element, so an analyst cannot put a live link, an image (a tracking beacon in the approver's browser), HTML, a heading or a coloured-text directive into something an approver reads as part of the console. Tests feed hostile text through a real review and through a product name and check that no live link, image or tag is rendered.
+
 ## 6. API endpoints the console uses
 
 Reads: `GET /me`, `/health/live`, `/health/ready`, `/console/overview`, `/decisions`, `/reviews`, `/reviews/{id}`,

@@ -23,7 +23,8 @@ PROBLEM_KINDS = ("signed_out", "denied", "not_found", "invalid", "conflict", "ra
 
 
 class ApiProblem(Exception):
-    """A request that did not succeed. `message` is safe to show: it comes from the API's own error envelope."""
+    """A request that did not succeed. `message` comes from the API's own error envelope, but the API can echo what the caller sent,
+    so the console shows it only through format.md()."""
 
     def __init__(self, kind: str, message: str, *, status: Optional[int] = None, code: Optional[str] = None,
                  request_id: Optional[str] = None, retry_after: Optional[int] = None, details: Any = None):

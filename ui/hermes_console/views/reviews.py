@@ -10,7 +10,7 @@ Rules enforced here before anything is sent (the API enforces them again, and it
 import streamlit as st
 
 from .. import auth, components, pages, renderers
-from ..format import (REASON_MAX, VERDICTS, approval_phrase, confirm_matches, denied_text, fmt_time, gate_view, review_rows,
+from ..format import (REASON_MAX, VERDICTS, approval_phrase, confirm_matches, denied_text, fmt_time, gate_view, md, review_rows,
                       validate_reject_reason)
 
 STATUS_OPTIONS = ("PENDING", "APPROVED", "REJECTED", "ALL")
@@ -65,7 +65,7 @@ def _panel(identity, client, review_id: int) -> None:
         return
     st.divider()
     st.subheader(f"Review #{review['id']}")
-    st.caption(f"Submitted by {review['submitted_by']} · {fmt_time(review['created_at'])} · compared with approved v{review['base_version']} "
+    st.caption(f"Submitted by {md(review['submitted_by'])} · {fmt_time(review['created_at'])} · compared with approved v{review['base_version']} "
                f"· evidence status {review['validation_status']}")
     gate = gate_view(review)
     TONE_BOX[gate.tone](f"**{gate.headline}**")
@@ -81,7 +81,7 @@ def _panel(identity, client, review_id: int) -> None:
         renderers.comparison(result)
         renderers.calculation(result.get("calculation") or {})
         if result.get("summary"):
-            st.caption(result["summary"])
+            st.caption(md(result["summary"]))
     with tabs[2]:
         renderers.contradictions(result.get("contradictions") or {})
     with tabs[3]:
@@ -97,7 +97,7 @@ def _decision_area(identity, client, review: dict, gate) -> None:
             events = components.fetch("the rejection note", client.audit_events, entity_type="review", entity_id=review["id"],
                                       event_type="REVIEW_REJECTED", limit=1)
             if events and events["events"]:
-                st.markdown(f"**Reason given:** {events['events'][0]['detail'].get('reason') or '(none recorded)'}")
+                st.markdown(f"**Reason given:** {md(events['events'][0]['detail'].get('reason')) or '(none recorded)'}")
         return
     if not identity.can("decision:approve"):
         st.info("You can read this review, but you cannot approve or reject it. " + denied_text("decision:approve", identity.role))
@@ -109,7 +109,7 @@ def _decision_area(identity, client, review: dict, gate) -> None:
             return
         name = st.text_input("Your name (recorded with the decision)", key="hcw_rev_name", max_chars=120).strip()
     else:
-        st.caption(f"Recorded as **{name}**: decisions are always made under your own name.")
+        st.caption(f"Recorded as **{md(name)}**: decisions are always made under your own name.")
     if not name:
         st.warning("Enter your name to enable the decision buttons.")
         return

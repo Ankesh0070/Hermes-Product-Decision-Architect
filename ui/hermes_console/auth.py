@@ -17,7 +17,7 @@ from typing import Callable, Optional
 import streamlit as st
 
 from .client import ApiClient, ApiProblem
-from .format import problem_view
+from .format import code, md, problem_view
 from .identity import Identity
 
 CLIENT_KEY, IDENTITY_KEY, NOTICE_KEY, ENV_TRIED_KEY = "hc_client", "hc_identity", "hc_notice", "hc_env_tried"
@@ -153,8 +153,8 @@ def gate() -> Identity:
 
 def render_identity_sidebar(identity: Identity) -> None:
     with st.sidebar:
-        st.markdown(f"**{identity.display_name}**")
-        st.caption(f"Role: `{identity.role}`")
+        st.markdown(f"**{md(identity.display_name)}**")
+        st.caption(f"Role: {code(identity.role)}")
         if identity.auth_disabled:
             st.error("Authentication is OFF on this API. Local development only: never expose it.")
         with st.expander("What may I do?"):

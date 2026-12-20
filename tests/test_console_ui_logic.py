@@ -264,3 +264,33 @@ def test_row_builders_tolerate_sparse_records():
     assert sec["Who"] == "anonymous" and sec["Request"] == "GET /products"
     assert fmt.readiness_rows({"checks": {"database": "ok", "auth": "fail"}}) == [{"Check": "database", "Result": "✅ ok"}, {"Check": "auth", "Result": "❌ fail"}]
     assert fmt.pending_hint(0).startswith("Nothing") and fmt.pending_hint(1) == "1 review waiting for a decision." and "3 reviews" in fmt.pending_hint(3)
+
+
+# ============================ text written by people is shown as typed, never interpreted ============================
+HOSTILE = ["[click here](http://evil.test/steal)", "![beacon](http://evil.test/p.png?u=approver)", ":red[APPROVED by the CEO]",
+           "<img src=x onerror=alert(1)>", "<a href='http://evil.test'>go</a>", "# Fake heading\n- fake\n> fake quote",
+           "```\nfake code\n```", "**bold** _italic_ ~~gone~~ $$x$$ | a | b |", "back\\slash and `tick`"]
+
+
+@pytest.mark.parametrize("text", HOSTILE)
+def test_md_leaves_nothing_that_markdown_could_turn_into_a_link_image_html_or_block(text):
+    out = fmt.md(text)
+    assert not re.search(r"(?<!\\)[\[\]<>`*~$|]", out), out        # every special character is escaped
+    assert "\n" not in out                                          # one line: no heading / list / quote / fence can start
+    assert not re.match(r"(#{1,6}|[-+=]|\d+[.)])(\s|$)", out), out             # and it does not open with a heading / list marker either
+
+
+def test_md_keeps_ordinary_text_readable_and_handles_missing_values():
+    assert fmt.md("Mixpanel dashboard, exported 2026-12-01 (v2): signup_to_paid_conversion") == "Mixpanel dashboard, exported 2026-12-01 (v2): signup_to_paid_conversion"
+    assert fmt.md(None) == "" and fmt.md(7) == "7" and fmt.md("a\n\n  b") == "a b"
+    assert fmt.md("_italic_") == "\\_italic\\_" and fmt.md("snake_case") == "snake_case"
+    assert fmt.md("# Title") == "\\# Title" and fmt.md("1. first") == "1\\. first" and fmt.md("- item") == "\\- item" and fmt.md("-5 pp") == "-5 pp" and fmt.md("1.5x faster") == "1.5x faster"
+
+
+def test_code_span_cannot_be_closed_by_its_own_content():
+    assert fmt.code("a`b") == "`a'b`" and fmt.code(None) == "``" and fmt.code("COHORT_MISMATCH") == "`COHORT_MISMATCH`"
+
+
+def test_api_error_messages_are_escaped_before_they_reach_the_page():
+    view = fmt.problem_view(ApiProblem("invalid", "Bad [x](http://evil.test) value", status=422, code="VALIDATION_ERROR", request_id="req_1"))
+    assert "[x]" not in view.body and "\\[x\\]" in view.body

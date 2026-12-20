@@ -2,7 +2,7 @@
 import streamlit as st
 
 from .. import auth, components, pages
-from ..format import DASH, fmt_time, link_status, short_hash, version_rows
+from ..format import DASH, fmt_time, link_status, md, short_hash, version_rows
 
 
 def render() -> None:
@@ -44,13 +44,13 @@ def render() -> None:
         v = versions[index]
         with st.container(border=True):
             top, side = st.columns([4, 1])
-            top.markdown(f"**v{v['version']} · {v['verdict']}** — {v['decision_text']}")
+            top.markdown(f"**v{v['version']} · {md(v['verdict'])}** — {md(v['decision_text'])}")
             side.markdown(f"`{link_status(versions, index)}`")
-            st.caption(f"Approved by {v['approved_by']} · {fmt_time(v['approved_at'])} · hash `{short_hash(v['content_hash'])}`"
+            st.caption(f"Approved by {md(v['approved_by'])} · {fmt_time(v['approved_at'])} · hash `{short_hash(v['content_hash'])}`"
                        + (f" · from review #{v['review_id']}" if v.get("review_id") else "")
                        + (f" · from AI proposal #{v['proposal_id']}" if v.get("proposal_id") else ""))
             if v.get("change_summary"):
-                st.caption(v["change_summary"])
+                st.caption(md(v["change_summary"]))
     if len(versions) < 2:
         return
     st.subheader("Compare two versions")

@@ -4,7 +4,7 @@ import json
 import streamlit as st
 
 from .. import auth, components, pages
-from ..format import AUDIT_ENTITIES, AUDIT_EVENTS, audit_rows, fmt_time
+from ..format import AUDIT_ENTITIES, AUDIT_EVENTS, audit_rows, code, fmt_time, md
 from .decisions import date_range
 
 PAGE_SIZES = (25, 50, 100, 200)
@@ -60,8 +60,8 @@ def render() -> None:
     labels = {e["id"]: f"{fmt_time(e['created_at'])} · {e['event_type']} · {e['actor']}" for e in events}
     chosen_id = st.selectbox("Event", list(labels), format_func=lambda k: labels.get(k, str(k)), key="hcw_aud_open")    # ONE widget call: never inside a loop
     chosen = next(e for e in events if e["id"] == chosen_id)
-    st.markdown(f"**Request ID** `{chosen.get('request_id') or 'none (written outside an API request)'}`")
-    st.markdown(f"**{chosen['event_type']}** by **{chosen['actor']}** on {chosen['entity_type']}"
+    st.markdown(f"**Request ID** {code(chosen.get('request_id') or 'none (written outside an API request)')}")
+    st.markdown(f"**{md(chosen['event_type'])}** by **{md(chosen['actor'])}** on {md(chosen['entity_type'])}"
                 + (f" #{chosen['entity_id']}" if chosen.get("entity_id") else "") + (f", product {chosen['product_id']}" if chosen.get("product_id") else "")
                 + (f", version v{chosen['version']}" if chosen.get("version") else "") + f" at {fmt_time(chosen['created_at'])}")
     st.code(json.dumps(chosen.get("detail") or {}, indent=2, sort_keys=True, default=str), language="json")

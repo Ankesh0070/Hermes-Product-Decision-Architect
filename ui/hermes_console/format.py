@@ -2,6 +2,7 @@
 
 Everything the pages decide about *what to say* lives here so it can be tested without a browser.
 """
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
@@ -22,6 +23,29 @@ SECURITY_EVENT_TYPES = ("ACCESS_DENIED", "ACTION_REJECTED", "AUTH_FAILED", "IDEM
 REASON_MIN, REASON_MAX = 5, 2000
 BACKUP_FRESH_SECONDS = 26 * 3600            # a daily backup plus slack
 BACKUP_STALE_SECONDS = 7 * 86400
+
+
+# ---------------------------------------------------------------- text that is not ours
+# What can turn typed text into something else when it is shown as Markdown: links and images (square brackets), raw HTML and
+# autolinks (angle brackets), emphasis (* and a word-edge _), strikethrough, maths and tables, and the escape character itself.
+# Block structure (headings, lists, quotes, code fences) needs a line start: md() joins lines and escapes a marker that opens the text.
+_BLOCK_START = re.compile(r"^(#{1,6}|[-+=]|(\d+)([.)]))(?=\s|$)")          # a heading, list item, setext rule or numbered item when it opens the text
+_INLINE_SPECIAL = re.compile(r"([\\`*\[\]<>~$|]|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9]))")
+
+
+def md(value) -> str:
+    """Text written by a person (or by the model from a person's text), made safe for st.markdown: shown as typed, never
+    interpreted. Without this an analyst could put a link, an image (a tracking beacon in the approver's browser) or a heading
+    into evidence, and the approver would see it as part of the console. Line breaks become spaces: a new line is the only way
+    to start a heading, list, quote or code block."""
+    text = " ".join(("" if value is None else str(value)).split())
+    text = _INLINE_SPECIAL.sub(r"\\\1", text)
+    return _BLOCK_START.sub(lambda m: "\\" + m.group(1) if m.group(2) is None else m.group(2) + "\\" + m.group(3), text)
+
+
+def code(value) -> str:
+    """A Markdown code span the text inside cannot break out of."""
+    return "`" + ("" if value is None else str(value)).replace("`", "'") + "`"
 
 
 # ---------------------------------------------------------------- numbers and times
@@ -136,7 +160,7 @@ def gate_view(review: dict) -> GateView:
     if status and status != "PENDING":
         who = review.get("decided_by") or DASH
         return GateView("info", f"Already {status.lower()} by {who} on {fmt_time(review.get('decided_at'))}.", decided=True)
-    why = [f"{i.get('severity', '')}: {i.get('message', '')} ({i.get('code', '')})" for i in issues]
+    why = [f"{i.get('severity', '')}: {md(i.get('message', ''))} ({i.get('code', '')})" for i in issues]
     if gate == "BLOCKED":
         return GateView("error", "Blocked: this evidence cannot be approved.",
                         why or ["The evidence failed validation."],
@@ -190,7 +214,7 @@ def _details_text(details) -> str:
 
 
 def problem_view(problem: ApiProblem, what: str = "do that") -> ProblemView:
-    rid, kind, msg = problem.request_id, problem.kind, problem.message
+    rid, kind, msg = problem.request_id, problem.kind, md(problem.message)
     if kind == "signed_out":
         return ProblemView("warning", "You are signed out",
                            "The API did not accept your key: it may have been revoked, rotated or mistyped. Sign in again.",
@@ -203,7 +227,7 @@ def problem_view(problem: ApiProblem, what: str = "do that") -> ProblemView:
     if kind == "not_found":
         return ProblemView("info", "Not found", msg, rid)
     if kind == "invalid":
-        extra = _details_text(problem.details)
+        extra = md(_details_text(problem.details))
         return ProblemView("error", "The API rejected the request", msg + (f" ({extra})" if extra else ""), rid)
     if kind == "conflict":
         return ProblemView("warning", "This cannot be done right now", f"{msg} {_CONFLICT_HINTS.get(problem.code or '', '')}".strip(), rid)
