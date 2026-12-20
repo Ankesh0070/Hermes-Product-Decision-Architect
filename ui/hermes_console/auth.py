@@ -10,8 +10,16 @@ The rules:
     pressing a button, and the console says so, loudly. It never probes the API on its own: an unauthenticated call
     is a recorded, rate-limited security event, so merely opening the sign-in page must not cause one.
   * What the operator may do comes from the API (GET /me), never from this program.
+  * A session ends by itself: after HERMES_UI_SESSION_IDLE_MINUTES without a click (default 30) and after
+    HERMES_UI_SESSION_MAX_HOURS however busy (default 8). Both are checked on every run of every page, and a session
+    whose clock cannot be read is treated as expired (fail closed). Streamlit only runs code when the browser sends
+    something, so an idle tab keeps its key in server memory until the next click or until the tab closes; the next
+    click is refused and the key dropped. A reverse proxy that authenticates people first is the stronger control.
+  * With HERMES_ENV=production the two development conveniences do not exist: "continue without a key" is not offered
+    and HERMES_API_KEY from the environment is never used, whatever HERMES_UI_ALLOW_ENV_KEY says.
 """
 import os
+import time
 from typing import Callable, Optional
 
 import streamlit as st
@@ -21,7 +29,54 @@ from .format import code, md, problem_view
 from .identity import Identity
 
 CLIENT_KEY, IDENTITY_KEY, NOTICE_KEY, ENV_TRIED_KEY = "hc_client", "hc_identity", "hc_notice", "hc_env_tried"
+STARTED_KEY, ACTIVE_KEY = "hc_session_started", "hc_session_active"       # clock readings; "hc_" so sign_out clears them
 DEFAULT_API_URL = "http://127.0.0.1:8000"
+DEFAULT_IDLE_MINUTES, DEFAULT_MAX_HOURS = 30, 8
+IDLE_MINUTES_RANGE, MAX_HOURS_RANGE = (1, 1440), (1, 168)
+
+# Replaceable: monotonic time cannot jump backwards (or be set forwards) the way the wall clock can; the tests drive it.
+clock: Callable[[], float] = time.monotonic
+
+
+def production_mode() -> bool:
+    """Same default as the API: anything but an explicit development/test environment is production."""
+    return (os.getenv("HERMES_ENV") or "production").strip().lower() == "production"
+
+
+def _bounded_int(name: str, default: int, bounds: tuple) -> int:
+    try:
+        value = int((os.getenv(name) or "").strip())
+    except ValueError:
+        return default
+    return value if bounds[0] <= value <= bounds[1] else default
+
+
+def session_limits() -> tuple:
+    """(idle seconds, maximum seconds). A missing, malformed or out-of-range setting means the default: a typo must not
+    be able to switch the limit off."""
+    return (_bounded_int("HERMES_UI_SESSION_IDLE_MINUTES", DEFAULT_IDLE_MINUTES, IDLE_MINUTES_RANGE) * 60,
+            _bounded_int("HERMES_UI_SESSION_MAX_HOURS", DEFAULT_MAX_HOURS, MAX_HOURS_RANGE) * 3600)
+
+
+def session_expired() -> Optional[str]:
+    """Why the current session must end (a sentence for the person), or None while it may continue."""
+    started, active = st.session_state.get(STARTED_KEY), st.session_state.get(ACTIVE_KEY)
+    if not isinstance(started, (int, float)) or not isinstance(active, (int, float)):
+        return "Your session could not be verified, so it was ended. Sign in again."
+    idle, longest = session_limits()
+    now = clock()
+    if now < started or now < active:
+        return "Your session could not be verified, so it was ended. Sign in again."
+    if now - started >= longest:
+        return f"Your session reached its maximum length of {longest // 3600} hours. Sign in again."
+    if now - active >= idle:
+        return f"You were signed out after {idle // 60} minutes without activity. Sign in again."
+    return None
+
+
+def _start_session() -> None:
+    now = clock()
+    st.session_state[STARTED_KEY] = st.session_state[ACTIVE_KEY] = now
 
 
 def api_base_url() -> str:
@@ -29,6 +84,8 @@ def api_base_url() -> str:
 
 
 def env_key_allowed() -> bool:
+    if production_mode():
+        return False                      # a shared key would make every visitor the same person: never in production
     return (os.getenv("HERMES_UI_ALLOW_ENV_KEY") or "").strip().lower() in ("1", "true", "yes", "on")
 
 
@@ -61,6 +118,7 @@ def sign_out(notice: Optional[str] = None) -> None:
 def _establish(client: ApiClient) -> Identity:
     identity = Identity.from_me(client.me())           # raises ApiProblem
     st.session_state[CLIENT_KEY], st.session_state[IDENTITY_KEY] = client, identity
+    _start_session()
     return identity
 
 
@@ -69,7 +127,9 @@ def sign_in_with_key(api_key: str) -> Identity:
 
 
 def _try_without_key() -> Optional[Identity]:
-    """True only when the API says authentication is off. Any other answer means a key is needed."""
+    """True only when the API says authentication is off. Any other answer means a key is needed. Never in production."""
+    if production_mode():
+        return None
     probe = client_factory(api_base_url(), None)
     try:
         identity = Identity.from_me(probe.me())
@@ -79,6 +139,7 @@ def _try_without_key() -> Optional[Identity]:
         raise
     if identity.auth_disabled:
         st.session_state[CLIENT_KEY], st.session_state[IDENTITY_KEY] = probe, identity
+        _start_session()
         return identity
     return None
 
@@ -105,19 +166,23 @@ def _render_sign_in(problem: Optional[ApiProblem], env_key_ignored: bool) -> Non
                 _render_sign_in_failure(failure)
             else:
                 st.rerun()
-    with st.expander("Local development: the API has authentication switched off"):
-        st.caption("Only if the API was started with `HERMES_AUTH_MODE=disabled`. Nobody is identified and everyone is an administrator: never use this on a shared or exposed server.")
-        if st.button("Continue without a key", key="hcw_nokey"):
-            try:
-                identity = _try_without_key()
-            except ApiProblem as failure:
-                _render_sign_in_failure(failure)
-            else:
-                if identity is None:
-                    st.error("This API requires a key: authentication is on.")
+    if not production_mode():
+        with st.expander("Local development: the API has authentication switched off"):
+            st.caption("Only if the API was started with `HERMES_AUTH_MODE=disabled`. Nobody is identified and everyone is an administrator: never use this on a shared or exposed server.")
+            if st.button("Continue without a key", key="hcw_nokey"):
+                try:
+                    identity = _try_without_key()
+                except ApiProblem as failure:
+                    _render_sign_in_failure(failure)
                 else:
-                    st.rerun()
-    if env_key_ignored:
+                    if identity is None:
+                        st.error("This API requires a key: authentication is on.")
+                    else:
+                        st.rerun()
+    if env_key_ignored and production_mode():
+        st.info("`HERMES_API_KEY` is set in this server's environment but is never used in production: a shared key would "
+                "make everyone who opens this page act as the same person.")
+    elif env_key_ignored:
         st.info("`HERMES_API_KEY` is set in this server's environment but is not used: a shared key would make everyone who "
                 "opens this page act as the same person. Set `HERMES_UI_ALLOW_ENV_KEY=true` to use it (single-user development only).")
     st.caption(f"API: `{ApiClient(api_base_url()).host}`. Ask your administrator for a key if you do not have one.")
@@ -138,7 +203,11 @@ def gate() -> Identity:
     While signed out this sends the API nothing, except once per session when the operator opted in to the environment key."""
     identity = current_identity()
     if identity is not None:
-        return identity
+        reason = session_expired()
+        if reason is None:
+            st.session_state[ACTIVE_KEY] = clock()                 # this run is activity: the idle period starts again
+            return identity
+        sign_out(reason)                                           # the key is dropped now, not when the tab closes
     failure, env_key = None, (os.getenv("HERMES_API_KEY") or "").strip()
     if env_key and env_key_allowed() and not st.session_state.get(ENV_TRIED_KEY):
         st.session_state[ENV_TRIED_KEY] = True                    # one attempt per session: a wrong key must not be retried on every rerun
@@ -157,6 +226,8 @@ def render_identity_sidebar(identity: Identity) -> None:
         st.caption(f"Role: {code(identity.role)}")
         if identity.auth_disabled:
             st.error("Authentication is OFF on this API. Local development only: never expose it.")
+        idle, longest = session_limits()
+        st.caption(f"Signs out after {idle // 60} min idle or {longest // 3600} h.")
         with st.expander("What may I do?"):
             st.write(", ".join(f"`{p}`" for p in sorted(identity.permissions)) or "Nothing.")
         if st.button("Sign out", key="hcw_signout"):
