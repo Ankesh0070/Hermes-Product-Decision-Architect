@@ -378,3 +378,66 @@ def test_secret_fragments_inside_a_message_are_redacted(capsys, message):
 
 def test_ordinary_words_that_merely_contain_a_secret_name_survive(capsys):
     assert log_line(capsys, {}, "the token bucket refilled; password policy ok")["message"] == "the token bucket refilled; password policy ok"
+
+
+# ======================================================================== the deployment template (deploy/production.env.example)
+TEMPLATE = ROOT / "deploy" / "production.env.example"
+
+
+def template_values(tmp_path) -> dict:
+    """The template as a deployer would use it, with this machine's three paths (key file, database, backups) filled in."""
+    from dotenv import dotenv_values
+    values = {k: v for k, v in dotenv_values(TEMPLATE, interpolate=False).items() if v is not None}
+    real = good_env(tmp_path)
+    for name in ("HERMES_API_KEYS_FILE", "HERMES_DB_PATH", "HERMES_BACKUP_DIR"):
+        assert name in values, f"the template must set {name}"
+        values[name] = real[name]
+    return values
+
+
+def test_the_template_is_a_clean_production_configuration_apart_from_the_secret_it_leaves_to_you(tmp_path):
+    got = findings(template_values(tmp_path))
+    assert [(f.severity, f.variable) for f in got] == [(WARNING, "ANTHROPIC_API_KEY")], [f.as_dict() for f in got]
+
+
+def test_the_template_passes_check_config_end_to_end(tmp_path, capsys):
+    env_file = tmp_path / "hermes.env"
+    env_file.write_text("\n".join(f"{k}={v}" for k, v in template_values(tmp_path).items()) + "\n", encoding="utf-8")
+    assert cli.main(["check-config", "--env-file", str(env_file)]) == cli.EXIT_OK
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True and out["errors"] == [] and out["profile"] == "production"
+
+
+def test_every_name_the_template_mentions_is_a_setting_the_code_reads():
+    text = TEMPLATE.read_text(encoding="utf-8")
+    names = set(re.findall(r"^#?\s*((?:HERMES|ANTHROPIC)_[A-Z0-9_]+)=", text, re.M))
+    assert len(names) >= 20
+    assert names <= KNOWN_VARIABLES | {"ANTHROPIC_API_KEY"}, sorted(names - KNOWN_VARIABLES)
+
+
+def test_the_template_never_enables_a_development_shortcut():
+    from dotenv import dotenv_values
+    values = dotenv_values(TEMPLATE, interpolate=False)
+    assert values["HERMES_ENV"] == "production" and values["HERMES_AUTH_MODE"] == "enforced"
+    assert values["HERMES_ENABLE_DOCS"] == "false" and values["HERMES_STARTUP_CHECKS"] == "enforce"
+    for forbidden in ("HERMES_UI_ALLOW_ENV_KEY", "HERMES_API_KEY", "HERMES_API_KEYS"):
+        assert not values.get(forbidden), forbidden
+
+
+def test_the_template_contains_no_secret_or_key_shaped_text():
+    text = TEMPLATE.read_text(encoding="utf-8")
+    assert not re.search(r"hpk_[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{8,}|\b[0-9a-f]{64}\b", text)
+    assert "ANTHROPIC_API_KEY=" not in re.sub(r"(?m)^#.*$", "", text)         # only ever mentioned in a comment
+
+
+@pytest.mark.parametrize("name, bad", [("HERMES_AUTH_MODE", "disabled"), ("HERMES_REQUIRE_IDEMPOTENCY_KEY", "false"),
+                                       ("HERMES_ENABLE_DOCS", "true"), ("HERMES_STARTUP_CHECKS", "off"),
+                                       ("HERMES_RATE_LIMIT_PER_MINUTE", "0")])
+def test_the_template_is_not_a_configuration_that_survives_one_careless_edit(tmp_path, name, bad):
+    values = template_values(tmp_path)
+    values[name] = bad
+    try:
+        got = findings(values)
+    except ConfigError:
+        return                                                                    # refused outright: just as good
+    assert any(f.severity == ERROR for f in got)

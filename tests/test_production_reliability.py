@@ -357,3 +357,32 @@ def test_the_production_gate_refuses_to_run_where_a_retry_could_act_twice():
     from app.hardening.settings import Settings
     findings = production.assess(Settings(env="production", require_idempotency_key=False), {}, filesystem=False)
     assert any(f.variable == "HERMES_REQUIRE_IDEMPOTENCY_KEY" and f.severity == production.ERROR for f in findings)
+
+
+# ================================================================== one failure, findable from every side (observability)
+@pytest.mark.parametrize("fail", ["database", "ai"])
+def test_one_request_id_finds_the_failure_in_the_answer_the_access_log_the_recent_errors_and_the_metrics(fail, tmp_path):
+    if fail == "database":
+        env = Env(raise_server_exceptions=False)
+
+        def broken():
+            raise sqlite3.OperationalError("disk I/O error")
+        env.app.dependency_overrides[get_conn] = broken
+        with LogCapture() as logs:
+            r = env.get("/products", "viewer")
+        events, code = env.events(event_type="SERVER_ERROR"), "SERVICE_UNAVAILABLE"
+        text = env.get("/metrics", "auditor").text
+    else:
+        live = live_with(tmp_path, Script(anthropic.APITimeoutError(request=REQUEST)))
+        _, analysis = analysis_for(live)
+        with LogCapture() as logs:
+            r = live.call("POST", f"/analyses/{analysis}/propose", "analyst")
+        events = [e for e in live.call("GET", "/security-events", "auditor").json()["events"] if e["event_type"] == "SERVER_ERROR"]
+        code, text = "UPSTREAM_UNAVAILABLE", live.call("GET", "/metrics", "auditor").text
+    request_id = r.json()["error"]["request_id"]
+    assert r.status_code == 503 and r.headers["X-Request-ID"] == request_id and request_id.startswith("req_")
+    line = next(rec for rec in logs.access() if rec["request_id"] == request_id)
+    assert line["status_code"] == 503 and line["error_code"] == code and line["level"] == "ERROR"
+    event = next(e for e in events if e["request_id"] == request_id)
+    assert event["error_code"] == code and event["status"] == 503
+    assert 'hermes_security_events_total{event_type="SERVER_ERROR"}' in text
