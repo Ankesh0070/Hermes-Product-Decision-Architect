@@ -224,7 +224,9 @@ def test_warn_starts_but_says_so_loudly_in_the_report_and_the_log(db, tmp_path):
     tamper_with_history(db)
     with LogCapture() as logs:
         report = run_startup_checks(settings_for(db, tmp_path, startup_checks="warn"))
-    assert report["integrity"] == "degraded" and report["problems"] == ["hash chain broken: product 1 at version 1"]
+    assert report["integrity"] == "degraded" and report["problems"] == [
+        "the protection decision_versions_no_update is missing, so history could be edited without trace",
+        "hash chain broken: product 1 at version 1"]      # the dropped trigger is itself found now
     entry = logs.records(event="startup_integrity_degraded")[0]
     assert entry["level"] == "ERROR" and entry["problems"] == report["problems"]
 

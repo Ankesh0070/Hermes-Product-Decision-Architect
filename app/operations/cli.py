@@ -6,6 +6,7 @@
     restore         put a verified backup in place (STOP THE SERVICE FIRST; the old file is kept, not deleted)
     check           read-only health check of a database file: schema version, integrity, hash chains
     migrate         bring an older database up to this version (a verified backup is taken first)
+    restore-drill   prove the newest backup restores AND starts: restore it to a scratch place, run the start-up checks, discard
     check-config    judge the configuration as a production deployment (errors stop `serve`); never prints a secret
     serve           run the API with production defaults (JSON logs, graceful shutdown, no duplicate access log)
 
@@ -67,6 +68,65 @@ def cmd_restore(args) -> int:
     return EXIT_OK
 
 
+def cmd_restore_drill(args) -> int:
+    """Everything a real recovery does, on a scratch copy, so the first time a restore is tried is not during an incident.
+    The live database and the backups are only read."""
+    import shutil
+    import tempfile
+    from datetime import datetime, timezone
+
+    if args.backup:
+        chosen = {"path": args.backup, "created_at": None}
+    else:
+        usable = [b for b in list_backups(args.out) if b["verified"]]
+        if not usable:
+            raise BackupError(f"there is no verified backup in {args.out}; the drill has nothing to restore. "
+                              "Take one with `python -m app.operations backup`")
+        chosen = usable[0]
+    scratch = Path(tempfile.mkdtemp(prefix="hermes-restore-drill-"))
+    problems: list = []
+    document: dict = {"backup": chosen["path"], "created_at": chosen["created_at"]}
+    try:
+        target = scratch / "hermes.db"
+        restored = restore_backup(chosen["path"], str(target))
+        document.update(schema_version=restored["schema_version"], counts=restored["counts"],
+                        needs_migration=restored["needs_migration"])
+        started = run_startup_checks(Settings(db_path=str(target), ops_db_path=str(target), backup_dir=str(scratch / "backups"),
+                                              startup_checks="enforce", auto_migrate=True))
+        document["startup"] = {"state": started["state"], "integrity": started["integrity"],
+                               "schema_version": started["schema_version"]}
+        conn = sqlite3.connect(readonly_uri(str(target)), uri=True, timeout=10)
+        try:
+            full = check_database(conn, full=True)
+        finally:
+            conn.close()
+        problems += list(full["file_problems"]) + list(full["shape_problems"]) + [
+            f"hash chain broken: product {b['product_id']} at version {b['broken_at_version']}" for b in full["broken_chains"]]
+        created = chosen["created_at"] or _read_created_at(chosen["path"])
+        document["created_at"] = created
+        if created and args.max_age_hours:
+            age = (datetime.now(timezone.utc) - datetime.fromisoformat(created.replace("Z", "+00:00"))).total_seconds() / 3600
+            document["age_hours"] = round(age, 1)
+            if age > args.max_age_hours:
+                problems.append(f"the newest verified backup is {age:.1f} hours old, older than the {args.max_age_hours} "
+                                "hours you allow: a restore would lose that much work")
+    except (BackupError, StartupError) as exc:
+        problems.append(str(exc))
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    document.update(ok=not problems, problems=problems, scratch_removed=not scratch.exists())
+    _emit(document)
+    return EXIT_OK if not problems else EXIT_PROBLEM
+
+
+def _read_created_at(backup_path: str):
+    from .backup import _read_manifest
+    try:
+        return _read_manifest(Path(backup_path)).get("created_at")
+    except BackupError:
+        return None
+
+
 def cmd_check(args) -> int:
     """Read-only. Never creates, migrates or repairs anything."""
     if is_memory(args.db) or not Path(args.db).is_file():
@@ -78,8 +138,8 @@ def cmd_check(args) -> int:
     finally:
         conn.close()
     interrupted = sorted(INTERRUPTED_TABLES & info["tables"])
-    problems = list(report["file_problems"]) + [f"hash chain broken: product {b['product_id']} at version "
-                                                f"{b['broken_at_version']}" for b in report["broken_chains"]]
+    problems = list(report["file_problems"]) + list(report["shape_problems"]) + [
+        f"hash chain broken: product {b['product_id']} at version {b['broken_at_version']}" for b in report["broken_chains"]]
     if interrupted:
         problems.append(f"interrupted migration: table {interrupted[0]} is still present")
     if info["user_version"] > SCHEMA_VERSION:
@@ -171,6 +231,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("migrate", help="migrate an older database (backs it up first)")
     with_db(p), with_out(p)
     p.set_defaults(fn=cmd_migrate)
+
+    p = sub.add_parser("restore-drill", help="restore the newest verified backup to a scratch place and start-check it")
+    p.add_argument("--backup", help="drill this backup instead of the newest verified one in --out")
+    p.add_argument("--out", default=_default_backups(), help="backup directory (default: HERMES_BACKUP_DIR or ./backups)")
+    p.add_argument("--max-age-hours", type=float, default=26.0,
+                   help="a backup older than this is a problem (default 26: a daily backup plus slack; 0 = do not check)")
+    p.set_defaults(fn=cmd_restore_drill)
 
     p = sub.add_parser("check-config", help="judge the configuration as a production deployment (exit 3 on any error)")
     p.add_argument("--env-file", help="judge this KEY=VALUE file instead of the process environment")

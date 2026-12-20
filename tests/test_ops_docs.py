@@ -125,7 +125,7 @@ def cli_commands() -> list:
 
 def test_every_cli_command_is_documented_in_the_operations_guide_and_the_cli_docstring():
     commands = cli_commands()
-    assert commands == ["backup", "check", "check-config", "list-backups", "migrate", "restore", "serve", "verify-backup"]
+    assert commands == ["backup", "check", "check-config", "list-backups", "migrate", "restore", "restore-drill", "serve", "verify-backup"]
     for command in commands:
         assert f"python -m app.operations {command}" in OPERATIONS or f"... {command}" in OPERATIONS, command
         assert re.search(rf"^\s+{re.escape(command)}\s", cli.__doc__, re.M), f"{command} is missing from the cli.py docstring"

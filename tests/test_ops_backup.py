@@ -367,7 +367,9 @@ def test_a_backup_with_a_forged_manifest_is_still_caught_by_the_hash_chain(db, t
 
     report = verify_backup(str(path))
     assert report["ok"] is False
-    assert report["problems"] == ["a decision hash chain does not verify"]           # checksum and size now match: only the chain says no
+    assert "a decision hash chain does not verify" in report["problems"]             # checksum and size now match: the chain still says no
+    assert not any("SHA-256" in p or "size differs" in p for p in report["problems"])
+    assert any(p.startswith("schema: the protection decision_versions_no_update is missing") for p in report["problems"])  # and so does the schema check
     target = tmp_path / "t" / "hermes.db"; target.parent.mkdir()
     with pytest.raises(BackupError, match="refusing to restore"):
         restore_backup(str(path), str(target))

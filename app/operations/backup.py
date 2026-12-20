@@ -255,6 +255,7 @@ def verify_backup(backup_path: str) -> dict:
         problems.extend(f"sqlite: {p}" for p in check["file_problems"])
     if not check["chains_ok"]:
         problems.append("a decision hash chain does not verify")
+    problems.extend(f"schema: {p}" for p in check["shape_problems"])      # a copy without its append-only protections is not a safe copy
     if check["file_ok"] and check["counts"] != manifest["counts"]:
         problems.append("row counts differ from the manifest")
     if check["schema_version"] > SCHEMA_VERSION:

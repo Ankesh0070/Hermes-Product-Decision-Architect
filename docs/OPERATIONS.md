@@ -290,6 +290,7 @@ JSON on standard error), `2` bad usage, `3` it ran but found a problem (an unver
 | `... restore FILE [--db F] [--force]` | Puts a verified backup in place. **Stop the service first.** |
 | `... check [--db F] [--full]` | Read-only health check of a database file. Never creates, migrates or repairs anything. |
 | `... migrate [--db F] [--out DIR]` | Brings an older database up to this version, backing it up first. |
+| `python -m app.operations restore-drill [--out DIR] [--backup FILE] [--max-age-hours H]` | **Proves a restore works before you need one.** Restores the newest verified backup (or `--backup`) into a scratch directory, runs the real start-up checks on it (`enforce`, migrating if the backup is older), runs a full integrity + hash-chain + schema-shape check, reports the counts, and deletes the scratch copy. The live database and the backups are only read. Exit `3` if anything fails, if there is no verified backup, or if the newest one is older than `--max-age-hours` (default 26; `0` turns the age check off). Run it from cron/CI after the backup job and alert on non-zero. |
 
 Rules the tooling enforces:
 
@@ -319,7 +320,14 @@ the process exits non-zero and the output says what to do.
 | The schema is older and `HERMES_AUTO_MIGRATE=false` | Refused: run `python -m app.operations migrate` deliberately |
 | The schema is older and the **safety backup cannot be written** | Refused. It never migrates without a way back. |
 | The migration fails, or does not end at the expected version | Refused, with the path of the pre-migration backup |
-| SQLite reports corruption, or a decision hash chain no longer verifies | `enforce` (default): refused. `warn`: starts, logs `startup_integrity_degraded`, `/health/ready` adds `"integrity": "degraded"`. `off`: these two checks are skipped. |
+| SQLite reports corruption, a decision hash chain no longer verifies, **or the schema is not the one this build expects** (a table or column missing, or one of the append-only protections dropped or neutered) | `enforce` (default): refused. `warn`: starts, logs `startup_integrity_degraded`, `/health/ready` adds `"integrity": "degraded"`. `off`: these two checks are skipped. |
+
+**Why the schema shape is checked.** The hash chain only notices an edit *after* it was made. What stops an edit is the set of
+triggers that make decisions, evidence, proposals, drafts, reviews and the audit log append-only. A file whose triggers were
+dropped (and later re-created by an ordinary open, hiding the gap) is refused at start-up, by name, before it is written to.
+The check runs only on a file already stamped with this build's schema version (an older file is migrated, which is what adds
+what it lacks), ignores extra tables and triggers an operator added, and judges a trigger by its name and by still containing a
+`RAISE`, not by its exact text. A backup whose copy fails it is reported by `verify-backup` as `schema: ...` and cannot be restored.
 
 **A refusal never modifies the database file**: the integrity check reads it read-only, before anything (a migration, a
 re-created trigger) can change it, so the file is exactly as an investigator needs it.

@@ -152,9 +152,19 @@ Use for: a corrupted or tampered database, a bad migration, a lost disk, a rollb
    from the people who did it. Do not copy rows between databases by hand: the hash chain would not verify.
 7. **Record it**: when, which backup, why, who, and the saved path. Delete the set-aside file only when the incident is closed.
 
-**The drill.** On a scratch machine: restore the latest backup into a new path, `check --full`, start a second instance on
-another port with the same key file, read a decision and run `audit-check`. Time it. If it does not work, that is a
-finding, not a footnote.
+**The drill.** Run it on a schedule, after the backup job, not once:
+
+```powershell
+python -m app.operations restore-drill            # newest verified backup in HERMES_BACKUP_DIR; exit 3 = it did not work
+```
+
+It restores into a scratch directory, runs the real start-up checks and a full integrity, hash-chain and schema check, prints
+the counts and deletes the copy; your database and your backups are only read. It also fails when the newest verified backup is
+older than 26 hours (`--max-age-hours`), so a backup job that has silently stopped is caught as well. **Alert on any non-zero
+exit.** The drill proves the file is restorable and startable; it does not prove your *procedure* (stopping the service, the
+paths, the people). Once a quarter do the whole of this section on a scratch machine: restore into a new path, start a second
+instance on another port with the same key file, read a decision, run `audit-check`, and time it. If anything fails, that is
+a finding, not a footnote.
 
 ## 8. Keys
 
