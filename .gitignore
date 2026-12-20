@@ -25,6 +25,13 @@ keys.json
 *.sqlite-wal
 *.sqlite-shm
 
+# --- backups and crash images (docs/OPERATIONS.md): a backup holds every decision and the audit trail ---
+backups/
+crash-image-*/
+*.manifest.json
+*.partial
+*.restoring-*
+
 # --- python / tooling ---
 __pycache__/
 *.pyc

@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, Depends, FastAPI, Path, Query, Request
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, StrictBool
 
 from . import config, service
@@ -11,7 +12,7 @@ from . import review as orchestrator
 from . import decision_engine as engine
 from . import evidence_validation as evval
 from .agent import make_claude_proposer
-from .db import connect, verify_chain
+from .db import SCHEMA_VERSION, verify_chain
 from .hardening import context as request_context
 from .hardening.auth import KeyStore
 from .hardening.errors import EVENT_TYPES, ApiError, ErrorCode, install_handlers
@@ -22,6 +23,13 @@ from .hardening.middleware import (IdempotencyMiddleware, InputGuardMiddleware, 
 from .hardening.opsstore import OpsStore
 from .hardening.ratelimit import InMemoryRateLimiter, RateLimiter
 from .hardening.settings import ConfigError, Settings
+from .operations.auditquery import DEFAULT_LIMIT, MAX_LIMIT, AuditFilters, parse_when, query_events
+from .operations.database import Database
+from .operations.health import ReadinessProbe
+from .operations.lifecycle import Lifecycle
+from .operations.logs import configure_logging, log_event
+from .operations.metrics import PROMETHEUS_CONTENT_TYPE, Metrics
+from .operations.startup import run_startup_checks
 
 log = logging.getLogger("hermes.api")
 
@@ -30,10 +38,9 @@ router = APIRouter()
 _state: dict = {}
 
 
-def get_conn():
-    if "conn" not in _state:
-        _state["conn"] = connect(config.DB_PATH)
-    return _state["conn"]
+def get_conn(request: Request):
+    """The decision database of the app serving this request. Opened on first use; closed on shutdown."""
+    return request.app.state.database.connection()
 
 
 def get_proposer():
@@ -160,6 +167,24 @@ def health():
     return {"ok": True}
 
 
+@router.get("/health/live")
+def health_live():
+    """Liveness: the process is up and answering. It checks nothing else on purpose (operations/health.py)."""
+    return {"status": "alive"}
+
+
+@router.get("/health/ready")
+def health_ready(request: Request):
+    """Readiness: 200 only when start-up checks passed, the database and operational store answer, auth is usable and
+    the server is not draining. 503 otherwise. Public, so the body says ok/fail per check and nothing more."""
+    status, body = request.app.state.readiness.check()
+    if status != 200:
+        ctx = request_context.current()
+        if ctx is not None:
+            ctx.record_event = False          # a failing probe is a status report, not a security event
+    return JSONResponse(body, status_code=status, headers={"Retry-After": "5"} if status != 200 else None)
+
+
 @router.get("/me")
 def whoami(request: Request):
     """Who the server thinks you are, and what you may do."""
@@ -283,8 +308,10 @@ def reject_draft(draft_id: PathId, body: RejectIn, conn=Depends(get_conn)):
 
 # ---------- evidence validation (linked to a draft) ----------
 @router.post("/drafts/{draft_id}/evidence", status_code=201)
-def add_draft_evidence(draft_id: PathId, body: DraftEvidenceIn, conn=Depends(get_conn)):
-    return _call(evval.add_evidence, conn, draft_id, body.model_dump())
+def add_draft_evidence(draft_id: PathId, body: DraftEvidenceIn, request: Request, conn=Depends(get_conn)):
+    result = _call(evval.add_evidence, conn, draft_id, body.model_dump())
+    _count_validation(request, "draft_evidence", result)
+    return result
 
 
 @router.get("/drafts/{draft_id}/evidence")
@@ -335,10 +362,12 @@ class ReviewRejectIn(RejectIn):
 
 
 @router.post("/products/{product_id}/reviews", status_code=201)
-def start_review(product_id: PathId, body: ReviewIn, conn=Depends(get_conn)):
+def start_review(product_id: PathId, body: ReviewIn, request: Request, conn=Depends(get_conn)):
     d = body.model_dump()
     submitted_by = _actor(d.pop("submitted_by"), "submitted_by")
-    return _call(orchestrator.start_review, conn, product_id, submitted_by, d)
+    result = _call(orchestrator.start_review, conn, product_id, submitted_by, d)
+    _count_validation(request, "review", result)
+    return result
 
 
 @router.get("/products/{product_id}/reviews")
@@ -383,6 +412,67 @@ def audit_check(product_id: PathId, conn=Depends(get_conn)):
     return audit.reconcile(conn, product_id)
 
 
+def _count_validation(request: Request, source: str, result) -> None:
+    """Count one evidence validation outcome (VALID / WARNING / BLOCKED). Runs only when the endpoint really executed,
+    so an idempotent replay is not counted twice. Never lets a metrics problem fail the request."""
+    try:
+        request.app.state.metrics.inc("hermes_evidence_validation_total",
+                                      {"source": source, "status": result["validation_status"]})
+    except Exception:                                                     # noqa: BLE001
+        log.exception("could not count the validation status")
+
+
+# ---------- cross-product audit query ----------
+AuditEventName = Literal[audit.EVENTS]
+AuditEntity = Literal["decision_version", "draft", "proposal", "review"]
+
+
+def _when(name: str, value: Optional[str]):
+    if value is None:
+        return None
+    try:
+        return parse_when(value)
+    except ValueError as exc:
+        raise ApiError(ErrorCode.VALIDATION_ERROR, "Request validation failed.",
+                       details=[{"loc": ["query", name], "msg": str(exc), "type": "value_error"}]) from None
+
+
+@router.get("/audit/events")
+def audit_events(product_id: Annotated[Optional[int], Query(ge=1, le=MAX_ID)] = None,
+                 event_type: Optional[AuditEventName] = None,
+                 actor: Annotated[Optional[Actor], Query(min_length=1)] = None,
+                 entity_type: Optional[AuditEntity] = None,
+                 entity_id: Annotated[Optional[int], Query(ge=1, le=MAX_ID)] = None,
+                 request_id: Annotated[Optional[str], Query(pattern=r"^[A-Za-z0-9._-]{8,64}$")] = None,
+                 since: Annotated[Optional[str], Query(max_length=40)] = None,
+                 until: Annotated[Optional[str], Query(max_length=40)] = None,
+                 limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = DEFAULT_LIMIT,
+                 order: Literal["asc", "desc"] = "desc",
+                 cursor: Annotated[Optional[int], Query(ge=0, le=MAX_ID)] = None,
+                 conn=Depends(get_conn)):
+    """Audit events across every product, filtered and paged (newest first by default). Page forward with
+    cursor = next_cursor from the previous response while has_more is true. Times are ISO-8601 (UTC if no offset)."""
+    start, end = _when("since", since), _when("until", until)
+    if start is not None and end is not None and start > end:
+        raise ApiError(ErrorCode.VALIDATION_ERROR, "Request validation failed.",
+                       details=[{"loc": ["query", "since"], "msg": "since must not be after until", "type": "value_error"}])
+    filters = AuditFilters(product_id=product_id, event_type=event_type, actor=actor, entity_type=entity_type,
+                           entity_id=entity_id, request_id=request_id, since=start, until=end)
+    return query_events(conn, filters, limit=limit, order=order, cursor=cursor)
+
+
+# ---------- metrics ----------
+@router.get("/metrics")
+def metrics(request: Request, format: Literal["prometheus", "json"] = "prometheus"):
+    """Operational counters and latency histograms (docs/OPERATIONS.md, 'Metrics'). Prometheus text by default."""
+    app = request.app
+    app.state.metrics.set_runtime(in_flight=app.state.lifecycle.in_flight, version=app.version,
+                                  schema_version=SCHEMA_VERSION)
+    if format == "json":
+        return app.state.metrics.snapshot()
+    return Response(app.state.metrics.render_prometheus(), media_type=PROMETHEUS_CONTENT_TYPE)
+
+
 # ---------- security events (denied / invalid actions) ----------
 @router.get("/security-events")
 def security_events(request: Request,
@@ -415,24 +505,59 @@ def create_app(settings: Optional[Settings] = None, *, rate_limiter: Optional[Ra
     keystore = KeyStore.from_settings(settings)
     ops = OpsStore(settings.ops_db_path)
     limiter = rate_limiter if rate_limiter is not None else InMemoryRateLimiter()   # not `or`: an empty limiter is falsy
+    database = Database(settings.db_path)
+    metrics_registry = Metrics()
+    lifecycle = Lifecycle()
+    state_holder: dict = {"startup_report": None}
+    readiness = ReadinessProbe(lifecycle=lifecycle, database=database, ops=ops,
+                               auth_required=settings.auth_mode == "enforced", key_count=lambda: len(keystore),
+                               startup_report=lambda: state_holder["startup_report"])
 
     @asynccontextmanager
     async def lifespan(_app):
-        if settings.auth_mode == "enforced" and len(keystore) == 0:
-            raise ConfigError("Authentication is enforced but no API keys are configured. Create one with "
-                              "`python -m app.hardening.keytool new --id <id> --role <role>` and point "
-                              "HERMES_API_KEYS_FILE at the key file.")
-        if settings.auth_mode == "disabled":
-            log.warning("AUTHENTICATION IS DISABLED (HERMES_AUTH_MODE=disabled, HERMES_ENV=%s): local development only.",
-                        settings.env)
-        yield
-        ops.close()
+        logging_handle = configure_logging(settings.log_level, settings.log_format)
+        restore_signals, started = (lambda: None), False
+        try:
+            if settings.auth_mode == "enforced" and len(keystore) == 0:
+                raise ConfigError("Authentication is enforced but no API keys are configured. Create one with "
+                                  "`python -m app.hardening.keytool new --id <id> --role <role>` and point "
+                                  "HERMES_API_KEYS_FILE at the key file.")
+            if settings.auth_mode == "disabled":
+                log.warning("AUTHENTICATION IS DISABLED (HERMES_AUTH_MODE=disabled, HERMES_ENV=%s): local development only.",
+                            settings.env)
+            # Fail closed: a wrong, newer, interrupted or corrupt database stops the start here (operations/startup.py).
+            state_holder["startup_report"] = run_startup_checks(settings)
+            restore_signals = lifecycle.install_signal_handlers()
+            lifecycle.mark_ready()
+            started = True
+            report = state_holder["startup_report"]
+            log_event(log, logging.INFO, "startup_complete", "startup checks passed; serving", env=settings.env,
+                      auth_mode=settings.auth_mode, schema_version=report["schema_version"], db_state=report["state"],
+                      integrity=report["integrity"], pre_migration_backup=report["pre_migration_backup"])
+            yield
+        finally:
+            if started:
+                lifecycle.begin_drain("shutdown")
+                if not await lifecycle.wait_idle(settings.shutdown_grace_seconds):
+                    log_event(log, logging.WARNING, "shutdown_grace_expired",
+                              "requests were still running when the grace period ended", in_flight=lifecycle.in_flight,
+                              grace_seconds=settings.shutdown_grace_seconds)
+            restore_signals()
+            database.close()
+            ops.close()
+            lifecycle.mark_stopped()
+            if started:
+                log_event(log, logging.INFO, "shutdown_complete", "stopped cleanly")
+            logging_handle.restore()
 
     docs = settings.docs_enabled
     app = FastAPI(title="Hermes Product Decision Architect", version="0.1.0", lifespan=lifespan,
                   docs_url="/docs" if docs else None, redoc_url="/redoc" if docs else None,
                   openapi_url="/openapi.json" if docs else None)
     app.state.settings, app.state.keystore, app.state.ops, app.state.limiter = settings, keystore, ops, limiter
+    app.state.database, app.state.metrics, app.state.lifecycle, app.state.readiness = (
+        database, metrics_registry, lifecycle, readiness)
+    app.state.get_startup_report = lambda: state_holder["startup_report"]
     install_handlers(app)
     app.include_router(router)
     _add_openapi_security(app)
@@ -452,7 +577,7 @@ def create_app(settings: Optional[Settings] = None, *, rate_limiter: Optional[Ra
     app.add_middleware(IdempotencyMiddleware, settings=settings, ops=ops)
     app.add_middleware(InputGuardMiddleware, settings=settings)
     app.add_middleware(SecurityGateMiddleware, settings=settings, routes=leaf_routes, keystore=keystore, limiter=limiter)
-    app.add_middleware(RequestContextMiddleware, ops=ops)
+    app.add_middleware(RequestContextMiddleware, ops=ops, metrics=metrics_registry, lifecycle=lifecycle)
     return app
 
 

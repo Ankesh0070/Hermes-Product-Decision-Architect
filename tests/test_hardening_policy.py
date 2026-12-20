@@ -44,6 +44,8 @@ WHO_MAY = {
     ("GET", "/products/{product_id}/audit-log"): AUDIT,
     ("GET", "/products/{product_id}/audit-check"): AUDIT,
     ("GET", "/security-events"): AUDIT,
+    ("GET", "/audit/events"): AUDIT,          # operations milestone: cross-product audit query
+    ("GET", "/metrics"): AUDIT,               # operations milestone: auditor and admin only (no dedicated monitor role)
 }
 
 
@@ -75,7 +77,8 @@ def test_no_rule_points_at_a_route_that_does_not_exist(env):
 def test_every_rule_names_a_known_permission_or_public():
     assert {v for v in ROUTE_POLICY.values() if v != PUBLIC} <= set(PERMISSIONS)
     assert {k for k, v in ROUTE_POLICY.items() if v == PUBLIC} <= {
-        (m, p) for p in ("/health", "/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect") for m in ("GET", "HEAD")}
+        (m, p) for p in ("/health", "/health/live", "/health/ready", "/docs", "/redoc", "/openapi.json",
+                         "/docs/oauth2-redirect") for m in ("GET", "HEAD")}
 
 
 def test_every_role_only_holds_known_permissions_and_admin_holds_all():

@@ -79,12 +79,15 @@ the permission it needs; every role is a fixed set of permissions.
 | `proposal:write` (generate an AI proposal, which spends money) | | yes | yes | | yes |
 | `decision:approve` (approve **and** reject drafts, reviews, proposals) | | | yes | | yes |
 | `product:create` (create a product with its first approved decision) | | | yes | | yes |
-| `audit:read` (`audit-log`, `audit-check`) | | | | yes | yes |
+| `audit:read` (`audit-log`, `audit-check`, `GET /audit/events`) | | | | yes | yes |
 | `security:read` (`GET /security-events`) | | | | yes | yes |
+| `metrics:read` (`GET /metrics`) | | | | yes | yes |
 
 Design intent: the people who **prepare** a decision (analyst), **make** it (approver) and **audit** it (auditor)
 are different roles. An approver cannot read the audit trail of their own approvals; an auditor cannot change anything.
-`GET /health` is the only public endpoint (plus the docs, when enabled).
+The only public endpoints are the health probes (`GET /health`, `GET /health/live`, `GET /health/ready`; they answer with no business
+data and no reasons, see [OPERATIONS.md](OPERATIONS.md) section 3), plus the docs when enabled. There is no read-only monitoring role: a
+metrics scraper needs an `auditor` key, which can also read the audit log (known limitation).
 
 * **Fail closed.** A route that is not in the table gets `403` for every role, admin included. A test compares the
   table with the application's real routes, so adding an endpoint without writing its access rule fails the build.
@@ -198,8 +201,11 @@ database), so this layer can never commit or roll back a half-finished decision 
 
 ### Logs
 
-One JSON line per request on the `hermes.access` logger: request id, method, route template, status, milliseconds,
-key id, error code, replay flag. No query strings, bodies or credentials.
+One JSON line per request on the `hermes.access` logger: request id, actor, key id and role, method, route template, status,
+error code, latency, client address and a replay flag. No query strings, bodies or credentials; anything shaped like a key or
+bearer token is redacted even if it reaches a message by accident; a value with a newline cannot forge a second log line.
+The fields, the other events and the metrics are in [OPERATIONS.md](OPERATIONS.md) sections 4 and 5. The audit trail can be
+searched across products with `GET /audit/events` (section 6 there).
 
 ## 8. Secrets, `.env` and database files never reach git
 
@@ -218,12 +224,17 @@ key id, error code, replay flag. No query strings, bodies or credentials.
 1. Put Hermes behind a **TLS-terminating reverse proxy**. Hermes does not speak TLS; a bearer key over plain HTTP can be sniffed.
 2. Generate keys with `keytool`, store the key file outside the repo with owner-only permissions, set `HERMES_API_KEYS_FILE`.
 3. Leave `HERMES_ENV` unset (production) and `HERMES_AUTH_MODE` unset (enforced). Set `HERMES_REQUIRE_IDEMPOTENCY_KEY=true` for programmatic clients.
-4. Run **one worker process** (`uvicorn app.api:app`, no `--workers`): the in-process rate limiter is per process and the
-   decision database uses one shared connection. Put the database and `HERMES_OPS_DB_PATH` on a backed-up volume.
+4. Run **one worker process** (`python -m app.operations serve`, or `uvicorn app.api:app` with no `--workers`): the in-process
+   rate limiter is per process and the decision database uses one shared connection. Put the database and `HERMES_OPS_DB_PATH`
+   on a backed-up volume, and **schedule `python -m app.operations backup`** (and copy the result off the machine).
 5. Give each person their own key and `actor` name; give the Streamlit UI a key whose `actor` is the person using it
    (`HERMES_API_KEY`), because a name typed into the UI must equal the key's actor.
-6. Ship the `hermes.access` log somewhere durable; review `GET /security-events` regularly.
-7. Run `python -m pytest` and `python scripts/check_repo_hygiene.py` before every deploy.
+6. Ship the JSON logs somewhere durable; review `GET /security-events` regularly. Point the load balancer at `/health/ready`,
+   the supervisor at `/health/live`, and Prometheus at `/metrics` with its own `auditor` key.
+7. Leave `HERMES_STARTUP_CHECKS` at `enforce` and `HERMES_AUTO_MIGRATE` at `true` (the migration is backed up first); never run
+   production with `warn`/`off`.
+8. Run `python -m pytest` and `python scripts/check_repo_hygiene.py` before every deploy.
+9. Have the runbook and incident guide where the on-call person can read them: [RUNBOOK.md](RUNBOOK.md), [INCIDENT_RESPONSE.md](INCIDENT_RESPONSE.md).
 
 ## 10. How this is tested
 
@@ -235,6 +246,10 @@ every create / approve / reject / review endpoint with a repeated key; the rate 
 pluggable limiter; body size (declared and chunked), content type, ranges, control characters, `NaN`, nesting; that no
 key or digest appears in any event, audit row or response; request-id propagation to audit rows; migration of a database
 from before this milestone; and a full production-configured lifecycle (draft, review and AI-proposal) across roles.
+`tests/test_ops_*.py` add the operations layer: probes, structured logs (including that no key or body reaches a line), every
+metric, the audit query's filters, paging and hostile input, backup and restore (tamper detection, atomicity), fail-closed
+start-up, crash recovery, graceful shutdown with a real signal sent to a real server process, and a check that this
+documentation names every setting, metric and command.
 
 ## 11. Known limitations
 
@@ -251,7 +266,8 @@ from before this milestone; and a full production-configured lifecycle (draft, r
 * **Idempotency crash window.** If the process dies after a decision is committed but before its response is stored, a
   retry with the same key (after the 60-second lock) re-executes. For approvals the domain guards (`ALREADY_DECIDED`,
   `STALE_VERSION`) turn that into a conflict; for creates it could duplicate.
-* **No pagination** on list endpoints (`/products`, drafts, reviews, audit log), and **no retention tooling** for security events.
+* **No pagination** on the older list endpoints (`/products`, drafts, reviews, the per-product audit log) and **no retention tooling**
+  for security events. The cross-product `GET /audit/events` **is** paginated (keyset cursor) and filtered.
 * **Unknown JSON fields are ignored** (not rejected); they are never stored.
 * **Behaviour changes for existing clients:** validation errors no longer echo `input`/`ctx`/`url`; `acknowledge_warnings`
   must be a JSON boolean; a duplicate product name is `409` (it used to be an unhandled `500`); `NaN`/`Infinity` thresholds and

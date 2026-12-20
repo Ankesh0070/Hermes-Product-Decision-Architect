@@ -14,6 +14,9 @@ from .limits import MAX_BODY_BYTES
 
 ENVS = ("production", "development", "test")
 AUTH_MODES = ("enforced", "disabled")
+LOG_FORMATS = ("json", "text")
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+STARTUP_CHECK_MODES = ("enforce", "warn", "off")
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off", ""}
 
@@ -62,6 +65,14 @@ class Settings:
     idempotency_lock_seconds: int = 60        # how long an unfinished request holds its key
     enable_docs: Optional[bool] = None        # None = on only when auth is disabled (local dev)
     ops_db_path: str = ":memory:"             # security events + idempotency keys (same file as the domain DB by default)
+    # --- operations (docs/OPERATIONS.md) ---
+    db_path: str = ":memory:"                 # the decision database (HERMES_DB_PATH; the environment default is hermes.db)
+    log_format: str = "json"                  # json = one object per line (production); text = for a developer's terminal
+    log_level: str = "INFO"
+    startup_checks: str = "enforce"           # enforce: a failed integrity / hash-chain check stops start-up; warn; off
+    auto_migrate: bool = True                 # False: a database that needs migrating stops start-up until you migrate it
+    shutdown_grace_seconds: int = 20          # how long to wait for running requests before closing the databases
+    backup_dir: str = "backups"               # where start-up writes its pre-migration backup (and the CLI default)
 
     @property
     def docs_enabled(self) -> bool:
@@ -84,6 +95,13 @@ class Settings:
             idempotency_lock_seconds=_int(env, "HERMES_IDEMPOTENCY_LOCK_SECONDS", 60),
             enable_docs=_bool(env, "HERMES_ENABLE_DOCS"),
             ops_db_path=env.get("HERMES_OPS_DB_PATH") or env.get("HERMES_DB_PATH") or "hermes.db",
+            db_path=env.get("HERMES_DB_PATH") or "hermes.db",
+            log_format=env.get("HERMES_LOG_FORMAT", "json").strip().lower(),
+            log_level=env.get("HERMES_LOG_LEVEL", "INFO").strip().upper(),
+            startup_checks=env.get("HERMES_STARTUP_CHECKS", "enforce").strip().lower(),
+            auto_migrate=True if _bool(env, "HERMES_AUTO_MIGRATE") is None else bool(_bool(env, "HERMES_AUTO_MIGRATE")),
+            shutdown_grace_seconds=_int(env, "HERMES_SHUTDOWN_GRACE_SECONDS", 20),
+            backup_dir=(env.get("HERMES_BACKUP_DIR") or "").strip() or "backups",
         )
 
     def validate(self) -> "Settings":
@@ -100,4 +118,12 @@ class Settings:
             raise ConfigError("HERMES_MAX_BODY_BYTES must be at least 1024")
         if self.idempotency_ttl_seconds < 1 or self.idempotency_lock_seconds < 1:
             raise ConfigError("idempotency TTL and lock seconds must be at least 1")
+        if self.log_format not in LOG_FORMATS:
+            raise ConfigError(f"HERMES_LOG_FORMAT must be one of {LOG_FORMATS}, got {self.log_format!r}")
+        if self.log_level not in LOG_LEVELS:
+            raise ConfigError(f"HERMES_LOG_LEVEL must be one of {LOG_LEVELS}, got {self.log_level!r}")
+        if self.startup_checks not in STARTUP_CHECK_MODES:
+            raise ConfigError(f"HERMES_STARTUP_CHECKS must be one of {STARTUP_CHECK_MODES}, got {self.startup_checks!r}")
+        if not 0 <= self.shutdown_grace_seconds <= 300:
+            raise ConfigError("HERMES_SHUTDOWN_GRACE_SECONDS must be between 0 and 300")
         return self

@@ -19,14 +19,15 @@ DECISION_APPROVE = "decision:approve"    # approve OR reject: both are decisions
 PRODUCT_CREATE = "product:create"        # stores an initial decision as approved
 AUDIT_READ = "audit:read"
 SECURITY_READ = "security:read"
+METRICS_READ = "metrics:read"            # operational counters: route names, error rates, decision counts (no decision data)
 
 PERMISSIONS = (SELF_READ, DECISION_READ, INTELLIGENCE_READ, EVIDENCE_WRITE, DRAFT_WRITE, REVIEW_WRITE,
-               PROPOSAL_WRITE, DECISION_APPROVE, PRODUCT_CREATE, AUDIT_READ, SECURITY_READ)
+               PROPOSAL_WRITE, DECISION_APPROVE, PRODUCT_CREATE, AUDIT_READ, SECURITY_READ, METRICS_READ)
 
 _VIEWER = {SELF_READ, DECISION_READ, INTELLIGENCE_READ}
 _ANALYST = _VIEWER | {EVIDENCE_WRITE, DRAFT_WRITE, REVIEW_WRITE, PROPOSAL_WRITE}
 _APPROVER = _ANALYST | {DECISION_APPROVE, PRODUCT_CREATE}
-_AUDITOR = _VIEWER | {AUDIT_READ, SECURITY_READ}
+_AUDITOR = _VIEWER | {AUDIT_READ, SECURITY_READ, METRICS_READ}
 
 ROLE_PERMISSIONS = {
     "viewer": frozenset(_VIEWER),
@@ -40,6 +41,8 @@ ROLES = tuple(ROLE_PERMISSIONS)
 ROUTE_POLICY = {
     # liveness / docs
     ("GET", "/health"): PUBLIC,
+    ("GET", "/health/live"): PUBLIC,         # operations: probes have no API key, and answer with no business data
+    ("GET", "/health/ready"): PUBLIC,
     ("GET", "/openapi.json"): PUBLIC, ("HEAD", "/openapi.json"): PUBLIC,
     ("GET", "/docs"): PUBLIC, ("HEAD", "/docs"): PUBLIC,
     ("GET", "/docs/oauth2-redirect"): PUBLIC, ("HEAD", "/docs/oauth2-redirect"): PUBLIC,
@@ -84,4 +87,7 @@ ROUTE_POLICY = {
     ("GET", "/products/{product_id}/audit-log"): AUDIT_READ,
     ("GET", "/products/{product_id}/audit-check"): AUDIT_READ,
     ("GET", "/security-events"): SECURITY_READ,
+    ("GET", "/audit/events"): AUDIT_READ,    # cross-product audit query: filters + pagination
+    # operations
+    ("GET", "/metrics"): METRICS_READ,
 }

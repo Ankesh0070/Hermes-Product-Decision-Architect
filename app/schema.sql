@@ -209,6 +209,13 @@ CREATE TABLE IF NOT EXISTS audit_log (
     detail_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_audit_product ON audit_log(product_id, id);
+-- Cross-product audit queries (GET /audit/events): each equality filter an operator can use has an index that ends in
+-- id, so a filtered page (ordered by id) is an index range scan, not a table scan. Schema version 2 (db.SCHEMA_VERSION).
+-- There is deliberately NO index on created_at: pages are ordered by id, so SQLite never chooses it (EXPLAIN QUERY PLAN
+-- shows a scan), and an index nothing uses only slows every audit write. A since/until window alone scans in id order.
+CREATE INDEX IF NOT EXISTS idx_audit_event ON audit_log(event_type, id);
+CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_log(actor, id);
+CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity_type, entity_id, id);
 
 -- Correlation: which API request caused an audit event. A side table, not a column on audit_log, so the audit_log
 -- layout (and every database written before this existed) stays exactly as it was. No FOREIGN KEY on purpose:

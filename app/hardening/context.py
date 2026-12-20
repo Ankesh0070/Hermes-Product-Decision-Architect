@@ -32,7 +32,7 @@ class RequestContext:
     method: str
     path: str
     client_ip: str
-    started: float = field(default_factory=time.monotonic)
+    started: float = field(default_factory=time.perf_counter)   # perf_counter: monotonic resolution is ~16 ms on Windows
     route: Optional[str] = None            # route template, e.g. /drafts/{draft_id}/approve
     principal: Any = None                  # hardening.auth.Principal once known
     status: Optional[int] = None

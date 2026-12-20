@@ -18,7 +18,9 @@ copy .env.example .env      # phir ANTHROPIC_API_KEY bharo, ya: ant auth login
 ```
 
 ## Run
-The API **requires an API key by default** (see [Production hardening](#production-hardening)). Create one, then start:
+The API **requires an API key by default** (see [Production hardening](#production-hardening)). Create one, then start
+(`python -m app.operations serve` is the production way: JSON logs, start-up checks, graceful shutdown; see
+[Production operations](#production-operations-and-observability)):
 ```powershell
 python -m app.hardening.keytool new --id me --role admin --actor "Your Name"   # prints the key once + a JSON entry
 # save the entry as keys.json ({"keys": [ ...entry... ]}; git-ignored), then in .env:
@@ -129,7 +131,7 @@ review. Pure code, advisory only: it never changes gates or approval rules.
 
 ## Production hardening
 
-Every endpoint except `GET /health` needs `Authorization: Bearer <key>`. Details, defaults and the deployment
+Every endpoint except the health probes (`GET /health`, `/health/live`, `/health/ready`) needs `Authorization: Bearer <key>`. Details, defaults and the deployment
 checklist are in [docs/SECURITY.md](docs/SECURITY.md); the error format is in [docs/API_ERRORS.md](docs/API_ERRORS.md).
 
 | What | How it behaves |
@@ -149,3 +151,28 @@ Settings (all optional; see `.env.example`): `HERMES_ENV`, `HERMES_AUTH_MODE`, `
 `HERMES_RATE_LIMIT_PER_MINUTE`, `HERMES_RATE_LIMIT_WRITES_PER_MINUTE`, `HERMES_AUTH_FAIL_LIMIT_PER_MINUTE`,
 `HERMES_MAX_BODY_BYTES`, `HERMES_REQUIRE_IDEMPOTENCY_KEY`, `HERMES_IDEMPOTENCY_TTL_SECONDS`, `HERMES_ENABLE_DOCS`,
 `HERMES_OPS_DB_PATH`.
+
+## Production operations and observability
+
+Running it in production is documented in [docs/OPERATIONS.md](docs/OPERATIONS.md) (every setting, log field and metric),
+[docs/RUNBOOK.md](docs/RUNBOOK.md) (deploy, upgrade, roll back, back up, restore, rotate keys) and
+[docs/INCIDENT_RESPONSE.md](docs/INCIDENT_RESPONSE.md) (triage, evidence, recovery).
+
+| What | How it behaves |
+|---|---|
+| Probes | `GET /health/live` (is the process up) and `GET /health/ready` (database, schema, auth, not draining). Public, thin bodies, no reasons. |
+| Logs | One JSON line per request: `request_id`, `actor`, `route` (template), `status_code`, `latency_ms`. Secrets redacted; no bodies or query strings. |
+| Metrics | `GET /metrics` (Prometheus text; `auditor`/`admin`): requests, errors, latency, approvals / rejections / refusals, validation statuses, rate-limit events. |
+| Audit query | `GET /audit/events?product_id=&event_type=&actor=&request_id=&since=&until=&limit=&cursor=`: safe filters, keyset pagination. |
+| Backup / restore | `python -m app.operations backup / verify-backup / restore / check`. Online, checksummed, tamper-evident; restore never deletes. |
+| Start-up | Refuses (no port opened) a database that is newer, interrupted, unreadable or whose hash chain no longer verifies. Backs up, then migrates older ones. Recovers after a crash. |
+| Shutdown | SIGTERM drains: readiness fails, new writes get `503 Retry-After`, running requests finish, databases close. |
+
+```powershell
+python -m app.operations serve                 # run
+python -m app.operations backup --keep 48      # snapshot (safe while running); exit 3 if it does not verify
+python -m app.operations check --full          # read-only health check of the database file
+```
+
+Settings: `HERMES_DB_PATH`, `HERMES_LOG_FORMAT`, `HERMES_LOG_LEVEL`, `HERMES_STARTUP_CHECKS`, `HERMES_AUTO_MIGRATE`,
+`HERMES_SHUTDOWN_GRACE_SECONDS`, `HERMES_BACKUP_DIR` (defaults are the safe ones; see `.env.example`).
