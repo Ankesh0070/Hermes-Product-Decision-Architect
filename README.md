@@ -7,7 +7,7 @@ revision propose karta hai, **explicit approval** maangta hai, aur tabhi naya **
 - Maths aur validation **code** karta hai (reproducible). Claude sirf proposal likhta hai (structured, Hinglish).
 - Approval ke bina koi decision nahi badalta. Purana version kabhi edit/delete nahi hota (DB triggers + hash chain).
 - Docs: [PRD](docs/PRD.md) | [Architecture](docs/ARCHITECTURE.md) | [Schema](app/schema.sql) |
-  [Security model](docs/SECURITY.md) | [API error contract](docs/API_ERRORS.md)
+  [Security model](docs/SECURITY.md) | [API error contract](docs/API_ERRORS.md) | [Operator console](docs/CONSOLE.md)
 
 ## Setup
 ```powershell
@@ -25,9 +25,8 @@ The API **requires an API key by default** (see [Production hardening](#producti
 python -m app.hardening.keytool new --id me --role admin --actor "Your Name"   # prints the key once + a JSON entry
 # save the entry as keys.json ({"keys": [ ...entry... ]}; git-ignored), then in .env:
 #   HERMES_API_KEYS_FILE=keys.json
-#   HERMES_API_KEY=<the key it printed>      (used by the Streamlit UI)
 uvicorn app.api:app --reload          # API (docs page is off while auth is enforced; see HERMES_ENABLE_DOCS)
-streamlit run ui/streamlit_app.py     # UI
+streamlit run ui/streamlit_app.py     # operator console: sign in with the key it printed (see "Operator console" below)
 ```
 Local-only shortcut with **no** authentication (refused unless you set both, so it cannot happen by accident):
 ```powershell
@@ -151,6 +150,25 @@ Settings (all optional; see `.env.example`): `HERMES_ENV`, `HERMES_AUTH_MODE`, `
 `HERMES_RATE_LIMIT_PER_MINUTE`, `HERMES_RATE_LIMIT_WRITES_PER_MINUTE`, `HERMES_AUTH_FAIL_LIMIT_PER_MINUTE`,
 `HERMES_MAX_BODY_BYTES`, `HERMES_REQUIRE_IDEMPOTENCY_KEY`, `HERMES_IDEMPOTENCY_TTL_SECONDS`, `HERMES_ENABLE_DOCS`,
 `HERMES_OPS_DB_PATH`.
+
+## Operator console
+
+`streamlit run ui/streamlit_app.py` is a web console for the people who run decisions. It is a client of the API only: every action goes
+through the API's authentication, roles, validation, idempotency, audit log and hash chain. Full guide: [docs/CONSOLE.md](docs/CONSOLE.md).
+
+| Page | For |
+|---|---|
+| Overview | Pending work, evidence VALID / WARNING / BLOCKED, approvals vs rejections, confidence summary, API health |
+| Review queue | Read the evidence, then **approve** (typed `APPROVE v<n>`, warnings acknowledged) or **reject (a reason is mandatory)**; a BLOCKED review explains why it cannot be approved |
+| Decisions, Decision detail | Filter and page every approved version; evidence, validation, metric changes, contradictions, intelligence, confidence |
+| Version timeline | Append-only history with hash-chain status and a compare tool |
+| Audit log | Events with filters, find-by-request-id, paging (`audit:read`) |
+| Operations | Health and readiness, metrics, backup status, recent errors (`metrics:read` / `security:read`) |
+| Workbench | Create a product; submit evidence and get an AI proposal |
+
+You sign in with **your own** API key (the console asks the API who you are, and shows only what your role may do; the API still
+enforces it). There are no restore / delete / key-management controls and no key or secret is ever shown. `HERMES_API_KEY` is
+**not** used by the console unless you set `HERMES_UI_ALLOW_ENV_KEY=true` (single-user development).
 
 ## Production operations and observability
 

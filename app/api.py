@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, FastAPI, Path, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, StrictBool
 
-from . import config, service
+from . import config, console, service
 from . import audit
 from . import review as orchestrator
 from . import decision_engine as engine
@@ -24,6 +24,7 @@ from .hardening.opsstore import OpsStore
 from .hardening.ratelimit import InMemoryRateLimiter, RateLimiter
 from .hardening.settings import ConfigError, Settings
 from .operations.auditquery import DEFAULT_LIMIT, MAX_LIMIT, AuditFilters, parse_when, query_events
+from .operations.backup import backup_status
 from .operations.database import Database
 from .operations.health import ReadinessProbe
 from .operations.lifecycle import Lifecycle
@@ -459,6 +460,57 @@ def audit_events(product_id: Annotated[Optional[int], Query(ge=1, le=MAX_ID)] = 
     filters = AuditFilters(product_id=product_id, event_type=event_type, actor=actor, entity_type=entity_type,
                            entity_id=entity_id, request_id=request_id, since=start, until=end)
     return query_events(conn, filters, limit=limit, order=order, cursor=cursor)
+
+
+# ---------- operator console reads (app/console.py) ----------
+@router.get("/console/overview")
+def console_overview(conn=Depends(get_conn)):
+    """Headline numbers for the dashboard: totals, pending work, evidence statuses, decision outcomes, confidence."""
+    return console.overview(conn)
+
+
+@router.get("/decisions")
+def list_decisions(product_id: Annotated[Optional[int], Query(ge=1, le=MAX_ID)] = None,
+                   verdict: Optional[Literal["GO", "NO_GO", "HOLD", "KEEP", "REVISED", "REVERSED"]] = None,
+                   approved_by: Annotated[Optional[Actor], Query(min_length=1)] = None,
+                   q: Annotated[Optional[Short], Query(min_length=1)] = None,
+                   latest_only: bool = False,
+                   since: Annotated[Optional[str], Query(max_length=40)] = None,
+                   until: Annotated[Optional[str], Query(max_length=40)] = None,
+                   limit: Annotated[int, Query(ge=1, le=console.MAX_PAGE)] = console.DEFAULT_PAGE,
+                   order: Literal["asc", "desc"] = "desc",
+                   cursor: Annotated[Optional[int], Query(ge=0, le=MAX_ID)] = None,
+                   conn=Depends(get_conn)):
+    """Approved decision versions across every product, filtered and paged. Page forward with cursor = next_cursor
+    while has_more is true. `q` matches decision text, product name or metric name (case-insensitive substring)."""
+    start, end = _when("since", since), _when("until", until)
+    if start is not None and end is not None and start > end:
+        raise ApiError(ErrorCode.VALIDATION_ERROR, "Request validation failed.",
+                       details=[{"loc": ["query", "since"], "msg": "since must not be after until", "type": "value_error"}])
+    return console.list_decisions(conn, product_id=product_id, verdict=verdict, approved_by=approved_by, query=q,
+                                  latest_only=latest_only, since=start, until=end, limit=limit, order=order,
+                                  cursor=cursor)
+
+
+@router.get("/reviews")
+def review_queue(status: Optional[Literal["PENDING", "APPROVED", "REJECTED"]] = None,
+                 validation_status: Optional[Literal["VALID", "WARNING", "BLOCKED"]] = None,
+                 product_id: Annotated[Optional[int], Query(ge=1, le=MAX_ID)] = None,
+                 limit: Annotated[int, Query(ge=1, le=console.MAX_PAGE)] = console.DEFAULT_PAGE,
+                 order: Literal["asc", "desc"] = "desc",
+                 cursor: Annotated[Optional[int], Query(ge=0, le=MAX_ID)] = None,
+                 conn=Depends(get_conn)):
+    """The review queue across products, as compact rows (the full review is GET /reviews/{id}). Page forward with
+    cursor = next_cursor while has_more is true. `counts` is the number of reviews in each status."""
+    return console.list_review_queue(conn, status=status, validation_status=validation_status, product_id=product_id,
+                                     limit=limit, order=order, cursor=cursor)
+
+
+@router.get("/operations/backups")
+def backups(request: Request):
+    """Backup status for the configured backup directory: newest backups, verification result, age of the newest
+    verified one. Read-only; names only, never a path."""
+    return backup_status(request.app.state.settings.backup_dir)
 
 
 # ---------- metrics ----------

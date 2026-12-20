@@ -189,6 +189,37 @@ def list_backups(out_dir: str) -> list:
     return found
 
 
+def backup_status(out_dir: str, limit: int = 20, now: Optional[datetime] = None) -> dict:
+    """What an operator needs to see about backups, read-only: the newest `limit` backups with their verification
+    result, and how old the newest VERIFIED one is. File names only: the directory path is never returned."""
+    moment = now or datetime.now(timezone.utc)
+    out = Path(out_dir)
+    found = list_backups(out_dir) if out.is_dir() else []
+    backups = []
+    for entry in found[:max(1, limit)]:
+        path = Path(entry["path"])
+        item = {"name": path.name, "created_at": entry["created_at"], "verified": entry["verified"],
+                "size_bytes": None, "schema_version": None, "counts": None}
+        try:
+            manifest = _read_manifest(path)
+            item.update(size_bytes=manifest["size_bytes"], schema_version=manifest["schema_version"],
+                        counts=manifest["counts"])
+        except BackupError:
+            pass                                     # listed as unverified, with no details we cannot vouch for
+        backups.append(item)
+    newest = next((b for b in found if b["verified"] and b["created_at"]), None)
+    age = None
+    if newest is not None:
+        try:
+            age = max(0, int((moment - datetime.fromisoformat(newest["created_at"])).total_seconds()))
+        except (TypeError, ValueError):
+            age = None
+    return {"directory_exists": out.is_dir(), "count": len(found),
+            "verified_count": sum(1 for b in found if b["verified"]),
+            "newest_verified_at": newest["created_at"] if newest else None,
+            "newest_verified_age_seconds": age, "backups": backups}
+
+
 def prune(out_dir: Path, keep: int) -> list:
     """Delete the oldest VERIFIED backups beyond the newest `keep`. Unverified backups, files this tool did not name
     and anything else in the directory are never touched, so a run of bad backups cannot push out the last good one."""

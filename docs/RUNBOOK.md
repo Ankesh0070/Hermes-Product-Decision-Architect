@@ -164,7 +164,8 @@ Keys are read at start-up; there is no hot reload.
 * **Rotate:** add the new key, restart, move the client over, remove the old entry, restart.
 * **Revoke now** (leaver, leaked key): remove the entry (or set `expires_at` in the past) and restart. Then search the
   evidence of what the key did: `GET /audit/events?actor=<name>` and the access log by `actor`.
-* **The Streamlit UI** uses one key (`HERMES_API_KEY`) whose `actor` must be the person using it.
+* **The operator console** has no key of its own: each person signs in with their own key, so a revoked key stops working
+  at the next click (the API answers `401` and the console signs that person out).
 * **A leaked key:** revoke it first, then investigate (INCIDENT_RESPONSE.md section 4).
 
 ## 9. Planned restart

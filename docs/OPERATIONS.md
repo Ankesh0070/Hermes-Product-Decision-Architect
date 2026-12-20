@@ -49,8 +49,9 @@ unsafe value stops the start with a message naming the variable; nothing is sile
 |---|---|---|
 | `HERMES_MODEL` | `claude-opus-5-5` | The Claude model used for proposals. |
 | `HERMES_MIN_N` | `100` | Minimum denominator per arm for a firm verdict. |
-| `HERMES_API_URL` | `http://127.0.0.1:8000` | Where the Streamlit UI finds the API. |
-| `HERMES_API_KEY` | unset | The key the Streamlit UI sends. Belongs to a person; see SECURITY.md section 5. |
+| `HERMES_API_URL` | `http://127.0.0.1:8000` | Where the operator console finds the API. |
+| `HERMES_API_KEY` | unset | A key for the console. **Ignored** unless `HERMES_UI_ALLOW_ENV_KEY` is `true`: people sign in with their own key (CONSOLE.md). |
+| `HERMES_UI_ALLOW_ENV_KEY` | `false` | `true` lets the console sign in with `HERMES_API_KEY` without a form. Single-user development only: everyone who can open the page would act as that one person. |
 
 `ANTHROPIC_API_KEY` is read from the environment too. Treat the host as trusted: Hermes protects the API, not the machine.
 
@@ -188,7 +189,9 @@ Rotate and ship the output with your platform (journald, a log agent, the contai
 ## 5. Metrics
 
 `GET /metrics` returns Prometheus text (or JSON with `?format=json`). It needs the `metrics:read` permission, held by
-`auditor` and `admin` (see the limitation below). It is `Cache-Control: no-store`.
+`auditor` and `admin` (see the limitation below). It is `Cache-Control: no-store`. The operator console's Operations page
+([CONSOLE.md](CONSOLE.md)) reads the JSON form for a human summary and `GET /operations/backups` (same permission) for backup names,
+times and the verification result recorded when each backup was taken; neither exposes server paths.
 
 | Metric | Type | Labels | Counts |
 |---|---|---|---|

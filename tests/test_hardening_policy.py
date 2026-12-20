@@ -46,6 +46,10 @@ WHO_MAY = {
     ("GET", "/security-events"): AUDIT,
     ("GET", "/audit/events"): AUDIT,          # operations milestone: cross-product audit query
     ("GET", "/metrics"): AUDIT,               # operations milestone: auditor and admin only (no dedicated monitor role)
+    ("GET", "/console/overview"): ALL,        # operator-console milestone: read-only views for any signed-in role
+    ("GET", "/decisions"): ALL,
+    ("GET", "/reviews"): ALL,
+    ("GET", "/operations/backups"): AUDIT,    # same audience as /metrics
 }
 
 
