@@ -66,6 +66,13 @@ async def _reject(scope, receive, send, err: ApiError) -> None:
 
 
 # ---------------------------------------------------------------------------------------------------------------
+def _database_unavailable(exc: BaseException) -> bool:
+    """SQLite failures that mean "the storage is unwell" rather than "this code is wrong": OperationalError (disk full, I/O
+    error, cannot open the file) and a bare DatabaseError (a malformed file). IntegrityError, ProgrammingError and the rest are
+    bugs and stay a 500."""
+    return isinstance(exc, sqlite3.OperationalError) or type(exc) is sqlite3.DatabaseError
+
+
 class RequestContextMiddleware:
     def __init__(self, app, *, ops: OpsStore, metrics: Optional[Metrics] = None, lifecycle: Optional[Lifecycle] = None,
                  settings: Optional[Settings] = None):
@@ -137,6 +144,12 @@ class RequestContextMiddleware:
                 if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower():
                     resp = error_response(ErrorCode.SERVICE_UNAVAILABLE, 503, "The database is busy; retry shortly.",
                                           headers={"Retry-After": "1"})
+                elif _database_unavailable(exc):
+                    # Disk full, I/O error, file gone or unreadable: the dependency failed, the request itself was fine.
+                    # A 503 tells the caller (and a load balancer) that; the SQLite text is for the log, never the client.
+                    resp = error_response(ErrorCode.SERVICE_UNAVAILABLE, 503,
+                                          "The database is not available. Retry shortly; if it continues, the operator must look.",
+                                          headers={"Retry-After": "5"})
                 else:
                     resp = error_response(ErrorCode.INTERNAL_ERROR, 500, "Internal server error.")
                 await resp(scope, receive, send_wrapper)

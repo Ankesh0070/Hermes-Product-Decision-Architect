@@ -11,7 +11,7 @@ from . import audit
 from . import review as orchestrator
 from . import decision_engine as engine
 from . import evidence_validation as evval
-from .agent import make_claude_proposer
+from .agent import ProposerUnavailable, make_claude_proposer
 from .db import SCHEMA_VERSION, verify_chain
 from .hardening import context as request_context
 from .hardening import production
@@ -37,7 +37,6 @@ log = logging.getLogger("hermes.api")
 
 router = APIRouter()
 
-_state: dict = {}
 
 
 async def get_conn(request: Request):
@@ -72,11 +71,14 @@ def _without_database(request: Request, fn):
     return wrapped
 
 
-def get_proposer():
-    """Overridable in tests via app.dependency_overrides."""
-    if "proposer" not in _state:
-        _state["proposer"] = make_claude_proposer()
-    return _state["proposer"]
+def get_proposer(request: Request):
+    """The Claude proposer, built once per app with the configured timeout and retries. Overridable in tests via
+    app.dependency_overrides."""
+    state = request.app.state
+    if getattr(state, "proposer", None) is None:
+        settings = state.settings
+        state.proposer = make_claude_proposer(timeout_seconds=settings.ai_timeout_seconds, max_retries=settings.ai_max_retries)
+    return state.proposer
 
 
 # ---------- input types: every string is length-capped, every number range-capped ----------
@@ -246,7 +248,17 @@ def analyze(evidence_id: PathId, conn=Depends(get_conn)):
 
 @router.post("/analyses/{analysis_id}/propose")
 def propose(analysis_id: PathId, request: Request, conn=Depends(get_conn), proposer=Depends(get_proposer)):
-    return _call(service.propose, conn, analysis_id, _without_database(request, proposer))
+    try:
+        return _call(service.propose, conn, analysis_id, _without_database(request, proposer))
+    except ProposerUnavailable as exc:
+        # Nothing was stored (the write comes after the AI call), so a retry is safe and a key is not burned.
+        log.warning("proposer unavailable reason=%s retryable=%s", exc.reason, exc.retryable)
+        if exc.retryable:
+            raise ApiError(ErrorCode.UPSTREAM_UNAVAILABLE, "The AI service could not be reached in time. Retry shortly.",
+                           headers={"Retry-After": "15"}, event_detail={"reason": exc.reason}) from None
+        raise ApiError(ErrorCode.UPSTREAM_UNAVAILABLE,
+                       "The AI service did not produce a proposal for this analysis. Retrying the same request is unlikely to change that.",
+                       event_detail={"reason": exc.reason}) from None
 
 
 @router.get("/proposals/{proposal_id}")

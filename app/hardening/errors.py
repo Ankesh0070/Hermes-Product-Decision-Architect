@@ -53,6 +53,7 @@ class ErrorCode(str, Enum):
     # server side
     INTERNAL_ERROR = "INTERNAL_ERROR"
     SERVICE_UNAVAILABLE = "SERVICE_UNAVAILABLE"
+    UPSTREAM_UNAVAILABLE = "UPSTREAM_UNAVAILABLE"
 
 
 # code -> (default HTTP status, security-event type recorded when the response is an error)
@@ -85,6 +86,7 @@ _META = {
     ErrorCode.INVALID_INPUT: (422, "ACTION_REJECTED"),
     ErrorCode.INTERNAL_ERROR: (500, "SERVER_ERROR"),
     ErrorCode.SERVICE_UNAVAILABLE: (503, "SERVER_ERROR"),
+    ErrorCode.UPSTREAM_UNAVAILABLE: (503, "SERVER_ERROR"),
 }
 
 DEFAULT_STATUS = {c.value: s for c, (s, _) in _META.items()}

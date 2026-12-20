@@ -225,25 +225,37 @@ def spawn(folder: Path, port: int, **env_over) -> subprocess.Popen:
     env = server_env(folder, port)
     env.update(env_over)
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
-    return subprocess.Popen([sys.executable, "-m", "app.operations", "serve", "--port", str(port)], cwd=str(folder),
+    proc = subprocess.Popen([sys.executable, "-m", "app.operations", "serve", "--port", str(port)], cwd=str(folder),
                             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, creationflags=flags)
+    # A server writes its logs to stdout and BLOCKS when nobody reads them (a pipe holds ~4 KB on Windows, 64 KB on Linux).
+    # A real deployment has a reader (journald, docker, a file); the test needs one too, or it only works while the
+    # start-up logs happen to be small. Everything is still collected and returned by finish().
+    proc.collected = []
+    proc.reader = threading.Thread(target=lambda: proc.collected.extend(iter(proc.stdout.readline, "")), daemon=True)
+    proc.reader.start()
+    return proc
+
+
+def _output(proc: subprocess.Popen) -> str:
+    proc.reader.join(10)
+    return "".join(proc.collected)
 
 
 def finish(proc: subprocess.Popen, timeout=30) -> str:
     try:
-        out, _ = proc.communicate(timeout=timeout)
+        proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         proc.kill()
-        out, _ = proc.communicate()
-        raise AssertionError("the server did not exit on its own:\n" + out[-2000:])
-    return out
+        proc.wait()
+        raise AssertionError("the server did not exit on its own:\n" + _output(proc)[-2000:])
+    return _output(proc)
 
 
 def wait_ready(proc: subprocess.Popen, port: int, timeout=30) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            raise AssertionError("the server exited early:\n" + (proc.stdout.read() if proc.stdout else ""))
+            raise AssertionError("the server exited early:\n" + _output(proc))
         try:
             if httpx.get(f"http://127.0.0.1:{port}/health/ready", timeout=1).status_code == 200:
                 return

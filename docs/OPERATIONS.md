@@ -407,14 +407,24 @@ will kill the process in the middle of the wait. The same sequence runs on Windo
 
 * **Metrics are per process and reset on restart.** No multi-process aggregation; Hermes must run as one process anyway.
 * **No dedicated monitoring role.** A Prometheus key must be an `auditor` key, which can also read the audit log.
-* **One worker, one shared decision connection.** This is the existing limit; the new tooling does not remove it.
+* **One worker, one shared decision connection: there is no connection pool.** SQLite allows one writer, and Hermes keeps one
+  connection that requests take **in turn** (a lease, with a bounded wait: `HERMES_DB_BUSY_TIMEOUT_MS`, then `503
+  SERVICE_UNAVAILABLE`). That is what makes concurrent approvals safe (before this release, sixteen simultaneous approvals of
+  one proposal could be reported as done more than once or not recorded); it also means database work is serial, and the
+  lease is handed back while a request waits for the AI service. Do not run more than one worker process, and do not
+  point two Hermes processes at one database file.
+* **Logs go to standard output and a stalled reader stalls the server.** A process writing to a pipe nobody reads blocks once
+  the pipe is full (about 4 KB on Windows, 64 KB on Linux). journald, Docker and a service manager read it; a bare shell pipe
+  into a program that stops does not. Make sure something always drains it.
 * **Backup holds a read lock while it copies.** Fine for the sizes Hermes handles; for a very large database schedule it off-peak.
 * **Restore needs the service stopped.** On Windows an open database makes the swap fail ("stop the service first"); on
   POSIX a running process would keep the old file, so stopping first is mandatory there too. Not automated.
 * **Hermes does not move backups off the machine, rotate logs or ship metrics.** Use your platform for those.
 * **Readiness is cached for one second.** A failure can take up to a second to show.
-* **A dropped immutability trigger is re-created silently on start.** The hash chain, not the trigger, is what detects a
-  rewritten decision; a database whose triggers were removed but whose data was not rewritten starts normally.
+* **The schema check is by name and by `RAISE`, not by exact text.** Start-up refuses a database whose append-only triggers
+  are missing or no longer raise (section 8), but a trigger replaced by one that still raises on a *narrower* condition passes.
+  The hash chain is what proves the data itself was not rewritten. The check does not run on a file from an older schema
+  (it is migrated first).
 * **Not tested here:** behaviour under load, multi-process deployment, a real Prometheus or Kubernetes, and `SIGTERM` on
   Windows (the console `CTRL_BREAK` path is tested there; the `SIGTERM` path runs in CI on Linux).
 * The limitations in SECURITY.md section 11 (global roles, per-process rate limits, no TLS, ...) still apply.
