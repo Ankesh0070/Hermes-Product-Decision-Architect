@@ -5,6 +5,8 @@ public interface: dashboards and clients key on them, so they are added to and n
 
 ## Unreleased
 
+- Rules as data (Phase 1, first slice): the redaction rules are now `spec/rules/redaction.json`, versioned (`MANIFEST.json`, ruleset 1.0.0, SHA-256 per file) and read by `secbase.rules`, which refuses a file that does not match the manifest. Behaviour is unchanged: a golden record made from the old code (`spec/conformance/redaction_cases.json`, 56 cases, test secrets built from `spec/fakes.json`) and an equality proof of the compiled patterns pass. `tools/sync_spec.py` keeps the manifest and the package copy in step and enforces the version policy; see `docs/RULES.md` and `docs/PHASE1_PLAN.md`.
+- Licence: Apache-2.0 (`LICENSE`, `pyproject.toml`). Names of projects and people are removed from the folder; a test keeps it that way.
 - `config`: a project is described by one JSON file (`secbase.config.json`): vocabulary (the `Profile`), roles, routes, limits,
   tools, RAG options, audit sinks and deployment target. Unknown keys are errors; a setting weaker than the secure default is an
   error unless the file lists an override (id from a fixed catalogue, reason, owner, expiry). Overrides expire, are limited by
@@ -20,7 +22,7 @@ public interface: dashboards and clients key on them, so they are added to and n
 
 ## 0.1.0
 
-First release. Extracted from the security work of the Hermes Product Decision Architect and generalised.
+First release. Extracted from the security work of a decision-agent application and generalised.
 
 - `core`: redaction (business-safe and loose rule tiers), windowed prompt-injection screening, untrusted-data envelope, output
   firewall, tool allow-list and runner, model-request policy, in-process rate limiter and probing allowance, security events,

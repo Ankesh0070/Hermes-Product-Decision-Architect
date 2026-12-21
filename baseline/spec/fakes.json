@@ -1,0 +1,211 @@
+{
+ "version": 1,
+ "note": "Recipes for test secrets: fragments joined at run time, never a whole key.",
+ "recipes": {
+  "anthropic_key": [
+   "sk-",
+   "ant-",
+   "api03-",
+   {
+    "repeat": [
+     "Y",
+     30
+    ]
+   }
+  ],
+  "openai_key": [
+   "sk-",
+   "proj-",
+   {
+    "repeat": [
+     "Z",
+     32
+    ]
+   }
+  ],
+  "google_api_key": [
+   "AI",
+   "za",
+   {
+    "repeat": [
+     "a",
+     35
+    ]
+   }
+  ],
+  "stripe_key": [
+   "sk_",
+   "live_",
+   {
+    "repeat": [
+     "a",
+     20
+    ]
+   }
+  ],
+  "hf_token": [
+   "hf_",
+   {
+    "repeat": [
+     "a",
+     32
+    ]
+   }
+  ],
+  "groq_key": [
+   "gsk_",
+   {
+    "repeat": [
+     "b",
+     42
+    ]
+   }
+  ],
+  "bearer_with_digit": [
+   "Bea",
+   "rer ",
+   {
+    "repeat": [
+     "ab1",
+     8
+    ]
+   }
+  ],
+  "bearer_letters_only": [
+   "Bea",
+   "rer ",
+   {
+    "repeat": [
+     "a",
+     12
+    ]
+   }
+  ],
+  "assignment_password": [
+   "pass",
+   "word=",
+   "hunter2xyz"
+  ],
+  "assignment_apikey": [
+   "api_",
+   "key = ",
+   "abcd1234efgh"
+  ],
+  "json_password": [
+   "{\"pass",
+   "word\": \"",
+   "s3cr3tvalue",
+   "\"}"
+  ],
+  "jwt": [
+   "eyJ",
+   "hbGciOiJIUzI1NiJ9",
+   ".",
+   "eyJ",
+   "zdWIiOiIxMjM0NTY3ODkwIn0",
+   ".",
+   "dBjftJeZ4CVP",
+   "mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+  ],
+  "private_key_block": [
+   "-----BEGIN ",
+   "RSA PRIVATE ",
+   "KEY-----\nMIIEowIBAAKCAQEA",
+   {
+    "repeat": [
+     "x",
+     20
+    ]
+   },
+   "\n-----END ",
+   "RSA PRIVATE ",
+   "KEY-----"
+  ],
+  "private_key_unterminated": [
+   "-----BEGIN ",
+   "PRIVATE ",
+   "KEY-----\nMIIEowIBAAKCAQEA",
+   {
+    "repeat": [
+     "x",
+     20
+    ]
+   },
+   "\nmore text after"
+  ],
+  "aws_key_id": [
+   "AKIA",
+   "IOSFODNN7EXAMPL",
+   "E"
+  ],
+  "github_token": [
+   "gh",
+   "p_",
+   {
+    "repeat": [
+     "a",
+     36
+    ]
+   }
+  ],
+  "github_pat": [
+   "github_",
+   "pat_",
+   {
+    "repeat": [
+     "A",
+     55
+    ]
+   }
+  ],
+  "slack_token": [
+   "xox",
+   "b-",
+   {
+    "repeat": [
+     "1",
+     12
+    ]
+   },
+   "-abcdef"
+  ],
+  "url_with_credentials": [
+   "https://",
+   "alice",
+   ":",
+   "p4ssw0rd",
+   "@example.org/path"
+  ],
+  "postgres_url": [
+   "post",
+   "gres",
+   "ql://",
+   "app_user:app_pw@db.example.org:5432/app"
+  ],
+  "mongodb_srv_url": [
+   "mongodb",
+   "+srv://",
+   "cluster0.example.org/test"
+  ],
+  "postgres_bare": [
+   "post",
+   "gres:",
+   "dbname_main_01"
+  ],
+  "project_key_tst": [
+   "tst_",
+   "CANARY",
+   {
+    "repeat": [
+     "0",
+     28
+    ]
+   }
+  ],
+  "uppercase_prefix": [
+   "SK-",
+   "ANT-",
+   "ABCDEFGH12345678"
+  ]
+ }
+}

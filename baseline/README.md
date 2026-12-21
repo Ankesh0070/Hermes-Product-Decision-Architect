@@ -68,5 +68,5 @@ tests/                  the package's own tests
 
 ## Licence
 
-None has been chosen yet. Until the owner picks one (MIT is the usual choice for a shared internal baseline), the code is
-"all rights reserved" by default, which blocks other projects from using it. This is an open decision, not an oversight.
+Apache License 2.0: see [LICENSE](LICENSE). It applies to everything in this folder. The text is the standard, unmodified one; no
+copyright-holder line has been filled in, because that is the owner's to state (add a `NOTICE` file or file headers if you want one).

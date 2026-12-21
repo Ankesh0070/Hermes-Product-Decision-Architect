@@ -145,7 +145,7 @@
      {
       "id": "routes.public_write",
       "reason": "documented for the audit trail",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2027-01-20"
      }
     ]
@@ -1325,7 +1325,7 @@
      {
       "id": "routes.public_write",
       "reason": "documented for the audit trail",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2027-01-15"
      }
     ]
@@ -1398,7 +1398,7 @@
      {
       "id": "rate.unlimited",
       "reason": "documented for the audit trail",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2026-12-01"
      }
     ]
@@ -1473,7 +1473,7 @@
      {
       "id": "rate.unlimited",
       "reason": "documented for the audit trail",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2027-06-01"
      }
     ]
@@ -1548,7 +1548,7 @@
      {
       "id": "rate.unlimited",
       "reason": "documented for the audit trail",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2026-12-30"
      }
     ]
@@ -1620,7 +1620,7 @@
      {
       "id": "everything.off",
       "reason": "documented for the audit trail",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2027-01-15"
      }
     ]
@@ -1692,7 +1692,7 @@
      {
       "id": "rate.unlimited",
       "reason": "documented for the audit trail",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2027-01-15"
      }
     ]
@@ -1767,13 +1767,13 @@
      {
       "id": "rate.unlimited",
       "reason": "documented for the audit trail",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2027-01-15"
      },
      {
       "id": "rate.unlimited",
       "reason": "documented for the audit trail",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2027-01-15"
      }
     ]
@@ -1848,7 +1848,7 @@
      {
       "id": "rate.unlimited",
       "reason": "documented for the audit trail",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2026-02-31"
      }
     ]
@@ -1924,7 +1924,7 @@
      {
       "id": "rate.unlimited",
       "reason": "short",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2027-01-15"
      }
     ]
@@ -2142,7 +2142,7 @@
      {
       "id": "rate.unlimited",
       "reason": "documented for the audit trail",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2027-01-15"
      }
     ]
@@ -2282,7 +2282,7 @@
      {
       "id": "limits.large_body",
       "reason": "documented for the audit trail",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2027-01-15"
      }
     ]
@@ -2422,7 +2422,7 @@
      {
       "id": "rate.memory_store_serverless",
       "reason": "documented for the audit trail",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2027-01-15"
      }
     ]
@@ -2499,7 +2499,7 @@
      {
       "id": "rate.unlimited",
       "reason": "documented for the audit trail",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2027-01-15"
      }
     ]
@@ -2639,7 +2639,7 @@
      {
       "id": "audit.no_sink",
       "reason": "documented for the audit trail",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2027-01-15"
      }
     ]
@@ -2699,7 +2699,7 @@
      {
       "id": "rag.no_citations",
       "reason": "documented for the audit trail",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2027-01-15"
      }
     ]
@@ -2759,7 +2759,7 @@
      {
       "id": "rag.lenient_leaks",
       "reason": "documented for the audit trail",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2027-01-15"
      }
     ]
@@ -2833,7 +2833,7 @@
      {
       "id": "tools.http_url",
       "reason": "documented for the audit trail",
-      "owner": "ankesh",
+      "owner": "platform-team",
       "expires": "2027-01-15"
      }
     ]

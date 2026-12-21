@@ -30,6 +30,7 @@ SCREEN = ["tests/test_screening.py"]
 RED = ["tests/test_profile_redaction.py"]
 CONFIG = ["tests/test_config.py", "tests/test_config_overrides.py"]
 GUARD = ["tests/test_guard.py"]
+RULES = ["tests/test_rules.py", "tests/test_redaction_vectors.py"]
 
 M = [
     # ---- HTTP shield
@@ -98,6 +99,16 @@ M = [
     ("M55 tool rate limit of the file ignored", "guard.py", "spec.per_minute, spec.with_principal", "0, spec.with_principal", GUARD),
     ("M56 citation setting of the file ignored", "guard.py", '"require_citations": self.config.require_citations', '"require_citations": True', GUARD),
     ("M57 an empty shared limiter replaced by a private one", "http/asgi.py", "self.limiter = limiter if limiter is not None else InMemoryRateLimiter()", "self.limiter = limiter or InMemoryRateLimiter()", GUARD),
+    # ---- rules as data
+    ("M58 a rule file that does not match the manifest is accepted", "rules/__init__.py", '    _check(hashlib.sha256(_normalised(raw)).hexdigest() == entry.get("sha256"),', '    _check(True or hashlib.sha256(_normalised(raw)).hexdigest() == entry.get("sha256"),', RULES),
+    ("M59 flags of a rule ignored", "rules/__init__.py", "        bits |= FLAG_BITS[f]", "        pass", RULES),
+    ("M60 a template gives no rule per item", "rules/__init__.py", "            for value in values:", "            for value in values[:0]:", RULES),
+    ("M61 a vocabulary item is not escaped in an each template", "rules/__init__.py", 'item.pattern.replace("{item}", re.escape(value))', 'item.pattern.replace("{item}", value)', RULES),
+    ("M62 vocabulary items are not escaped in an alternation", "rules/__init__.py", '"|".join(re.escape(v) + item.item_suffix for v in values)', '"|".join(v + item.item_suffix for v in values)', RULES),
+    ("M63 a repeated rule id is accepted", "rules/__init__.py", '            _check(item.id not in seen, f"{name}: id {item.id!r} is used twice")', '            _check(True, f"{name}: id {item.id!r} is used twice")', RULES),
+    ("M64 most of the secret hints dropped", "core/redaction.py", '_BASE_HINTS = _FILE.lists["hints"]', '_BASE_HINTS = _FILE.lists["hints"][:3]', RULES + RED),
+    ("M65 secret rules run in reverse order", "core/redaction.py", '    return _as_rules(_rules.expand(_FILE.groups["secret"], profile))', '    return _as_rules(_rules.expand(_FILE.groups["secret"], profile))[::-1]', RULES + RED),
+    ("M66 internal rules of the project not added", "core/redaction.py", '    return _as_rules(_rules.expand(_FILE.groups["internal"], profile))', '    return _as_rules(_rules.static(_FILE.groups["internal"]))', RULES + RED),
 ]
 
 

@@ -109,7 +109,7 @@ def test_tool_arguments_become_params():
 
 def test_warnings_are_kept_on_the_config():
     data = preset("api")
-    data["overrides"] = [{"id": "rate.unlimited", "reason": "documented for the audit trail", "owner": "ankesh", "expires": "2027-01-10"}]
+    data["overrides"] = [{"id": "rate.unlimited", "reason": "documented for the audit trail", "owner": "platform-team", "expires": "2027-01-10"}]
     cfg = parse_config(data, today=TODAY)
     assert [w.code for w in cfg.warnings] == ["unused_override"]
 

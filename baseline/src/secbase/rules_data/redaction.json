@@ -1,0 +1,307 @@
+{
+ "schema_version": 1,
+ "name": "redaction",
+ "description": "What looks like a secret (tier 1) and what looks like an internal detail (tier 2). Rules run in the order written.",
+ "groups": {
+  "secret": [
+   {
+    "id": "project_key",
+    "expand": {
+     "list": "key_prefixes",
+     "mode": "each"
+    },
+    "pattern": "{item}[A-Za-z0-9_\\-]{8,}",
+    "flags": "i",
+    "attrs": {
+     "replacement": "{raw}[REDACTED]",
+     "business_safe": true
+    },
+    "since": "1.0.0",
+    "note": "One rule per key prefix of the project (an empty list gives none). Runs before the generic rules."
+   },
+   {
+    "id": "anthropic_key",
+    "pattern": "sk-ant-[A-Za-z0-9_\\-]{8,}",
+    "flags": "i",
+    "attrs": {
+     "replacement": "sk-ant-[REDACTED]",
+     "business_safe": true
+    },
+    "since": "1.0.0"
+   },
+   {
+    "id": "openai_style_key",
+    "pattern": "\\bsk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_\\-]{24,}",
+    "attrs": {
+     "replacement": "sk-[REDACTED]",
+     "business_safe": true
+    },
+    "since": "1.0.0"
+   },
+   {
+    "id": "google_api_key",
+    "pattern": "\\bAIza[0-9A-Za-z_\\-]{35}\\b",
+    "attrs": {
+     "replacement": "[REDACTED_API_KEY]",
+     "business_safe": true
+    },
+    "since": "1.0.0"
+   },
+   {
+    "id": "stripe_key",
+    "pattern": "\\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}",
+    "attrs": {
+     "replacement": "[REDACTED_API_KEY]",
+     "business_safe": true
+    },
+    "since": "1.0.0"
+   },
+   {
+    "id": "hf_or_groq_key",
+    "pattern": "\\b(?:hf_[A-Za-z0-9]{30,}|gsk_[A-Za-z0-9]{40,})",
+    "attrs": {
+     "replacement": "[REDACTED_API_KEY]",
+     "business_safe": true
+    },
+    "since": "1.0.0"
+   },
+   {
+    "id": "bearer_token",
+    "pattern": "\\b(bearer\\s+)(?=[A-Za-z0-9._~+/=\\-]*\\d)[A-Za-z0-9._~+/=\\-]{16,}",
+    "flags": "i",
+    "attrs": {
+     "replacement": "\\1[REDACTED]",
+     "business_safe": true
+    },
+    "since": "1.0.0",
+    "note": "A bearer word followed by a long token that contains a digit: safe over prose, because ordinary words have no digit."
+   },
+   {
+    "id": "bearer_word",
+    "pattern": "\\b(bearer\\s+)[A-Za-z0-9._~+/=\\-]{8,}",
+    "flags": "i",
+    "attrs": {
+     "replacement": "\\1[REDACTED]",
+     "business_safe": false
+    },
+    "since": "1.0.0",
+    "note": "A bearer word followed by any token-like text. Loose: logs and errors only, never over prose."
+   },
+   {
+    "id": "assignment",
+    "pattern": "\\b(password|passwd|secret|token|api[_-]?key|authorization)\\b(\\s*=\\s*)[^\\s&,;\\\"']{3,}",
+    "flags": "i",
+    "attrs": {
+     "replacement": "\\1\\2[REDACTED]",
+     "business_safe": false
+    },
+    "since": "1.0.0",
+    "note": "name=value for the usual secret names. Loose: logs and errors only."
+   },
+   {
+    "id": "json_field",
+    "pattern": "(\\\\?\\\"(?:password|passwd|secret|token|api[_-]?key|authorization)\\\\?\\\"\\s*:\\s*\\\\?\\\")[^\\\"\\\\]+(\\\\?\\\")",
+    "flags": "i",
+    "attrs": {
+     "replacement": "\\1[REDACTED]\\2",
+     "business_safe": false
+    },
+    "since": "1.0.0",
+    "note": "JSON-shaped text; the optional backslashes are there because this can run on a line that is already JSON-escaped."
+   },
+   {
+    "id": "jwt",
+    "pattern": "\\beyJ[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}",
+    "attrs": {
+     "replacement": "[REDACTED_JWT]",
+     "business_safe": true
+    },
+    "since": "1.0.0"
+   },
+   {
+    "id": "private_key",
+    "pattern": "-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----[\\s\\S]*?(?:-----END (?:[A-Z]+ )*PRIVATE KEY-----|$)",
+    "attrs": {
+     "replacement": "[REDACTED_PRIVATE_KEY]",
+     "business_safe": true
+    },
+    "since": "1.0.0",
+    "note": "A whole private-key block, or everything to the end of the text if the block is cut off."
+   },
+   {
+    "id": "aws_key_id",
+    "pattern": "\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b",
+    "attrs": {
+     "replacement": "[REDACTED_AWS_KEY]",
+     "business_safe": true
+    },
+    "since": "1.0.0"
+   },
+   {
+    "id": "github_token",
+    "pattern": "\\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})\\b",
+    "attrs": {
+     "replacement": "[REDACTED_TOKEN]",
+     "business_safe": true
+    },
+    "since": "1.0.0"
+   },
+   {
+    "id": "slack_token",
+    "pattern": "\\bxox[abprs]-[A-Za-z0-9-]{10,}",
+    "attrs": {
+     "replacement": "[REDACTED_TOKEN]",
+     "business_safe": true
+    },
+    "since": "1.0.0"
+   },
+   {
+    "id": "url_credentials",
+    "pattern": "\\b([a-z][a-z0-9+.\\-]{1,24}://)[^\\s/:@\\\"'<>]{1,100}:[^\\s/@\\\"'<>]{1,200}@",
+    "flags": "i",
+    "attrs": {
+     "replacement": "\\1[REDACTED]@",
+     "business_safe": true
+    },
+    "since": "1.0.0",
+    "note": "A URL with a user name and password in front of the host: those two are the secret, the rest is just an address."
+   },
+   {
+    "id": "connection_string",
+    "pattern": "\\b(?:sqlite|postgres(?:ql)?|mysql|mariadb|mongodb(?:\\+srv)?|rediss?|amqps?|mssql|oracle)(?:\\+[a-z0-9]+)?://[^\\s\\\"'<>]{1,200}",
+    "flags": "i",
+    "attrs": {
+     "replacement": "[REDACTED_CONNECTION]",
+     "business_safe": true
+    },
+    "since": "1.0.0",
+    "note": "A database or broker URL: the whole address is withheld."
+   },
+   {
+    "id": "connection_string_bare",
+    "pattern": "\\b(?:sqlite|postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|amqps?|mssql):[^\\s/\\\"'<>=][^\\s\\\"'<>]{2,200}",
+    "flags": "i",
+    "attrs": {
+     "replacement": "[REDACTED_CONNECTION]",
+     "business_safe": false
+    },
+    "since": "1.0.0",
+    "note": "The same without '//'. Loose: logs and errors only."
+   }
+  ],
+  "internal": [
+   {
+    "id": "internal_url",
+    "pattern": "\\b(?:https?|wss?|ftp)://(?:localhost|127(?:\\.\\d{1,3}){3}|0\\.0\\.0\\.0|10(?:\\.\\d{1,3}){3}|192\\.168(?:\\.\\d{1,3}){2}|172\\.(?:1[6-9]|2\\d|3[01])(?:\\.\\d{1,3}){2}|169\\.254(?:\\.\\d{1,3}){2}|\\[::1\\]|[a-z0-9\\-]+(?:\\.[a-z0-9\\-]+)*\\.(?:internal|local|lan|corp|intranet|home\\.arpa))(?::\\d{1,5})?[^\\s\\\"'<>]*",
+    "flags": "i",
+    "attrs": {
+     "replacement": "[internal]",
+     "business_safe": false
+    },
+    "since": "1.0.0",
+    "note": "Addresses on the machine or the private network."
+   },
+   {
+    "id": "windows_path",
+    "pattern": "\\b[a-z]:\\\\(?:[^\\s\\\\/:*?\\\"<>|]+\\\\)*[^\\s\\\\/:*?\\\"<>|]*",
+    "flags": "i",
+    "attrs": {
+     "replacement": "[internal]",
+     "business_safe": false
+    },
+    "since": "1.0.0"
+   },
+   {
+    "id": "unix_path",
+    "pattern": "(?<![\\w.:/-])/(?:home|Users|var|etc|opt|tmp|usr|root|srv|mnt|proc|workspace|app|data)/[^\\s\\\"'<>:;,)]+",
+    "attrs": {
+     "replacement": "[internal]",
+     "business_safe": false
+    },
+    "since": "1.0.0",
+    "note": "A path under the usual system or application directories, not one inside a URL."
+   },
+   {
+    "id": "traceback",
+    "pattern": "Traceback \\(most recent call last\\)[\\s\\S]*|File \\\"[^\\\"]+\\\", line \\d+(?:, in \\S+)?",
+    "attrs": {
+     "replacement": "[internal]",
+     "business_safe": false
+    },
+    "since": "1.0.0"
+   },
+   {
+    "id": "sql_text",
+    "pattern": "\\b(?:select\\s+[\\w*,\\s.\\\"]{1,80}\\s+from|insert\\s+into|delete\\s+from|update\\s+\\w+\\s+set|pragma\\s+\\w+)\\b[^\\n]{0,120}",
+    "flags": "i",
+    "attrs": {
+     "replacement": "[internal]",
+     "business_safe": false
+    },
+    "since": "1.0.0"
+   },
+   {
+    "id": "module_path",
+    "expand": {
+     "list": "internal_module_prefixes",
+     "mode": "alternation"
+    },
+    "pattern": "\\b(?:(?:{items})(?:\\.[a-z_][a-z0-9_]*){1,4}|sqlite3\\.[A-Za-z]+Error|[\\w.\\-]*site-packages[\\w./\\\\\\-]*|(?:starlette|fastapi|pydantic|uvicorn|anthropic|streamlit|httpx|anyio|flask|werkzeug|django|sqlalchemy|langchain|llama_index|openai|chromadb|faiss|psycopg2|pymongo)(?:\\.[a-z_][a-z0-9_]*){1,4})\\b",
+    "pattern_empty": "\\b(?:sqlite3\\.[A-Za-z]+Error|[\\w.\\-]*site-packages[\\w./\\\\\\-]*|(?:starlette|fastapi|pydantic|uvicorn|anthropic|streamlit|httpx|anyio|flask|werkzeug|django|sqlalchemy|langchain|llama_index|openai|chromadb|faiss|psycopg2|pymongo)(?:\\.[a-z_][a-z0-9_]*){1,4})\\b",
+    "attrs": {
+     "replacement": "[internal]",
+     "business_safe": false
+    },
+    "since": "1.0.0",
+    "note": "The project's own modules, well-known libraries, site-packages paths and the sqlite error classes."
+   },
+   {
+    "id": "env_name",
+    "expand": {
+     "list": "internal_env_prefixes",
+     "mode": "alternation",
+     "item_suffix": "[A-Z0-9_]{2,}"
+    },
+    "pattern": "\\b(?:{items})\\b",
+    "attrs": {
+     "replacement": "[internal]",
+     "business_safe": false
+    },
+    "since": "1.0.0",
+    "note": "The project's own environment-variable names. No rule when the project lists no prefix."
+   }
+  ]
+ },
+ "lists": {
+  "hints": [
+   "sk-",
+   "sk_",
+   "rk_",
+   "aiza",
+   "hf_",
+   "gsk_",
+   "bearer",
+   "-----begin",
+   "eyj",
+   "akia",
+   "asia",
+   "ghp_",
+   "gho_",
+   "ghu_",
+   "ghs_",
+   "ghr_",
+   "github_pat_",
+   "xox",
+   "://",
+   "sqlite:",
+   "postgres",
+   "mysql",
+   "mongodb",
+   "redis",
+   "amqp",
+   "mssql",
+   "oracle:",
+   "mariadb"
+  ]
+ }
+}

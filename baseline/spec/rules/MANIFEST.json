@@ -1,0 +1,37 @@
+{
+ "schema_version": 1,
+ "ruleset_version": "1.0.0",
+ "files": {
+  "redaction.json": {
+   "sha256": "70376452d5ab32047253468841d879d02803a7ef13bfa69f2cd0399c5a25d7e7",
+   "rules": {
+    "secret.project_key": "1c06211505f0954b",
+    "secret.anthropic_key": "05eaaafd3c11d60c",
+    "secret.openai_style_key": "1cf023fd4de2d90b",
+    "secret.google_api_key": "fe1cd91fdc7a28e0",
+    "secret.stripe_key": "5920666c7191f2fb",
+    "secret.hf_or_groq_key": "e2cb7ebcca30641d",
+    "secret.bearer_token": "c6eb7acaa6d5d1f1",
+    "secret.bearer_word": "a289ba9586ab2f2f",
+    "secret.assignment": "02a1cbed806e5722",
+    "secret.json_field": "eb50f6040d438dd4",
+    "secret.jwt": "69efdd7754c6a64a",
+    "secret.private_key": "02850f64559a60ea",
+    "secret.aws_key_id": "80d3fb9ca0c50c00",
+    "secret.github_token": "eb1281700a92a800",
+    "secret.slack_token": "a8d17169461ff552",
+    "secret.url_credentials": "f30c3c07e7de5e1a",
+    "secret.connection_string": "81726b88980538e6",
+    "secret.connection_string_bare": "2bb904bf629adf93",
+    "internal.internal_url": "c7e031454dfbe980",
+    "internal.windows_path": "af957a5fb1e51c29",
+    "internal.unix_path": "a7445f47c505e4d5",
+    "internal.traceback": "db47e9f96f1bccb5",
+    "internal.sql_text": "d748135c5eed8be4",
+    "internal.module_path": "fa23afe0cba1e56e",
+    "internal.env_name": "7630e10a3e692c39"
+   },
+   "lists": "586cfb06d3e3bb3a"
+  }
+ }
+}
