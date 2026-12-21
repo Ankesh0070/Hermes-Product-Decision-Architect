@@ -2,6 +2,7 @@
 data. Every field of every case must be reproduced; so must every other runtime's."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -63,9 +64,13 @@ def test_recipes_are_restricted_to_fragments_and_repeats():
         expand("{{fake:no_such}}", FAKES)
 
 
-def test_the_whole_folder_passes_the_package_own_secret_check():
-    """CI runs `secbase check` over this folder: a spec file with a whole key-shaped string in it fails there."""
+def test_the_whole_folder_passes_the_package_own_secret_check(tmp_path):
+    """CI runs `secbase check` over this folder. The check reads the files git tracks, so a new file nobody has added yet would slip
+    past it on a developer's machine and fail in CI: run it on a copy that is not a git checkout, where it walks every file."""
     root = Path(__file__).resolve().parents[1]
+    copy = tmp_path / "folder"
+    shutil.copytree(root, copy, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "build", "dist", "*.egg-info", ".git"))
     env = dict(os.environ, PYTHONPATH=str(root / "src"))
-    result = subprocess.run([sys.executable, "-m", "secbase", "check", str(root), "--strict"], capture_output=True, text=True, env=env)
+    result = subprocess.run([sys.executable, "-m", "secbase", "check", str(copy), "--strict"], capture_output=True, text=True, env=env)
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "file(s)" in result.stdout and int(result.stdout.rsplit(" in ", 1)[1].split()[0]) >= 100, result.stdout

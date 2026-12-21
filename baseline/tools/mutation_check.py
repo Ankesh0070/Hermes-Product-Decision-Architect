@@ -31,6 +31,7 @@ RED = ["tests/test_profile_redaction.py"]
 CONFIG = ["tests/test_config.py", "tests/test_config_overrides.py"]
 GUARD = ["tests/test_guard.py"]
 RULES = ["tests/test_rules.py", "tests/test_redaction_vectors.py"]
+SCREENV = ["tests/test_screening.py", "tests/test_screening_vectors.py"]
 
 M = [
     # ---- HTTP shield
@@ -109,6 +110,13 @@ M = [
     ("M64 most of the secret hints dropped", "core/redaction.py", '_BASE_HINTS = _FILE.lists["hints"]', '_BASE_HINTS = _FILE.lists["hints"][:3]', RULES + RED),
     ("M65 secret rules run in reverse order", "core/redaction.py", '    return _as_rules(_rules.expand(_FILE.groups["secret"], profile))', '    return _as_rules(_rules.expand(_FILE.groups["secret"], profile))[::-1]', RULES + RED),
     ("M66 internal rules of the project not added", "core/redaction.py", '    return _as_rules(_rules.expand(_FILE.groups["internal"], profile))', '    return _as_rules(_rules.static(_FILE.groups["internal"]))', RULES + RED),
+    ("M67 the override rules are not read", "core/screening.py", '((OVERRIDE, "override"), (EXTRACTION, "extraction")', '((EXTRACTION, "extraction")', SCREENV),
+    ("M68 the extraction rules are read from the wrong group", "core/screening.py", '(EXTRACTION, "extraction")', '(EXTRACTION, "forgery")', SCREENV),
+    ("M69 the project's own screening rules are not added", "core/screening.py", "tuple(c.pattern for c in _rules.expand(groups[name], profile))", "tuple(c.pattern for c in _rules.static(groups[name]))", SCREENV),
+    ("M70 look-alike letters are not folded", "core/screening.py", '_LOOKALIKES = _table("lookalikes")', "_LOOKALIKES = str.maketrans({})", SCREENV),
+    ("M71 leet spellings are not folded", "core/screening.py", '_LEET = _table("leet")', "_LEET = str.maketrans({})", SCREENV),
+    ("M72 the invisible-run detector is the tag-character one", "core/screening.py", '_INVISIBLE_RUN = _DETECTORS["invisible_run"]', '_INVISIBLE_RUN = _DETECTORS["tag_chars"]', SCREENV),
+    ("M73 active markup is not looked for", "core/screening.py", '_ACTIVE = [c.pattern for c in _rules.static(_FILE.groups["active_markup"])]', "_ACTIVE = []", SCREENV),
 ]
 
 
