@@ -24,6 +24,7 @@ class ErrorCode(str, Enum):
     AUTH_INVALID = "AUTH_INVALID"
     AUTH_NOT_CONFIGURED = "AUTH_NOT_CONFIGURED"
     FORBIDDEN = "FORBIDDEN"
+    HTTPS_REQUIRED = "HTTPS_REQUIRED"
     ACTOR_MISMATCH = "ACTOR_MISMATCH"
     # traffic and input
     RATE_LIMITED = "RATE_LIMITED"
@@ -52,6 +53,7 @@ class ErrorCode(str, Enum):
     # server side
     INTERNAL_ERROR = "INTERNAL_ERROR"
     SERVICE_UNAVAILABLE = "SERVICE_UNAVAILABLE"
+    UPSTREAM_UNAVAILABLE = "UPSTREAM_UNAVAILABLE"
 
 
 # code -> (default HTTP status, security-event type recorded when the response is an error)
@@ -60,6 +62,7 @@ _META = {
     ErrorCode.AUTH_INVALID: (401, "AUTH_FAILED"),
     ErrorCode.AUTH_NOT_CONFIGURED: (503, "AUTH_FAILED"),
     ErrorCode.FORBIDDEN: (403, "ACCESS_DENIED"),
+    ErrorCode.HTTPS_REQUIRED: (403, "ACCESS_DENIED"),
     ErrorCode.ACTOR_MISMATCH: (403, "ACCESS_DENIED"),
     ErrorCode.RATE_LIMITED: (429, "RATE_LIMITED"),
     ErrorCode.PAYLOAD_TOO_LARGE: (413, "INPUT_REJECTED"),
@@ -83,6 +86,7 @@ _META = {
     ErrorCode.INVALID_INPUT: (422, "ACTION_REJECTED"),
     ErrorCode.INTERNAL_ERROR: (500, "SERVER_ERROR"),
     ErrorCode.SERVICE_UNAVAILABLE: (503, "SERVER_ERROR"),
+    ErrorCode.UPSTREAM_UNAVAILABLE: (503, "SERVER_ERROR"),
 }
 
 DEFAULT_STATUS = {c.value: s for c, (s, _) in _META.items()}

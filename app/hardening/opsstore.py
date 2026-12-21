@@ -65,15 +65,16 @@ class IdemOutcome:
 
 
 class OpsStore:
-    def __init__(self, path: str, clock: Callable[[], float] = time.time):
+    def __init__(self, path: str, clock: Callable[[], float] = time.time, timeout_seconds: float = 5.0):
         self.path = path
         self._clock = clock
+        self._timeout = timeout_seconds
         self._lock = threading.RLock()
         self._conn: Optional[sqlite3.Connection] = None
 
     def _db(self) -> sqlite3.Connection:
         if self._conn is None:
-            conn = sqlite3.connect(self.path, check_same_thread=False, timeout=5.0)
+            conn = sqlite3.connect(self.path, check_same_thread=False, timeout=self._timeout)
             conn.row_factory = sqlite3.Row
             conn.executescript(SCHEMA)
             self._conn = conn

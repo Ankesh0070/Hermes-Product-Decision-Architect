@@ -9,6 +9,9 @@ Safety rules, each covered by a test:
   * a record is always ONE line (JSON escapes newlines), so a header or a name cannot forge a second log line;
   * anything shaped like an API key or a bearer token is replaced before the line leaves the process, even if some
     code path logged it by mistake;
+  * a structured field whose NAME says it is a secret (password, token, authorization, api_key, cookie, ...) is
+    replaced whatever its value looks like, so a secret with no recognisable shape is still not written, and so are
+    `password=...` / `"token": "..."` fragments inside a message;
   * request bodies, query strings and raw paths are never logged by this module: the access log carries the route
     TEMPLATE (`/drafts/{draft_id}/approve`), not the URL.
 """
@@ -28,10 +31,15 @@ FORMATS = ("json", "text")
 ROOT_LOGGER = "hermes"
 
 _REDACTIONS = (
-    (re.compile(r"hpk_[A-Za-z0-9_\-]{8,}"), "hpk_[REDACTED]"),
+    (re.compile(r"hpk_[A-Za-z0-9_\-]{8,}", re.IGNORECASE), "hpk_[REDACTED]"),       # case-insensitive: a value may have been upper-cased
     (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=\-]{8,}"), r"\1[REDACTED]"),
-    (re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}"), "sk-ant-[REDACTED]"),
+    (re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}", re.IGNORECASE), "sk-ant-[REDACTED]"),
+    (re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key|authorization)\b(\s*=\s*)[^\s&,;\"']{3,}"), r"\1\2[REDACTED]"),
+    # JSON-shaped text; the optional backslashes are there because this runs on a line that is already JSON-escaped
+    (re.compile(r"(?i)(\\?\"(?:password|passwd|secret|token|api[_-]?key|authorization)\\?\"\s*:\s*\\?\")[^\"\\]+(\\?\")"), r"\1[REDACTED]\2"),
 )
+_SENSITIVE_NAME = re.compile(r"(?i)(^|[_\-.])(password|passwd|secret|token|authorization|cookie|credentials?|api[_-]?key|private[_-]?key)s?($|[_\-.])")
+_NOT_SECRET_NAMES = frozenset({"api_keys_file"})          # a path, logged in the effective configuration on purpose
 _MAX_STACK = 8000
 _MAX_MESSAGE = 4000
 _RESERVED = ("ts", "level", "logger", "message")
@@ -41,6 +49,19 @@ def redact(text: str) -> str:
     for pattern, replacement in _REDACTIONS:
         text = pattern.sub(replacement, text)
     return text
+
+
+def scrub_fields(value, name: Optional[str] = None, depth: int = 0):
+    """A structured value with every secret-NAMED entry replaced (recursively; deep structures are cut, not walked)."""
+    if name and name not in _NOT_SECRET_NAMES and _SENSITIVE_NAME.search(name) and value not in (None, "", False, 0):
+        return "[REDACTED]"
+    if depth > 6:
+        return "[TRUNCATED]"
+    if isinstance(value, dict):
+        return {k: scrub_fields(v, str(k), depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub_fields(v, name, depth + 1) for v in value]
+    return value
 
 
 def _fields(record: logging.LogRecord) -> dict:
@@ -64,7 +85,7 @@ class JsonFormatter(logging.Formatter):
             if rid:
                 payload["request_id"] = rid
         for key, value in fields.items():                  # a field can add to the record but never overwrite ts/level/...
-            payload.setdefault(key, value)
+            payload.setdefault(key, scrub_fields(value, key))
         if record.exc_info and record.exc_info[0] is not None:
             etype, evalue, etb = record.exc_info
             payload["exception"] = {
@@ -84,7 +105,7 @@ class TextFormatter(logging.Formatter):
         rid = context.current_request_id()
         if rid and "request_id" not in fields:
             fields["request_id"] = rid
-        extras = " ".join(f"{k}={v}" for k, v in fields.items() if v is not None)
+        extras = " ".join(f"{k}={scrub_fields(v, k)}" for k, v in fields.items() if v is not None)
         line = (f"{datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec='seconds')} "
                 f"{record.levelname} {record.name} {getattr(record, 'event', None) or record.getMessage()} {extras}").rstrip()
         if record.exc_info and record.exc_info[0] is not None:

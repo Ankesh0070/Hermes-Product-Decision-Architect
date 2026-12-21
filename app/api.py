@@ -11,14 +11,15 @@ from . import audit
 from . import review as orchestrator
 from . import decision_engine as engine
 from . import evidence_validation as evval
-from .agent import make_claude_proposer
+from .agent import ProposerUnavailable, make_claude_proposer
 from .db import SCHEMA_VERSION, verify_chain
 from .hardening import context as request_context
+from .hardening import production
 from .hardening.auth import KeyStore
 from .hardening.errors import EVENT_TYPES, ApiError, ErrorCode, install_handlers
 from .hardening.limits import (LEN_ACTOR, LEN_CONFIRM, LEN_DATE, LEN_LONG, LEN_NAME, LEN_SHORT, LEN_TEXT,
                                MAX_COUNT, MAX_ID, MAX_THRESHOLD, text)
-from .hardening.middleware import (IdempotencyMiddleware, InputGuardMiddleware, RequestContextMiddleware,
+from .hardening.middleware import (CorsMiddleware, IdempotencyMiddleware, InputGuardMiddleware, RequestContextMiddleware,
                                    SecurityGateMiddleware)
 from .hardening.opsstore import OpsStore
 from .hardening.ratelimit import InMemoryRateLimiter, RateLimiter
@@ -36,19 +37,48 @@ log = logging.getLogger("hermes.api")
 
 router = APIRouter()
 
-_state: dict = {}
 
 
-def get_conn(request: Request):
-    """The decision database of the app serving this request. Opened on first use; closed on shutdown."""
-    return request.app.state.database.connection()
+async def get_conn(request: Request):
+    """The decision database of the app serving this request, held EXCLUSIVELY until the request is finished (a
+    second request waits, up to HERMES_DB_BUSY_TIMEOUT_MS, then gets 503). Opened on first use; closed on shutdown.
+
+    An async dependency on purpose: waiting for the lock happens on the event loop, never on a pool thread, and the
+    endpoint itself still runs in the pool. See operations/database.py for why the connection cannot be shared freely."""
+    database = request.app.state.database
+    lease = await database.lease()
+    request.state.db_lease = lease
+    try:
+        yield database.connection()
+    finally:
+        lease.release()
 
 
-def get_proposer():
-    """Overridable in tests via app.dependency_overrides."""
-    if "proposer" not in _state:
-        _state["proposer"] = make_claude_proposer()
-    return _state["proposer"]
+def _without_database(request: Request, fn):
+    """Wrap a slow callable that does not touch the database (the AI call, up to its timeout) so the request hands the
+    connection back while it waits: one slow proposal must not freeze every other request. The lease is taken again
+    before the caller continues. No lease (tests that override get_conn) means nothing to hand back."""
+    lease = getattr(request.state, "db_lease", None)
+    if lease is None:
+        return fn
+
+    def wrapped(*args, **kwargs):
+        lease.release()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            lease.reacquire()
+    return wrapped
+
+
+def get_proposer(request: Request):
+    """The Claude proposer, built once per app with the configured timeout and retries. Overridable in tests via
+    app.dependency_overrides."""
+    state = request.app.state
+    if getattr(state, "proposer", None) is None:
+        settings = state.settings
+        state.proposer = make_claude_proposer(timeout_seconds=settings.ai_timeout_seconds, max_retries=settings.ai_max_retries)
+    return state.proposer
 
 
 # ---------- input types: every string is length-capped, every number range-capped ----------
@@ -217,8 +247,18 @@ def analyze(evidence_id: PathId, conn=Depends(get_conn)):
 
 
 @router.post("/analyses/{analysis_id}/propose")
-def propose(analysis_id: PathId, conn=Depends(get_conn), proposer=Depends(get_proposer)):
-    return _call(service.propose, conn, analysis_id, proposer)
+def propose(analysis_id: PathId, request: Request, conn=Depends(get_conn), proposer=Depends(get_proposer)):
+    try:
+        return _call(service.propose, conn, analysis_id, _without_database(request, proposer))
+    except ProposerUnavailable as exc:
+        # Nothing was stored (the write comes after the AI call), so a retry is safe and a key is not burned.
+        log.warning("proposer unavailable reason=%s retryable=%s", exc.reason, exc.retryable)
+        if exc.retryable:
+            raise ApiError(ErrorCode.UPSTREAM_UNAVAILABLE, "The AI service could not be reached in time. Retry shortly.",
+                           headers={"Retry-After": "15"}, event_detail={"reason": exc.reason}) from None
+        raise ApiError(ErrorCode.UPSTREAM_UNAVAILABLE,
+                       "The AI service did not produce a proposal for this analysis. Retrying the same request is unlikely to change that.",
+                       event_detail={"reason": exc.reason}) from None
 
 
 @router.get("/proposals/{proposal_id}")
@@ -550,14 +590,20 @@ def _add_openapi_security(app: FastAPI) -> None:
     app.openapi = openapi
 
 
-def create_app(settings: Optional[Settings] = None, *, rate_limiter: Optional[RateLimiter] = None) -> FastAPI:
+def create_app(settings: Optional[Settings] = None, *, rate_limiter: Optional[RateLimiter] = None,
+               enforce_production: bool = False) -> FastAPI:
     """Build the API. `settings` defaults to the environment; `rate_limiter` is the hook for a shared (e.g. Redis)
-    limiter. Raises ConfigError on an unsafe or malformed configuration (see hardening/settings.py)."""
+    limiter. Raises ConfigError on an unsafe or malformed configuration (see hardening/settings.py).
+
+    enforce_production: the server REFUSES TO START (in the lifespan) if HERMES_ENV=production and the stricter
+    production checks find an error (hardening/production.py). The module-level `app` that uvicorn imports sets it, so
+    `uvicorn app.api:app` and `python -m app.operations serve` are held to the same gate; tests that build their own
+    app from explicit Settings are not."""
     settings = (settings if settings is not None else Settings.from_env()).validate()
     keystore = KeyStore.from_settings(settings)
-    ops = OpsStore(settings.ops_db_path)
+    ops = OpsStore(settings.ops_db_path, timeout_seconds=settings.db_busy_timeout_ms / 1000.0)
     limiter = rate_limiter if rate_limiter is not None else InMemoryRateLimiter()   # not `or`: an empty limiter is falsy
-    database = Database(settings.db_path)
+    database = Database(settings.db_path, settings.db_busy_timeout_ms)
     metrics_registry = Metrics()
     lifecycle = Lifecycle()
     state_holder: dict = {"startup_report": None}
@@ -570,6 +616,9 @@ def create_app(settings: Optional[Settings] = None, *, rate_limiter: Optional[Ra
         logging_handle = configure_logging(settings.log_level, settings.log_format)
         restore_signals, started = (lambda: None), False
         try:
+            if enforce_production:
+                production.enforce(settings)
+            _log_configuration(settings)
             if settings.auth_mode == "enforced" and len(keystore) == 0:
                 raise ConfigError("Authentication is enforced but no API keys are configured. Create one with "
                                   "`python -m app.hardening.keytool new --id <id> --role <role>` and point "
@@ -625,12 +674,28 @@ def create_app(settings: Optional[Settings] = None, *, rate_limiter: Optional[Ra
                 out.append(r)
         return out
     app.state.leaf_routes = leaf_routes
-    # add_middleware puts the LAST one added outermost: request context wraps gate wraps input guard wraps idempotency.
+    # add_middleware puts the LAST one added outermost:
+    # request context wraps CORS wraps gate wraps input guard wraps idempotency.
     app.add_middleware(IdempotencyMiddleware, settings=settings, ops=ops)
     app.add_middleware(InputGuardMiddleware, settings=settings)
     app.add_middleware(SecurityGateMiddleware, settings=settings, routes=leaf_routes, keystore=keystore, limiter=limiter)
-    app.add_middleware(RequestContextMiddleware, ops=ops, metrics=metrics_registry, lifecycle=lifecycle)
+    app.add_middleware(CorsMiddleware, settings=settings)          # inside the context (logged, request id) but before the gate
+    app.add_middleware(RequestContextMiddleware, ops=ops, metrics=metrics_registry, lifecycle=lifecycle, settings=settings)
     return app
 
 
-app = create_app()
+def _log_configuration(settings: Settings) -> None:
+    """What is in force (secrets masked) and, in production, what an operator should read: once, at start-up."""
+    log_event(log, logging.INFO, "config_loaded", "configuration loaded", config=production.effective_config(settings))
+    if settings.env != "production":
+        return
+    try:
+        for finding in production.assess(settings):
+            log_event(log, logging.WARNING if finding.severity == production.WARNING else logging.ERROR,
+                      "production_check", f"{finding.variable}: {finding.message}", variable=finding.variable,
+                      severity=finding.severity)
+    except Exception:                                                  # noqa: BLE001 - a report must never stop the start
+        log.exception("could not assess the production configuration")
+
+
+app = create_app(enforce_production=True)

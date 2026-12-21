@@ -162,7 +162,7 @@ Full detail and every setting: [OPERATIONS.md](OPERATIONS.md); procedures: [RUNB
 | `startup.py` | Fail-closed start-up: crash recovery, read-only integrity check, backup-then-migrate, version checks. |
 | `backup.py` | Online backup with a manifest, verification, retention, and restore that never deletes. |
 | `auditquery.py` | `GET /audit/events`: validated filters, keyset pagination, fully parameterised SQL. |
-| `cli.py` | `python -m app.operations <backup|list-backups|verify-backup|restore|check|migrate|serve>`. |
+| `cli.py` | `python -m app.operations <backup|check|check-config|list-backups|migrate|restore|restore-drill|serve|verify-backup>`; writes `operator-audit.jsonl` for the four that change state. |
 
 Where it plugs in: `RequestContextMiddleware` (the outermost one) counts in-flight requests, refuses new writes while draining,
 writes the access log line and updates the metrics, all in one place (`_finish`); `create_app` builds the `Database`,
@@ -178,3 +178,53 @@ Design decisions worth knowing:
 * **Metrics labels are templates, never values**: no person, key, product or URL ever becomes a label.
 * **`get_conn` reads `app.state.database`** (it used to be a module global), so every app instance owns and closes its own connection.
 * **A hot journal is recovered, not refused**: a read-only open cannot recover one, so start-up copies the crash image and lets SQLite roll back.
+
+
+## Production readiness layer (v1.0)
+
+Nothing in the decision engine changed. This layer closes the gaps between "the code is correct" and "it can be run, and
+recovered, by someone who did not write it". It adds to the two layers above rather than replacing them.
+
+```
+ start      : load settings -> production gate (production.py: errors refuse, warnings log) -> start-up checks
+              (integrity, hash chain, schema shape) -> migrate (backup first) -> serve
+ request    : RequestContext (id, trusted-proxy address, headers, CORS preflight, HTTPS refusal, last-resort 500)
+              -> SecurityGate -> InputGuard -> Idempotency -> route
+                   route -> DbLease (one connection, taken in turn, bounded wait) -> domain code
+                   route -> proposer (bounded AI call, failure -> 503 UPSTREAM_UNAVAILABLE, nothing stored)
+ operator   : CLI (backup / restore / migrate / restore-drill) -> operator-audit.jsonl beside the backups
+ console    : sign in with a person's key -> session with idle and maximum age -> API
+```
+
+| Module | Responsibility |
+|---|---|
+| `hardening/production.py` | `assess(settings, env)` returns findings (error / warning); `enforce` refuses to start on errors; `effective_config` and `report` describe the configuration with every secret removed; `KNOWN_VARIABLES` drives typo detection. |
+| `hardening/network.py` | `ProxyTrust`: which peers may say what the client address and scheme were (right-to-left `X-Forwarded-For`, believed only from configured peers), and whether a trusted proxy reported plain http. |
+| `hardening/middleware.py` | `SECURITY_HEADERS` on every answer, the HTTPS refusal, the CORS allow-list and preflight, and `_database_unavailable` (SQLite failures become `503 SERVICE_UNAVAILABLE` with no SQLite text). |
+| `operations/database.py` (`DbLease`) | The shared decision connection is handed out in turn with a bounded wait (`HERMES_DB_BUSY_TIMEOUT_MS`); released while the AI service is called. |
+| `operations/logs.py` (`scrub_fields`) | Secret-shaped values and secret-named fields are removed from every log record before it is formatted. |
+| `agent.py` (`ProposerUnavailable`) | One exception for "the AI service did not answer", with a fixed `reason` and a `retryable` flag; the provider's own text is dropped. |
+| `operations/integrity.py` (`shape_problems`) | Compares the live schema with the one this build creates: missing tables, columns, append-only triggers, and triggers that no longer `RAISE`. |
+| `operations/cli.py` | `check-config`, `restore-drill`, and the operator audit trail. |
+| `ui/hermes_console/auth.py` | Session start/expiry on a replaceable monotonic clock; no development shortcuts in production. |
+| `deploy/production.env.example` | The reviewed production profile; a test keeps it a clean configuration. |
+
+Design decisions worth knowing:
+
+* **The gate belongs to the app, not the launcher.** `uvicorn app.api:app` imports the same `create_app`, so the refusal sits
+  there; a deployment cannot bypass it by choosing a different way to start.
+* **Production is judged only when asked for.** `HERMES_ENV=development|test` gets one warning, so the 1,300 existing tests and
+  local work are unchanged, and nothing weaker can be mistaken for production.
+* **Proxy headers are believed only from configured peers**, and the address list is read from the right: believing
+  `X-Forwarded-For` from anyone would let a caller choose the address the login throttle sees.
+* **One connection, used in turn, not a pool.** SQLite has one writer; a pool would add connections without adding throughput and
+  would make the "approve once" guarantee depend on locking rather than on a single place. The lease is released while the AI is
+  called, so a slow provider cannot block unrelated requests.
+* **Dependencies are bounded one by one, not by a global deadline.** Cancelling a handler mid-write invites the duplicate a retry
+  then causes. The database wait, the AI timeout and retries, and the ops store timeout are each bounded and tested.
+* **A failed dependency never leaves a trace that blocks the retry.** The 503 stores nothing, and the idempotency key is released, so the same
+  request can simply be sent again.
+* **The schema is part of the integrity check.** A valid hash chain proves the *rows* are intact; it says nothing about whether
+  the protections that keep them intact are still there, so start-up, `check`, backup verification and the restore drill all look.
+* **No fake integrations.** There is no SSO, no secret manager, no proxy included; the deployment guide says what Hermes assumes
+  and the known-limitations lists say what is missing.

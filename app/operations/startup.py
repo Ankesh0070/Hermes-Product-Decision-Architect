@@ -188,7 +188,7 @@ def _readonly_check(path: str) -> dict:
 def _judge(settings, report: dict, check: dict) -> None:
     """Turn a check result into the start-up decision: refuse (enforce), carry on loudly (warn), or note it (ok)."""
     report["counts"] = check["counts"]
-    report["problems"] = list(check["file_problems"]) + [
+    report["problems"] = list(check["file_problems"]) + list(check.get("shape_problems", ())) + [
         f"hash chain broken: product {b['product_id']} at version {b['broken_at_version']}"
         for b in check["broken_chains"]]
     if not report["problems"]:

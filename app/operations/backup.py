@@ -135,8 +135,9 @@ def create_backup(db_path: str, out_dir: str, *, now: Optional[datetime] = None,
             "counts": check["counts"],
             "file_ok": check["file_ok"],
             "chains_ok": check["chains_ok"],
-            "findings": check["file_problems"] + [f"hash chain broken: product {b['product_id']} at version "
-                                                  f"{b['broken_at_version']}" for b in check["broken_chains"]],
+            "shape_ok": not check["shape_problems"],                  # absent in manifests written before this check existed
+            "findings": check["file_problems"] + list(check["shape_problems"]) + [
+                f"hash chain broken: product {b['product_id']} at version {b['broken_at_version']}" for b in check["broken_chains"]],
         }
         tmp_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(partial, final)
@@ -153,7 +154,7 @@ def create_backup(db_path: str, out_dir: str, *, now: Optional[datetime] = None,
             raise BackupError(f"could not write the backup: {type(exc).__name__}") from None
         raise
     manifest["path"] = str(final)
-    manifest["verified"] = manifest["file_ok"] and manifest["chains_ok"]
+    manifest["verified"] = manifest["file_ok"] and manifest["chains_ok"] and manifest["shape_ok"]
     manifest["pruned"] = prune(out, keep) if keep else []
     return manifest
 
@@ -163,7 +164,7 @@ def _open_and_check(path: Path, *, full: bool) -> dict:
         conn = _open_readonly(path)
     except sqlite3.Error:
         return {"file_ok": False, "file_problems": ["not a readable SQLite database"], "chains_ok": False,
-                "broken_chains": [], "schema_version": -1, "counts": {}, "mode": "full" if full else "quick"}
+                "broken_chains": [], "shape_problems": [], "schema_version": -1, "counts": {}, "mode": "full" if full else "quick"}
     try:
         return check_database(conn, full=full)
     finally:
@@ -181,7 +182,7 @@ def list_backups(out_dir: str) -> list:
             continue
         try:
             m = _read_manifest(entry)
-            verified = bool(m["file_ok"] and m["chains_ok"])
+            verified = bool(m["file_ok"] and m["chains_ok"] and m.get("shape_ok", True))
             created = m.get("created_at")
         except BackupError:
             verified, created = False, None
@@ -248,13 +249,14 @@ def verify_backup(backup_path: str) -> dict:
         problems.append("size differs from the manifest")
     if _sha256(backup) != manifest["sha256"]:
         problems.append("SHA-256 differs from the manifest: the file changed after it was written")
-    if not manifest["file_ok"] or not manifest["chains_ok"]:
+    if not manifest["file_ok"] or not manifest["chains_ok"] or not manifest.get("shape_ok", True):
         problems.append("the backup was taken from a database that failed its own checks (see the manifest findings)")
     check = _open_and_check(backup, full=True)
     if not check["file_ok"]:
         problems.extend(f"sqlite: {p}" for p in check["file_problems"])
     if not check["chains_ok"]:
         problems.append("a decision hash chain does not verify")
+    problems.extend(f"schema: {p}" for p in check["shape_problems"])      # a copy without its append-only protections is not a safe copy
     if check["file_ok"] and check["counts"] != manifest["counts"]:
         problems.append("row counts differ from the manifest")
     if check["schema_version"] > SCHEMA_VERSION:

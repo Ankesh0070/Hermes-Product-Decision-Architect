@@ -42,14 +42,24 @@ class SchemaTooNew(Exception):
         self.found, self.supported = found, supported
 
 
-def connect(path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(path, check_same_thread=False)
+DEFAULT_BUSY_TIMEOUT_MS = 5000
+
+
+def connect(path: str, busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS) -> sqlite3.Connection:
+    """Open (and create or upgrade) the decision database. One connection is shared by the whole application, so
+    callers serialise their use of it (app/operations/database.py `Database.lock`).
+
+    busy_timeout_ms bounds how long SQLite waits for a lock another process holds (a backup, an operator) before the
+    statement fails with "database is locked", which the API answers as 503. synchronous=FULL (SQLite's default, set
+    explicitly so a packaging change cannot weaken it) means an approval is on disk before it is acknowledged."""
+    conn = sqlite3.connect(path, check_same_thread=False, timeout=busy_timeout_ms / 1000.0)
     conn.row_factory = sqlite3.Row
     try:
         found = conn.execute("PRAGMA user_version").fetchone()[0]
         if found > SCHEMA_VERSION:
             raise SchemaTooNew(found)
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA synchronous = FULL")
         conn.executescript(SCHEMA)
         _migrate(conn)
         if found < SCHEMA_VERSION:

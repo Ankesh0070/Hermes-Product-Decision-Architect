@@ -30,6 +30,10 @@ unsafe value stops the start with a message naming the variable; nothing is sile
 | `HERMES_IDEMPOTENCY_LOCK_SECONDS` | `60` | How long an unfinished request holds its key. |
 | `HERMES_ENABLE_DOCS` | off when auth is enforced | `true` serves `/docs`, `/redoc`, `/openapi.json`. |
 | `HERMES_OPS_DB_PATH` | `HERMES_DB_PATH` | Security events and idempotency keys (own connection). Same file by default. |
+| `HERMES_TRUSTED_PROXIES` | unset | Comma-separated IP addresses or CIDR networks of the reverse proxies in front of the API. Only a request that arrives FROM one of them has its `X-Forwarded-For` / `X-Forwarded-Proto` believed (DEPLOYMENT.md). |
+| `HERMES_REQUIRE_HTTPS` | `false` | `true` refuses (403 `HTTPS_REQUIRED`) a request a trusted proxy says arrived over plain `http`. |
+| `HERMES_HSTS_SECONDS` | `0` | `1` to `63072000` sends `Strict-Transport-Security` with that max-age; `0` = not sent. |
+| `HERMES_CORS_ALLOWED_ORIGINS` | unset | Comma-separated browser origins (`https://hermes.example.com`) allowed to call the API. Unset = no CORS headers at all. A wildcard is refused. |
 
 ### Operations (this document)
 
@@ -42,6 +46,9 @@ unsafe value stops the start with a message naming the variable; nothing is sile
 | `HERMES_AUTO_MIGRATE` | `true` | `true`, `false` | `false`: a database that needs migrating stops the start until you run `migrate` yourself. |
 | `HERMES_SHUTDOWN_GRACE_SECONDS` | `20` | 0 to 300 | How long to wait for running requests when stopping (section 9). |
 | `HERMES_BACKUP_DIR` | `backups` | a directory | Where the pre-migration backup, crash images and the CLI's default backups go. |
+| `HERMES_DB_BUSY_TIMEOUT_MS` | `5000` | 100 to 60000 | The longest a request waits for the database (another request, or a lock a backup holds) before it answers `503`. |
+| `HERMES_AI_TIMEOUT_SECONDS` | `60` | 1 to 600 | The longest one attempt of the Claude call may take. |
+| `HERMES_AI_MAX_RETRIES` | `2` | 0 to 5 | Automatic retries of a failed Claude call (connection error, 429, 5xx). The proposal endpoint answers `503 UPSTREAM_UNAVAILABLE` when they run out. |
 
 ### Application (not operational, listed so nothing is undocumented)
 
@@ -51,24 +58,79 @@ unsafe value stops the start with a message naming the variable; nothing is sile
 | `HERMES_MIN_N` | `100` | Minimum denominator per arm for a firm verdict. |
 | `HERMES_API_URL` | `http://127.0.0.1:8000` | Where the operator console finds the API. |
 | `HERMES_API_KEY` | unset | A key for the console. **Ignored** unless `HERMES_UI_ALLOW_ENV_KEY` is `true`: people sign in with their own key (CONSOLE.md). |
-| `HERMES_UI_ALLOW_ENV_KEY` | `false` | `true` lets the console sign in with `HERMES_API_KEY` without a form. Single-user development only: everyone who can open the page would act as that one person. |
+| `HERMES_UI_ALLOW_ENV_KEY` | `false` | `true` lets the console sign in with `HERMES_API_KEY` without a form. Single-user development only: everyone who can open the page would act as that one person. Refused when `HERMES_ENV=production`. |
+| `HERMES_UI_SESSION_IDLE_MINUTES` | `30` | A console session that has been idle this long is signed out (`1` to `1440`). |
+| `HERMES_UI_SESSION_MAX_HOURS` | `8` | The longest a console session lives, active or not; then the person signs in again (`1` to `168`). |
 
 `ANTHROPIC_API_KEY` is read from the environment too. Treat the host as trusted: Hermes protects the API, not the machine.
 
 ### A production profile
+
+A complete, commented, secret-free profile is [`deploy/production.env.example`](../deploy/production.env.example). Copy it
+outside the repository, change the paths, and judge it with `python -m app.operations check-config --env-file <file>`. The
+minimum, if you would rather write your own:
 
 ```text
 HERMES_API_KEYS_FILE=/etc/hermes/api_keys.json
 HERMES_DB_PATH=/var/lib/hermes/hermes.db
 HERMES_BACKUP_DIR=/var/lib/hermes/backups
 HERMES_REQUIRE_IDEMPOTENCY_KEY=true
-HERMES_LOG_FORMAT=json
-HERMES_SHUTDOWN_GRACE_SECONDS=20
+HERMES_TRUSTED_PROXIES=127.0.0.1
+HERMES_REQUIRE_HTTPS=true
+HERMES_HSTS_SECONDS=86400
 ```
 
 Leave `HERMES_ENV`, `HERMES_AUTH_MODE`, `HERMES_STARTUP_CHECKS` and `HERMES_AUTO_MIGRATE` unset: their defaults are the safe ones.
 
+### 1a. The production rules
+
+`check-config` judges a configuration as a production deployment, and `serve` / `uvicorn app.api:app` apply the same judgement
+when `HERMES_ENV=production` (the default). An **error** stops the start (exit `3` from `check-config`, a refusal from `serve`
+that lists every error at once); a **warning** is printed and logged (`production_check`) but allows the start. Any other
+`HERMES_ENV` gets one warning and no further judgement. Values, paths and key material are never printed; a key file is
+reported by counts and key ids only.
+
+| Severity | Variable | The rule |
+|---|---|---|
+| error | `HERMES_API_KEYS_FILE` | Keys are required: none configured, the file is missing, unreadable or malformed, or **every** key has expired. (The same applies to the inline `HERMES_API_KEYS`.) |
+| error | `HERMES_DB_PATH` | Must be a real file: not `:memory:`, **explicitly set** (the default `hermes.db` is relative to wherever the process happens to start), and in a directory the service can write. |
+| error | `HERMES_OPS_DB_PATH` | Must not be `:memory:` (security events and idempotency keys would vanish on restart). Unset means the same file as the database. |
+| error | `HERMES_BACKUP_DIR` | If set, it must be creatable and writable. |
+| error | `HERMES_STARTUP_CHECKS` | Must be `enforce`: `warn` and `off` would start on a corrupt database or a broken hash chain. |
+| error | `HERMES_ENABLE_DOCS` | Must be off: the API schema is not for strangers. |
+| error | `HERMES_RATE_LIMIT_PER_MINUTE` | Must not be `0` (unlimited). |
+| error | `HERMES_RATE_LIMIT_WRITES_PER_MINUTE` | Must not be `0`. |
+| error | `HERMES_AUTH_FAIL_LIMIT_PER_MINUTE` | Must not be `0`: that switches off the failed-login throttle. |
+| error | `HERMES_REQUIRE_IDEMPOTENCY_KEY` | Must be on, or a client retrying a timed-out `POST` could record an approval twice. |
+| error | `HERMES_LOG_LEVEL` | Must not be `DEBUG` (libraries log request detail at that level). |
+| error | `HERMES_AUTH_MODE` | Must be `enforced`. (Refused even earlier, while the settings are read.) |
+| warning | `HERMES_API_KEYS_FILE` | No live `approver` or `admin` key (nobody could decide); a key that never expires; expired keys left in the file; on POSIX, a file readable by group or others. |
+| warning | `HERMES_DB_PATH` | A relative path. |
+| warning | `HERMES_BACKUP_DIR` | Not set: backups go to `./backups`, probably the same disk as the database. |
+| warning | `HERMES_LOG_FORMAT` | Not `json`. |
+| warning | `HERMES_MAX_BODY_BYTES` | Above 1 MiB: no endpoint needs it. |
+| warning | `HERMES_REQUIRE_HTTPS` | Off: a trusted proxy forwarding plain HTTP would be served. |
+| warning | `HERMES_HSTS_SECONDS` | `0`: no `Strict-Transport-Security` header. |
+| warning | `HERMES_TRUSTED_PROXIES` | Empty: behind a proxy every request appears to come from the proxy, and the login throttle would lock everyone out together. |
+| warning | `HERMES_CORS_ALLOWED_ORIGINS` | A cleartext `http://` origin (other than localhost). |
+| warning | `ANTHROPIC_API_KEY` | Not set: proposals answer `503 UPSTREAM_UNAVAILABLE`; everything else works. |
+| warning | `HERMES_*` | A `HERMES_` variable Hermes does not read: almost always a typo, and a typo in a safety setting silently leaves the default. |
+| warning | `HERMES_ENV` | Not `production`: none of the above was applied. |
+
+Three of these are **warnings, not errors, on purpose**: HTTPS refusal, HSTS and trusted proxies depend on a proxy Hermes
+cannot see, so refusing to start would make a correct plain-loopback test deployment impossible. A real deployment sets all three.
+
 ## 2. Running the server
+
+Check the configuration first. This is the same check `serve` runs, and it never prints a secret:
+
+```powershell
+python -m app.operations check-config                              # judge the environment as it is
+python -m app.operations check-config --env-file /etc/hermes/hermes.env   # or a file, before deploying it
+python -m app.operations check-config --env-file hermes.env --no-filesystem   # in CI: skip checks that need the target disk
+```
+
+Exit `0` = no errors (read the warnings), `3` = at least one error. With `HERMES_ENV=production`, `serve` (and `uvicorn app.api:app`) refuse to start on any error; section 1a lists every rule.
 
 ```powershell
 python -m app.operations serve                       # 127.0.0.1:8000
@@ -151,7 +213,7 @@ input cannot forge a log line.
 | `method`, `route` | The route **template** (`/drafts/{draft_id}/approve`), never the URL. Unknown paths are `(unmatched)`; requests refused while shutting down are `(draining)`. |
 | `status_code`, `error_code` | The HTTP status and the stable code from API_ERRORS.md. |
 | `latency_ms` | Time from the first byte received to the response sent. |
-| `client_ip` | The socket peer (behind a proxy this is the proxy). |
+| `client_ip` | The caller's address: the socket peer, or, when the peer is one of `HERMES_TRUSTED_PROXIES`, the client address the proxy forwarded (`X-Forwarded-For`, read from the right; DEPLOYMENT.md). |
 | `idempotent_replay` | `true` only when the answer came from the idempotency store. |
 
 Levels: `5xx` is `ERROR` (a refusal while shutting down is `WARNING`: nobody should be paged for an expected 503), health
@@ -161,6 +223,8 @@ probes are `DEBUG` when healthy and `WARNING` when not, everything else `INFO`.
 
 | `event` | Level | Meaning |
 |---|---|---|
+| `config_loaded` | INFO | The settings in force at start-up, as one `config` object. Secrets are masked: inline key JSON is replaced, key files appear as a path. |
+| `production_check` | WARNING/ERROR | One per finding of `check-config` for a production start (`variable`, `severity`). An `ERROR` stops the start; a `WARNING` is a weaker posture to read. |
 | `startup_complete` | INFO | Start-up checks passed: `schema_version`, `db_state` (`fresh` = new file, `current` = already this version, `migrated` = upgraded just now), `integrity`, `pre_migration_backup` (path or null). |
 | `drain_started` | WARNING | A stop signal arrived. Writes are refused from now on. |
 | `shutdown_complete` | INFO | Stopped cleanly; the databases are closed. |
@@ -269,6 +333,7 @@ JSON on standard error), `2` bad usage, `3` it ran but found a problem (an unver
 | `... restore FILE [--db F] [--force]` | Puts a verified backup in place. **Stop the service first.** |
 | `... check [--db F] [--full]` | Read-only health check of a database file. Never creates, migrates or repairs anything. |
 | `... migrate [--db F] [--out DIR]` | Brings an older database up to this version, backing it up first. |
+| `python -m app.operations restore-drill [--out DIR] [--backup FILE] [--max-age-hours H]` | **Proves a restore works before you need one.** Restores the newest verified backup (or `--backup`) into a scratch directory, runs the real start-up checks on it (`enforce`, migrating if the backup is older), runs a full integrity + hash-chain + schema-shape check, reports the counts, and deletes the scratch copy. The live database and the backups are only read. Exit `3` if anything fails, if there is no verified backup, or if the newest one is older than `--max-age-hours` (default 26; `0` turns the age check off). Run it from cron/CI after the backup job and alert on non-zero. |
 
 Rules the tooling enforces:
 
@@ -285,6 +350,35 @@ Rules the tooling enforces:
 
 Schedule it (section 6 of the RUNBOOK) and **practise a restore**: a backup you have never restored is a hope.
 
+A backup of a database that **lost its append-only protections** (section 8) is marked unverified like one with a broken
+hash chain: `backup` exits `3`, the manifest lists the finding, `--keep` never prunes it, `restore` refuses it. So the hourly
+backup job's alert is also the earliest signal that someone has been inside the file.
+
+### Operator audit trail
+
+`backup`, `restore`, `migrate` and `restore-drill` are the commands that copy, replace or expose the whole database, so each
+appends two lines, `started` and `finished`, to **`operator-audit.jsonl` in the backup directory** (for `restore` and
+`restore-drill --backup F`: the directory of that backup file). It lives beside the backups on purpose: a restore replaces the
+database, and a record kept inside it would go with it.
+
+```json
+{"at": "2026-12-21T09:14:02+00:00", "command": "restore", "record": "operator_action", "phase": "finished", "outcome": "ok",
+ "exit_code": 0, "user": "hermes-ops", "host": "app-1", "pid": 4121, "database": "hermes.db", "backup": "hermes-20261221T081500Z.db",
+ "force": true, "previous_database_saved_as": "hermes.pre-restore-20261221T091401Z.db"}
+```
+
+`outcome` is `ok` (exit 0), `problem` (exit 3: it ran and found something) or `failed` (exit 1, with `error`). A `started` line
+with no `finished` line means the process was killed part-way: look at that restore first. `user` is the operating-system
+account that ran the command, which is only as good as your OS accounts (do not share the service account for interactive
+work). Records hold file **names**, never paths, keys or data.
+
+What this is and is not: an append-only text file written best-effort, owner-only where the OS has modes. A failure to write
+it is reported on stderr (`{"warning": ...}`) and never changes the exit code, because the operation has already happened.
+It is **not tamper-evident**: anyone who can write the backup directory can edit it. Copy the directory off the machine with
+the backups (section 7 of the RUNBOOK), and treat a gap or an edit as an incident. Read-only commands (`check`, `list-backups`,
+`verify-backup`, `check-config`) are not recorded; the API's own actions are recorded by the audit log and the security events
+(sections 4 and 6).
+
 ## 8. Start-up checks and migrations (fail closed)
 
 Before the first request is accepted, start-up checks the database. Anything that fails **stops the start**: no port is opened,
@@ -298,7 +392,14 @@ the process exits non-zero and the output says what to do.
 | The schema is older and `HERMES_AUTO_MIGRATE=false` | Refused: run `python -m app.operations migrate` deliberately |
 | The schema is older and the **safety backup cannot be written** | Refused. It never migrates without a way back. |
 | The migration fails, or does not end at the expected version | Refused, with the path of the pre-migration backup |
-| SQLite reports corruption, or a decision hash chain no longer verifies | `enforce` (default): refused. `warn`: starts, logs `startup_integrity_degraded`, `/health/ready` adds `"integrity": "degraded"`. `off`: these two checks are skipped. |
+| SQLite reports corruption, a decision hash chain no longer verifies, **or the schema is not the one this build expects** (a table or column missing, or one of the append-only protections dropped or neutered) | `enforce` (default): refused. `warn`: starts, logs `startup_integrity_degraded`, `/health/ready` adds `"integrity": "degraded"`. `off`: these two checks are skipped. |
+
+**Why the schema shape is checked.** The hash chain only notices an edit *after* it was made. What stops an edit is the set of
+triggers that make decisions, evidence, proposals, drafts, reviews and the audit log append-only. A file whose triggers were
+dropped (and later re-created by an ordinary open, hiding the gap) is refused at start-up, by name, before it is written to.
+The check runs only on a file already stamped with this build's schema version (an older file is migrated, which is what adds
+what it lacks), ignores extra tables and triggers an operator added, and judges a trigger by its name and by still containing a
+`RAISE`, not by its exact text. A backup whose copy fails it is reported by `verify-backup` as `schema: ...` and cannot be restored.
 
 **A refusal never modifies the database file**: the integrity check reads it read-only, before anything (a migration, a
 re-created trigger) can change it, so the file is exactly as an investigator needs it.
@@ -349,14 +450,24 @@ will kill the process in the middle of the wait. The same sequence runs on Windo
 
 * **Metrics are per process and reset on restart.** No multi-process aggregation; Hermes must run as one process anyway.
 * **No dedicated monitoring role.** A Prometheus key must be an `auditor` key, which can also read the audit log.
-* **One worker, one shared decision connection.** This is the existing limit; the new tooling does not remove it.
+* **One worker, one shared decision connection: there is no connection pool.** SQLite allows one writer, and Hermes keeps one
+  connection that requests take **in turn** (a lease, with a bounded wait: `HERMES_DB_BUSY_TIMEOUT_MS`, then `503
+  SERVICE_UNAVAILABLE`). That is what makes concurrent approvals safe (before this release, sixteen simultaneous approvals of
+  one proposal could be reported as done more than once or not recorded); it also means database work is serial, and the
+  lease is handed back while a request waits for the AI service. Do not run more than one worker process, and do not
+  point two Hermes processes at one database file.
+* **Logs go to standard output and a stalled reader stalls the server.** A process writing to a pipe nobody reads blocks once
+  the pipe is full (about 4 KB on Windows, 64 KB on Linux). journald, Docker and a service manager read it; a bare shell pipe
+  into a program that stops does not. Make sure something always drains it.
 * **Backup holds a read lock while it copies.** Fine for the sizes Hermes handles; for a very large database schedule it off-peak.
 * **Restore needs the service stopped.** On Windows an open database makes the swap fail ("stop the service first"); on
   POSIX a running process would keep the old file, so stopping first is mandatory there too. Not automated.
 * **Hermes does not move backups off the machine, rotate logs or ship metrics.** Use your platform for those.
 * **Readiness is cached for one second.** A failure can take up to a second to show.
-* **A dropped immutability trigger is re-created silently on start.** The hash chain, not the trigger, is what detects a
-  rewritten decision; a database whose triggers were removed but whose data was not rewritten starts normally.
+* **The schema check is by name and by `RAISE`, not by exact text.** Start-up refuses a database whose append-only triggers
+  are missing or no longer raise (section 8), but a trigger replaced by one that still raises on a *narrower* condition passes.
+  The hash chain is what proves the data itself was not rewritten. The check does not run on a file from an older schema
+  (it is migrated first).
 * **Not tested here:** behaviour under load, multi-process deployment, a real Prometheus or Kubernetes, and `SIGTERM` on
   Windows (the console `CTRL_BREAK` path is tested there; the `SIGTERM` path runs in CI on Linux).
 * The limitations in SECURITY.md section 11 (global roles, per-process rate limits, no TLS, ...) still apply.

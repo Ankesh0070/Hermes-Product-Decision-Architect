@@ -28,6 +28,7 @@ from .context import RequestContext
 from ..operations.lifecycle import Lifecycle
 from ..operations.metrics import DECISION_ROUTES, REFUSAL_CODES, Metrics, method_label, rate_limit_scope
 from .errors import ApiError, ErrorCode, error_response, event_type_for
+from .network import ProxyTrust
 from .opsstore import OpsStore
 from .policy import PUBLIC, ROLE_PERMISSIONS, ROUTE_POLICY
 from .ratelimit import RateLimiter
@@ -41,7 +42,16 @@ SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
+    # An API that returns JSON: nothing it sends should be framed, scripted, embedded or loaded as a sub-resource.
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Cross-Origin-Opener-Policy": "same-origin",
 }
+DOCS_PATHS = frozenset({"/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"})   # dev only; Swagger UI needs scripts
+CORS_ALLOWED_METHODS = "GET, POST, OPTIONS"
+CORS_ALLOWED_HEADERS = "Authorization, Content-Type, Idempotency-Key, X-Request-ID"
+CORS_EXPOSED_HEADERS = "X-Request-ID, Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining"
 MUTATING = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 HEALTH_ROUTES = frozenset({"/health", "/health/live", "/health/ready"})   # probes: quiet when fine, never a security event
 BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
@@ -56,21 +66,35 @@ async def _reject(scope, receive, send, err: ApiError) -> None:
 
 
 # ---------------------------------------------------------------------------------------------------------------
+def _database_unavailable(exc: BaseException) -> bool:
+    """SQLite failures that mean "the storage is unwell" rather than "this code is wrong": OperationalError (disk full, I/O
+    error, cannot open the file) and a bare DatabaseError (a malformed file). IntegrityError, ProgrammingError and the rest are
+    bugs and stay a 500."""
+    return isinstance(exc, sqlite3.OperationalError) or type(exc) is sqlite3.DatabaseError
+
+
 class RequestContextMiddleware:
-    def __init__(self, app, *, ops: OpsStore, metrics: Optional[Metrics] = None, lifecycle: Optional[Lifecycle] = None):
+    def __init__(self, app, *, ops: OpsStore, metrics: Optional[Metrics] = None, lifecycle: Optional[Lifecycle] = None,
+                 settings: Optional[Settings] = None):
         self.app = app
         self.ops = ops
         self.metrics = metrics
         self.lifecycle = lifecycle
+        self.trust = ProxyTrust(settings.trusted_proxies if settings else ())
+        self.require_https = bool(settings and settings.require_https)
+        self.hsts = f"max-age={settings.hsts_seconds}" if settings and settings.hsts_seconds > 0 else None
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         client = scope.get("client") or ("unknown", 0)
+        request_headers = Headers(scope=scope)
+        peer = str(client[0])
         ctx = RequestContext(
-            request_id=context.sanitize_request_id(Headers(scope=scope).get("x-request-id")),
-            method=scope["method"], path=scope["path"], client_ip=str(client[0]))
+            request_id=context.sanitize_request_id(request_headers.get("x-request-id")),
+            method=scope["method"], path=scope["path"],
+            client_ip=self.trust.client_ip(peer, ",".join(request_headers.getlist("x-forwarded-for"))))
         scope["hermes.ctx"] = ctx
         token = context.activate(ctx)
         if self.lifecycle is not None:
@@ -85,12 +109,23 @@ class RequestContextMiddleware:
                 headers = MutableHeaders(scope=message)
                 headers["X-Request-ID"] = ctx.request_id
                 for name, value in SECURITY_HEADERS.items():
+                    if name == "Content-Security-Policy" and ctx.path in DOCS_PATHS:
+                        continue
                     headers.setdefault(name, value)
+                if self.hsts:
+                    headers.setdefault("Strict-Transport-Security", self.hsts)
             await send(message)
 
         try:
             try:
-                if self.lifecycle is not None and self.lifecycle.draining and scope["method"] in MUTATING:
+                if self.require_https and ctx.path not in HEALTH_ROUTES and self.trust.says_cleartext(
+                        peer, ",".join(request_headers.getlist("x-forwarded-proto"))):
+                    ctx.route = "(https_required)"
+                    resp = error_response(ErrorCode.HTTPS_REQUIRED, 403,
+                                          "This server only accepts requests made over HTTPS.",
+                                          event_detail={"reason": "forwarded_proto_not_https"})
+                    await resp(scope, receive, send_wrapper)
+                elif self.lifecycle is not None and self.lifecycle.draining and scope["method"] in MUTATING:
                     # Shutting down: a write started now could be cut off half way. Refuse it cleanly so the caller
                     # retries on another instance (idempotency keys make that retry safe). Reads still work.
                     ctx.route, ctx.record_event = "(draining)", False
@@ -109,6 +144,12 @@ class RequestContextMiddleware:
                 if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower():
                     resp = error_response(ErrorCode.SERVICE_UNAVAILABLE, 503, "The database is busy; retry shortly.",
                                           headers={"Retry-After": "1"})
+                elif _database_unavailable(exc):
+                    # Disk full, I/O error, file gone or unreadable: the dependency failed, the request itself was fine.
+                    # A 503 tells the caller (and a load balancer) that; the SQLite text is for the log, never the client.
+                    resp = error_response(ErrorCode.SERVICE_UNAVAILABLE, 503,
+                                          "The database is not available. Retry shortly; if it continues, the operator must look.",
+                                          headers={"Retry-After": "5"})
                 else:
                     resp = error_response(ErrorCode.INTERNAL_ERROR, 500, "Internal server error.")
                 await resp(scope, receive, send_wrapper)
@@ -188,6 +229,68 @@ class RequestContextMiddleware:
                 m.inc("hermes_decisions_total", {"kind": kind, "outcome": outcome})
             elif status >= 400 and ctx.error_code in REFUSAL_CODES:
                 m.inc("hermes_decisions_total", {"kind": kind, "outcome": "refused"})
+
+
+# ---------------------------------------------------------------------------------------------------------------
+class CorsMiddleware:
+    """An explicit allow-list of browser origins (HERMES_CORS_ALLOWED_ORIGINS), and nothing more.
+
+    With no origins configured this does nothing at all: no header is added, and the browser's same-origin policy keeps
+    pages on other sites from reading answers (the API is used by programs and by the console's server, not by
+    cross-site scripts). With origins configured:
+      * a preflight (OPTIONS + Origin + Access-Control-Request-Method) from a listed origin is answered here, before
+        authentication (a preflight carries no credentials by design); from any other origin it is refused (403);
+      * a response to a request from a listed origin carries Access-Control-Allow-Origin for exactly that origin;
+      * credentials are never allowed (Access-Control-Allow-Credentials is never sent): the API uses bearer tokens that
+        a page must attach itself, never ambient cookies.
+    CORS is a browser rule, not authorisation: a request from an unlisted origin is still processed (and still must
+    authenticate); the browser just will not show its answer to that page."""
+
+    def __init__(self, app, *, settings: Settings):
+        self.app = app
+        self.allowed = frozenset(settings.cors_allowed_origins)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not self.allowed:
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        origin = headers.get("origin")
+        if origin is None:
+            await self.app(scope, receive, send)
+            return
+        listed = origin in self.allowed
+        if scope["method"] == "OPTIONS" and headers.get("access-control-request-method"):
+            ctx = scope.get("hermes.ctx")
+            if ctx is not None:
+                ctx.route = "(cors_preflight)"
+            if not listed:
+                resp = error_response(ErrorCode.FORBIDDEN, 403, "This origin is not allowed to call the API from a browser.",
+                                      event_detail={"reason": "cors_origin_not_allowed"})
+            else:
+                requested = {h.strip().lower() for h in headers.get("access-control-request-headers", "").split(",") if h.strip()}
+                allowed = {h.strip().lower() for h in CORS_ALLOWED_HEADERS.split(",")}
+                wanted = headers.get("access-control-request-method", "").upper()
+                if wanted not in ("GET", "POST") or not requested <= allowed:
+                    resp = error_response(ErrorCode.FORBIDDEN, 403, "That method or header is not allowed from a browser.",
+                                          event_detail={"reason": "cors_request_not_allowed"})
+                else:
+                    resp = Response(status_code=204, headers={
+                        "Access-Control-Allow-Origin": origin, "Access-Control-Allow-Methods": CORS_ALLOWED_METHODS,
+                        "Access-Control-Allow-Headers": CORS_ALLOWED_HEADERS, "Access-Control-Max-Age": "600",
+                        "Vary": "Origin"})
+            await resp(scope, receive, send)
+            return
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                response_headers = MutableHeaders(scope=message)
+                response_headers.append("Vary", "Origin")
+                if listed:
+                    response_headers["Access-Control-Allow-Origin"] = origin
+                    response_headers["Access-Control-Expose-Headers"] = CORS_EXPOSED_HEADERS
+            await send(message)
+        await self.app(scope, receive, send_wrapper)
 
 
 # ---------------------------------------------------------------------------------------------------------------

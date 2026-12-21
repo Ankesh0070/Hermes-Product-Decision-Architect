@@ -11,6 +11,30 @@ from . import config
 Action = Literal["KEEP", "REVISE", "REVERSE", "NEED_MORE_EVIDENCE"]
 
 
+class ProposerUnavailable(Exception):
+    """The AI step could not produce a proposal. Nothing was stored. `retryable` says whether trying the same request again
+    later can help (a timeout, a connection problem, 429 and 5xx: yes; a refusal, a rejected key, unusable output: no).
+    `reason` is a short fixed word (never provider text, never the prompt), safe to log and to show to an operator."""
+
+    def __init__(self, reason: str, retryable: bool):
+        super().__init__(reason)
+        self.reason, self.retryable = reason, retryable
+
+
+def _unavailable(exc: BaseException) -> ProposerUnavailable:
+    """Map what the SDK raised to a fixed reason. The SDK's own message is deliberately not carried along."""
+    if isinstance(exc, anthropic.APITimeoutError):
+        return ProposerUnavailable("timeout", True)
+    if isinstance(exc, anthropic.APIConnectionError):
+        return ProposerUnavailable("connection", True)
+    if isinstance(exc, anthropic.APIStatusError):
+        status = exc.status_code
+        return ProposerUnavailable(f"http_{status}", status in (408, 409, 429) or status >= 500)
+    if isinstance(exc, anthropic.APIError):
+        return ProposerUnavailable("api_error", False)
+    return ProposerUnavailable("unusable_output", False)                       # the reply did not fit the required shape
+
+
 class Fact(BaseModel):
     text: str
     # id of the stored evidence row this fact comes from; null = fact comes from the approved decision
@@ -65,23 +89,37 @@ def build_context(decision: dict, evidence: dict, analysis: dict) -> dict:
     }
 
 
-def make_claude_proposer(client: anthropic.Anthropic | None = None, model: str | None = None):
-    """Returns propose(context) -> ProposalDraft. Injectable so tests can use a fake."""
-    client = client or anthropic.Anthropic()
+def make_claude_proposer(client: anthropic.Anthropic | None = None, model: str | None = None, *,
+                         timeout_seconds: float | None = None, max_retries: int | None = None):
+    """Returns propose(context) -> ProposalDraft. Injectable so tests can use a fake.
+
+    A client made here is bounded: `timeout_seconds` per attempt and `max_retries` extra attempts (the SDK retries only
+    connection errors, 408/409/429 and 5xx), so one proposal takes at most (max_retries + 1) x timeout plus back-off.
+    Anything that goes wrong is raised as ProposerUnavailable, with a fixed reason and no provider text."""
+    if client is None:
+        options = {}
+        if timeout_seconds is not None:
+            options["timeout"] = float(timeout_seconds)
+        if max_retries is not None:
+            options["max_retries"] = int(max_retries)
+        client = anthropic.Anthropic(**options)
     model = model or config.MODEL
 
     def propose(context: dict) -> ProposalDraft:
-        response = client.messages.parse(
-            model=model,
-            max_tokens=16000,
-            system=SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": json.dumps(context, ensure_ascii=False, indent=2)}],
-            output_format=ProposalDraft,
-        )
+        try:
+            response = client.messages.parse(
+                model=model,
+                max_tokens=16000,
+                system=SYSTEM_PROMPT,
+                messages=[{"role": "user", "content": json.dumps(context, ensure_ascii=False, indent=2)}],
+                output_format=ProposalDraft,
+            )
+        except (anthropic.APIError, ValueError) as exc:                       # ValueError: pydantic could not parse the reply
+            raise _unavailable(exc) from None
         if response.stop_reason == "refusal":
-            raise RuntimeError("Claude declined this request")
+            raise ProposerUnavailable("declined", False)
         if response.parsed_output is None:
-            raise RuntimeError(f"No structured output (stop_reason={response.stop_reason})")
+            raise ProposerUnavailable("no_structured_output", False)
         return response.parsed_output
 
     return propose

@@ -145,7 +145,9 @@ def test_check_full_runs_the_slow_check(capsys, db):
 def test_check_finds_a_rewritten_history_and_exits_3(capsys, db):
     tamper_with_history(db)
     code, out, _ = run(capsys, "check", "--db", db)
-    assert code == EXIT_PROBLEM and out["ok"] is False and out["problems"] == ["hash chain broken: product 1 at version 1"]
+    assert code == EXIT_PROBLEM and out["ok"] is False and out["problems"] == [
+        "the protection decision_versions_no_update is missing, so history could be edited without trace",
+        "hash chain broken: product 1 at version 1"]      # the dropped trigger is itself found now
 
 
 def test_check_never_migrates_or_creates_anything_it_only_reports(capsys, db, tmp_path):

@@ -1,14 +1,17 @@
 """Read-only integrity checks, shared by start-up, backups and the `check` command.
 
-Two independent questions:
+Three independent questions:
   * is the SQLite file itself sound? (PRAGMA quick_check / integrity_check)
   * do the decision hash chains still verify? Every approved version links to the one before by hash; an edit made
     outside the application (for example with the immutability triggers dropped) breaks the chain.
+  * is the SCHEMA the one this build expects? The hash chain only notices an edit AFTER it was made; the triggers that
+    make history append-only are what stops it, so a file whose triggers were dropped or neutralised is refused
+    before it can be written to, whether or not anyone has used the gap yet.
 """
 import sqlite3
 from typing import Optional
 
-from ..db import verify_chain
+from ..db import SCHEMA_VERSION, connect, verify_chain
 
 
 def table_names(conn: sqlite3.Connection) -> set:
@@ -44,6 +47,52 @@ def broken_chains(conn: sqlite3.Connection) -> Optional[list]:
     return broken
 
 
+_REFERENCE: dict = {}
+
+
+def _reference() -> dict:
+    """The tables (with their columns) and triggers a database of THIS build has: whatever connect() builds from nothing."""
+    if not _REFERENCE:
+        conn = connect(":memory:")
+        try:
+            tables = {name: {r[1] for r in conn.execute(f'PRAGMA table_info("{name}")')} for name in table_names(conn)}
+            triggers = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        finally:
+            conn.close()
+        _REFERENCE.update(tables=tables, triggers=triggers)
+    return _REFERENCE
+
+
+def shape_problems(conn: sqlite3.Connection) -> list:
+    """What is missing from, or neutralised in, a database stamped with THIS build's schema version: tables, columns, and
+    above all the append-only triggers. Extra objects are ignored (the operational tables share the file by default),
+    and a trigger is judged by its name and by still containing a RAISE, not by its exact text, so a file written by an
+    earlier build of the same schema version is never refused for a cosmetic difference. [] when the shape is right.
+    Older files are not judged here: opening them migrates them (and a migration is exactly what adds what they lack)."""
+    if schema_version(conn) != SCHEMA_VERSION:
+        return []
+    reference, problems = _reference(), []
+    try:
+        tables = table_names(conn)
+        triggers = {r[0]: (r[1] or "") for r in conn.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'")}
+        for table in sorted(reference["tables"]):
+            if table not in tables:
+                problems.append(f"table {table} is missing")
+                continue
+            have = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}")')}
+            lacking = sorted(reference["tables"][table] - have)
+            if lacking:
+                problems.append(f"table {table} lacks column(s) {', '.join(lacking)}")
+        for name in sorted(reference["triggers"]):
+            if name not in triggers:
+                problems.append(f"the protection {name} is missing, so history could be edited without trace")
+            elif "RAISE" not in triggers[name].upper():
+                problems.append(f"the protection {name} no longer refuses changes")
+    except sqlite3.DatabaseError as exc:
+        problems.append(f"could not read the schema: {type(exc).__name__}")
+    return problems
+
+
 def counts(conn: sqlite3.Connection) -> dict:
     tables = table_names(conn)
     return {key: (conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] if table in tables else 0)
@@ -63,10 +112,12 @@ def check_database(conn: sqlite3.Connection, *, full: bool = False) -> dict:
     is the answer, reported as `file_ok: False` (and chains_ok False, because nothing was verified)."""
     problems = file_problems(conn, full=full)
     chains = None
+    shape: list = []
     if not problems:                                           # do not trust row reads on a file SQLite calls corrupt
         try:
             chains = broken_chains(conn)
             table_counts = counts(conn)
+            shape = shape_problems(conn)
         except sqlite3.DatabaseError as exc:                   # damage that the pragma did not report (rare, but possible)
             problems = [f"could not read the data: {type(exc).__name__}"]
             chains, table_counts = None, {}
@@ -77,6 +128,7 @@ def check_database(conn: sqlite3.Connection, *, full: bool = False) -> dict:
         "file_problems": problems,
         "chains_ok": (chains == [] or chains is None) and not problems,
         "broken_chains": chains or [],
+        "shape_problems": shape,
         "schema_version": schema_version(conn),
         "counts": table_counts,
         "mode": "full" if full else "quick",
