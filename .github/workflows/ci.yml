@@ -59,3 +59,26 @@ jobs:
         run: |
           pip install "./baseline[test]"
           cd baseline && python -m pytest -q
+
+  agent:
+    # The agent loop (agent/): runs against the security baseline in this repository, and must import with nothing else installed.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Installs and imports in a clean environment with only secbase beside it
+        run: |
+          python -m venv "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/pip" install ./baseline ./agent
+          "$RUNNER_TEMP/clean/bin/python" -c "import hermes_agent; print(hermes_agent.__version__)"
+          "$RUNNER_TEMP/clean/bin/python" -m secbase check agent
+      - name: Agent test suite
+        run: |
+          pip install ./baseline "./agent[test]"
+          cd agent && python -m pytest -q
