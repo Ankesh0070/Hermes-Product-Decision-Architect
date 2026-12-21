@@ -1,6 +1,6 @@
 # Phase 1: the policy contract as versioned data
 
-Status: in progress. This page is the implementation plan and the file structure. Delete it when Phase 1 is finished; what lasts is
+Status: in progress. Done: redaction (PR #13), screening (this branch). Next: output guard, leak guard and the remaining families; then corpora. This page is the implementation plan and the file structure. Delete it when Phase 1 is finished; what lasts is
 [RULES.md](RULES.md).
 
 ## Goal

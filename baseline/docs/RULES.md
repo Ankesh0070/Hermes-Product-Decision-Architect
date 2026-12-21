@@ -6,7 +6,7 @@ and the conformance vectors.
 
 | Where | What |
 |---|---|
-| `spec/rules/*.json` | the rules, one file per family (today: `redaction`) |
+| `spec/rules/*.json` | the rules, one file per family (today: `redaction`, `screening`) |
 | `spec/rules/rules.schema.json` | JSON Schema of a rule file |
 | `spec/rules/MANIFEST.json` | the ruleset version, and the SHA-256 and rule hashes of each file |
 | `spec/rules/CHANGELOG.md` | one entry per ruleset version |
@@ -68,6 +68,12 @@ manifest, so a rule cannot change without the version changing.
 2. Add or update golden cases in `spec/conformance/` for the behaviour you changed (inputs name test secrets as `{{fake:NAME}}`; add a recipe to `spec/fakes.json` if you need a new one).
 3. `python tools/sync_spec.py --bump <level> --note "why"`.
 4. Run the suite. A mutation that drops or weakens your rule must be caught by a case: add one if it is not.
+
+## What is data, and what is not yet
+
+`redaction.json` holds every secret and internal-detail rule and the hint list. `screening.json` holds every instruction-like rule (override, extraction, role change, forged boundary, active markup), the detectors the normalisation and decoding use (hidden-character runs, base64 and hex runs, escapes, HTML comments) and the two folding tables (`lookalikes`, `leet`, as `from>to` pairs).
+
+Still in code, and covered by the golden cases (`spec/conformance/*_cases.json`) rather than by data: the scan constants (window 20,000, overlap 1,000, budget 200,000, at most 40 variants), the algorithms (NFKC and invisible-character stripping, the decoders, the window loop), and the output guard, leak guard and RAG rules, which are the next families.
 
 ## What this does not do
 
