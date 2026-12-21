@@ -17,7 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import agent
-from app.agent import ProposerUnavailable, make_claude_proposer
+from app.agent import ProposerUnavailable, make_claude_proposer, parse_user_message
 from app.api import create_app, get_conn, get_proposer
 from app.hardening.errors import ErrorCode
 from conftest import DECISION, EVIDENCE, fake_proposer, make_draft
@@ -49,7 +49,7 @@ class Script:
 
 
 def good(kw):
-    ev_id = json.loads(kw["messages"][0]["content"])["new_evidence"]["id"]
+    ev_id = parse_user_message(kw["messages"][0]["content"])["new_evidence"]["id"]      # the model is sent a data block (agent.render_user_message)
     return SimpleNamespace(stop_reason="end_turn", parsed_output=make_draft(action="REVERSE", cited=[ev_id], fact_ev_id=ev_id))
 
 

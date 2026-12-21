@@ -165,7 +165,8 @@ def test_every_code_has_a_status_and_an_event_type():
     assert all(400 <= s < 600 for s in DEFAULT_STATUS.values())
     assert len({c.value for c in ErrorCode}) == len(list(ErrorCode))      # no duplicates
     assert set(EVENT_TYPES) == {"AUTH_FAILED", "ACCESS_DENIED", "RATE_LIMITED", "INPUT_REJECTED",
-                                "IDEMPOTENCY_REJECTED", "ACTION_REJECTED", "REQUEST_REJECTED", "SERVER_ERROR"}
+                                "IDEMPOTENCY_REJECTED", "ACTION_REJECTED", "REQUEST_REJECTED", "SERVER_ERROR",
+                                "SUSPICIOUS_INPUT", "OUTPUT_FILTERED", "ROUTE_PROBE"}      # the last three are notices, not failures
 
 
 def _documented_codes():

@@ -3,10 +3,12 @@ import json
 import sqlite3
 
 from . import audit, config
-from .agent import ProposalDraft, build_context
+from .agent import ProposalDraft, ProposerUnavailable, build_context
 from .calculations import compute_change
 from .contradictions import detect_contradictions
 from .db import compute_hash, latest_version, now
+from .hardening import context as request_context
+from .hardening import outputguard, promptdefense, redaction
 from .validation import validate_comparability
 
 METRIC_FIELDS = ["metric_name", "definition", "numerator_def", "denominator_def", "cohort", "window_start", "window_end"]
@@ -204,6 +206,24 @@ def apply_guardrails(draft: ProposalDraft, analysis: dict, allowed_evidence_ids:
     return final, notes
 
 
+def _defend_input(context: dict) -> tuple:
+    """What the model is allowed to see (docs/CONFIDENTIALITY.md). Secret-shaped text is replaced; text that looks like an
+    instruction to an assistant is replaced by a fixed placeholder; invisible characters are removed from the rest. The
+    stored evidence is untouched: only this copy, sent to the model, is changed. Returns (context, screening report)."""
+    secret_kinds = redaction.find_secrets_in_obj(context)
+    if secret_kinds:
+        context = redaction.redact_obj(context)
+    context, findings = promptdefense.quarantine_context(context)
+    withheld = sorted({f.path for f in findings if any(c in promptdefense.INSTRUCTION_LIKE for c in f.categories)})
+    report = {"withheld_fields": withheld, "secrets_redacted": bool(secret_kinds)}
+    if findings or secret_kinds:
+        request_context.notice(
+            "SUSPICIOUS_INPUT", stage="proposal", fields=sorted({f.path for f in findings})[:20],
+            categories=sorted({c for f in findings for c in f.categories}), encoded=any(f.encoded for f in findings),
+            withheld=len(withheld), secret_shapes=secret_kinds)
+    return context, report
+
+
 def propose(conn, analysis_id: int, propose_fn, model: str | None = None) -> dict:
     analysis = get_analysis(conn, analysis_id)
     base = conn.execute("SELECT * FROM decision_versions WHERE id=?", (analysis["base_version_id"],)).fetchone()
@@ -212,8 +232,27 @@ def propose(conn, analysis_id: int, propose_fn, model: str | None = None) -> dic
         raise StaleVersion("Analysis purane decision version par bana tha; naya analysis chalao.")
     ev = conn.execute("SELECT * FROM evidence WHERE id=?", (analysis["evidence_id"],)).fetchone()
 
-    draft = propose_fn(build_context(dict(base), dict(ev), analysis))
+    safe_context, screening = _defend_input(build_context(dict(base), dict(ev), analysis))
+    draft = propose_fn(safe_context)
+    try:                                                  # the model's answer is data too: checked before anything is stored
+        clean, cleaned = outputguard.inspect(draft.model_dump())
+    except outputguard.OutputWithheld as exc:
+        request_context.notice("OUTPUT_FILTERED", action="withheld", kinds=list(exc.kinds), fields=list(exc.fields))
+        raise ProposerUnavailable("output_withheld", False) from None
+    draft = ProposalDraft.model_validate(clean)
+    if cleaned:
+        request_context.notice("OUTPUT_FILTERED", action="cleaned", kinds=cleaned)
     final, _ = apply_guardrails(draft, analysis, {ev["id"]})
+    if screening["withheld_fields"]:
+        final["guardrail_notes"].append(
+            "Kuch text instruction jaisa lag raha tha, isliye wo AI ko nahi bheja gaya (fields: "
+            + ", ".join(screening["withheld_fields"]) + "). Baaki analysis normal hai.")
+    if screening["secrets_redacted"]:
+        final["guardrail_notes"].append("Evidence mein secret jaisa text tha; AI ko bhejne se pehle hata diya gaya.")
+    if cleaned:
+        final["guardrail_notes"].append("AI ke jawab se hidden characters / links / markup hata diye gaye.")
+    if screening["withheld_fields"] or screening["secrets_redacted"]:
+        final["input_screening"] = screening
     with conn:
         pid = conn.execute(
             """INSERT INTO proposals(product_id, analysis_id, base_version, action, proposal_json, model, created_at)

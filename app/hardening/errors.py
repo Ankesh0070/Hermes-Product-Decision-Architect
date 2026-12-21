@@ -90,7 +90,10 @@ _META = {
 }
 
 DEFAULT_STATUS = {c.value: s for c, (s, _) in _META.items()}
-EVENT_TYPES = tuple(sorted({e for _, e in _META.values()}))
+# Events that are not a failed request: something worth an operator's attention happened while the request was served
+# (docs/CONFIDENTIALITY.md). They carry categories and field names, never the text.
+NOTICE_EVENT_TYPES = ("OUTPUT_FILTERED", "ROUTE_PROBE", "SUSPICIOUS_INPUT")
+EVENT_TYPES = tuple(sorted({e for _, e in _META.values()} | set(NOTICE_EVENT_TYPES)))
 _EVENT_BY_CODE = {c.value: e for c, (_, e) in _META.items()}
 
 

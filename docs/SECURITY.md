@@ -114,9 +114,10 @@ An in-process token bucket, per authenticated key:
 | reads | 120 / minute | `GET` |
 | writes | 30 / minute | `POST` |
 | failed authentications | 10 / minute **per client IP** | requests with a missing or wrong key |
+| probing | 8 / minute per key | instruction-like text in a write, or a request for a path that is not a route (`HERMES_PROBE_LIMIT_PER_MINUTE`, [CONFIDENTIALITY.md](CONFIDENTIALITY.md)); the answer is the ordinary `429` |
 
 `0` turns a limit off (`HERMES_RATE_LIMIT_PER_MINUTE`, `HERMES_RATE_LIMIT_WRITES_PER_MINUTE`,
-`HERMES_AUTH_FAIL_LIMIT_PER_MINUTE`). Over the limit: `429 RATE_LIMITED` with `Retry-After`; allowed responses carry
+`HERMES_AUTH_FAIL_LIMIT_PER_MINUTE`, `HERMES_PROBE_LIMIT_PER_MINUTE`). Over the limit: `429 RATE_LIMITED` with `Retry-After`; allowed responses carry
 `X-RateLimit-Limit` and `X-RateLimit-Remaining`. Once an address has used its failed-authentication allowance its
 bad-key answers become `429` (credential guessing slows to 10 per minute) while **valid keys are never blocked by
 that bucket**, so one bad client cannot lock out everyone behind the same address. Denied requests (`401`, `403`)
@@ -187,6 +188,9 @@ is not there is not an incident). Read them with `GET /security-events` (`audito
 | `ACTION_REJECTED` | the domain refused: blocked evidence, unacknowledged warnings, wrong confirmation phrase, already decided, stale version, not found on a write |
 | `REQUEST_REJECTED` | unknown route, wrong method (for authenticated callers) |
 | `SERVER_ERROR` | an unexpected failure (only the exception **class name** is stored) |
+| `SUSPICIOUS_INPUT` | a write whose text looks like an override, an extraction attempt, a forged system turn, hidden text or active markup. Recorded on success too; stores field names and categories, **never the text**. See [CONFIDENTIALITY.md](CONFIDENTIALITY.md) |
+| `ROUTE_PROBE` | a signed-in key asked for a path that is not a route **and** looks like endpoint discovery (`/admin`, `/.env`, `/debug`, prompts, tools, docs or schema, source maps, path traversal). A mistyped path is an ordinary `404` and is not recorded, but it is counted against the probing allowance |
+| `OUTPUT_FILTERED` | the AI's answer was withheld, or a response was cleaned of something shaped like a secret. Stores the kinds and fields, never the text |
 
 Each event stores: time, request id, type, error code, status, method, **route template** (so `/drafts/7/gate` and
 `/drafts/8/gate` are one route), raw path (truncated), the key id and role if the caller was authenticated, the client
@@ -261,6 +265,9 @@ proxies (`test_production_network`), 16-way concurrent approvals on a real file 
 protections, backup, restore and the restore drill (`test_production_database`), AI and storage failures with retry safety
 (`test_production_reliability`), and console sessions driven with a fake clock (`test_production_console_session`). The role
 matrix in this document is compared with the code by `test_ops_docs`.
+`tests/test_blackbox_*.py` add the confidentiality layer ([CONFIDENTIALITY.md](CONFIDENTIALITY.md), section 12): the redaction
+library, the injection screen against a corpus of attacks and of legitimate text, the model boundary with a scripted model that
+obeys or leaks, tools and routes, the API as a prober, the console and its configuration, and an end-to-end adversarial suite.
 
 ## 11. Known limitations
 
@@ -345,3 +352,24 @@ names, outcome) to `operator-audit.jsonl` beside the backups ([OPERATIONS.md sec
 
 **The authentication deployment contract** (what Hermes guarantees, what the deployer must do, what is not provided) is
 [DEPLOYMENT.md section 4](DEPLOYMENT.md#4-authentication-the-deployment-contract).
+
+## 13. Confidentiality and prompt-injection defence
+
+A further layer, specified in [CONFIDENTIALITY.md](CONFIDENTIALITY.md): the prompt, hidden logic, credentials and internal detail
+must not be extractable through evidence, documents, answers, errors, logs or the console, and text written by people is data,
+never an instruction. In short:
+
+* **At the door** (authenticated JSON writes): text shaped like a credential is refused (`422`, field names only); text that looks
+  like an override, an extraction attempt or a forged system turn is **stored as written, flagged** (`SUSPICIOUS_INPUT`), never rejected,
+  so legitimate business text is never blocked for what it says.
+* **Before the model**: instruction-like text is replaced by a placeholder, secrets are redacted, everything else travels in one
+  escaped, nonce-delimited block labelled untrusted. The request carries no tools; a code allow-list is empty and enforced.
+* **After the model**: an answer that repeats the prompt, holds a secret, a path, SQL or an instruction is withheld whole (the caller
+  gets the fixed `503`); markup and hidden characters are removed. The existing guardrails and the human approval still decide.
+* **On the way out**: every JSON answer is passed through a secret filter; the model name is not part of proposal answers.
+* **Probing**: instruction-like text and requests for paths that are not routes are recorded (`SUSPICIOUS_INPUT`, `ROUTE_PROBE`) and
+  spend a per-key allowance, `HERMES_PROBE_LIMIT_PER_MINUTE` (default 8), after which the ordinary `429 RATE_LIMITED` is returned.
+* **Default deny includes routes the gate cannot name**: a router included after start-up is refused `403`, not served.
+
+What is **not** promised (the shipped prompt is public; detection is heuristic; roles are global) is listed in
+[CONFIDENTIALITY.md section 10](CONFIDENTIALITY.md#10-what-is-guaranteed-and-what-is-not).

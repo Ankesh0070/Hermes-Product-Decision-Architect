@@ -1,0 +1,25 @@
+# The operator console's settings (read when `streamlit run ui/streamlit_app.py` is started from the repository root).
+# They make the console reveal as little as possible: a person who finds a way to break a page sees a fixed message, not a
+# stack trace with file names, library versions and source lines (docs/CONFIDENTIALITY.md, "Frontend and debug surfaces").
+# Nothing secret belongs in this file: it is committed.
+
+[client]
+showErrorDetails = "none"        # an exception on a page shows "Something went wrong", never the traceback
+toolbarMode = "viewer"           # no "Deploy", "Rerun on save" or developer menu for the people who use the console
+
+[server]
+headless = true                  # never open a browser on the server
+enableXsrfProtection = true
+enableCORS = true
+fileWatcherType = "none"         # production does not watch source files, and it does not serve them
+runOnSave = false
+maxUploadSize = 1                # MB; the console has no upload widget
+
+[browser]
+gatherUsageStats = false
+
+[global]
+developmentMode = false
+
+[logger]
+level = "info"                   # not "debug": debug output of the framework can include request detail

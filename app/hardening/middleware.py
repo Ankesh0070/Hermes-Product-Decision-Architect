@@ -22,7 +22,9 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import Response
 from starlette.routing import Match
 
-from . import context
+from starlette.concurrency import run_in_threadpool
+
+from . import context, promptdefense, redaction
 from .auth import DEV_PRINCIPAL, KeyStore
 from .context import RequestContext
 from ..operations.lifecycle import Lifecycle
@@ -57,6 +59,33 @@ HEALTH_ROUTES = frozenset({"/health", "/health/live", "/health/ready"})   # prob
 BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 IDEMPOTENCY_KEY_RE = re.compile(r"[A-Za-z0-9._:-]{8,128}")
 MAX_STORED_RESPONSE = 1024 * 1024
+
+
+def _is_json(content_type) -> bool:
+    ctype = (content_type or "").split(";", 1)[0].strip().lower()
+    return ctype == "application/json" or ctype.endswith("+json")
+
+
+def _egress_filter(ctx: RequestContext, body: bytes) -> bytes:
+    """The last check before a JSON answer leaves: anything shaped like a credential in it is replaced.
+
+    The domain data is text people wrote, so a key pasted into a note long ago, or by a client that skips the checks at
+    the door (ContentScreenMiddleware refuses it), must still not travel to a viewer. Only high-confidence shapes are
+    touched (redaction.SECRET_RULES marked `business_safe`); the body is parsed and re-serialised, never patched as text,
+    so it stays valid JSON. Never raises: a body that is not JSON passes through."""
+    try:
+        text = body.decode("utf-8")
+        if not redaction._may_contain_secret(text):
+            return body
+        data = json.loads(text)
+        clean = redaction.redact_obj(data)
+        if clean == data:
+            return body
+        context.notice("OUTPUT_FILTERED", action="cleaned", kinds=["response_secret_shape"],
+                       shapes=redaction.find_secrets_in_obj(data))
+        return json.dumps(clean, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except (ValueError, RecursionError):
+        return body
 
 
 async def _reject(scope, receive, send, err: ApiError) -> None:
@@ -100,6 +129,7 @@ class RequestContextMiddleware:
         if self.lifecycle is not None:
             self.lifecycle.enter()
         started = False
+        held: dict = {}                                               # a JSON answer waits here to be checked (see below)
 
         async def send_wrapper(message):
             nonlocal started
@@ -114,6 +144,21 @@ class RequestContextMiddleware:
                     headers.setdefault(name, value)
                 if self.hsts:
                     headers.setdefault("Strict-Transport-Security", self.hsts)
+                if _is_json(headers.get("content-type")):
+                    held["start"], held["body"] = message, []
+                    return
+            elif message["type"] == "http.response.body" and "start" in held:
+                held["body"].append(message.get("body", b""))
+                if message.get("more_body", False):
+                    return
+                start, body = held.pop("start"), b"".join(held.pop("body"))
+                body = _egress_filter(ctx, body)
+                headers = MutableHeaders(scope=start)
+                if "content-length" in headers:
+                    headers["content-length"] = str(len(body))
+                await send(start)
+                await send({"type": "http.response.body", "body": body, "more_body": False})
+                return
             await send(message)
 
         try:
@@ -174,6 +219,7 @@ class RequestContextMiddleware:
             self._count(ctx, status, route, latency)
         except Exception:                                             # noqa: BLE001
             log.exception("could not update metrics")
+        self._record_notices(ctx, status, principal)
         if status < 400 or not ctx.record_event:
             return
         if ctx.method in ("GET", "HEAD") and status == 404:           # a missing record on a read is not a security event
@@ -184,6 +230,21 @@ class RequestContextMiddleware:
             method=ctx.method, route=ctx.route or "(unmatched)", path=ctx.path,
             principal_id=getattr(principal, "id", None), role=getattr(principal, "role", None),
             client_ip=ctx.client_ip, detail=ctx.event_detail)
+
+    def _record_notices(self, ctx: RequestContext, status: int, principal) -> None:
+        """Security observations that are not failures (docs/CONFIDENTIALITY.md): text that looked like an attack on the AI,
+        a model answer held back. Written even when the request succeeded; the event carries categories and field names,
+        never the text."""
+        for event_type, detail in ctx.notices:
+            try:
+                self.ops.record_event(
+                    request_id=ctx.request_id, event_type=event_type, error_code=event_type, status=status, method=ctx.method,
+                    route=ctx.route or "(unmatched)", path=ctx.path, principal_id=getattr(principal, "id", None),
+                    role=getattr(principal, "role", None), client_ip=ctx.client_ip, detail=detail)
+                if self.metrics is not None:
+                    self.metrics.inc("hermes_security_events_total", {"event_type": event_type})
+            except Exception:                                         # noqa: BLE001 - a notice must never fail a request
+                log.exception("could not record a security notice")
 
     @staticmethod
     def _access_log(ctx: RequestContext, status: int, route: str, principal, latency: float) -> None:
@@ -294,11 +355,30 @@ class CorsMiddleware:
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# What endpoint discovery asks for: hidden files, admin and debug consoles, configuration, prompts and tools, documentation and
+# schema, source maps and backups, path traversal. A signed-in key asking for such a path that is not a route is recorded
+# (ROUTE_PROBE). Any other path that is not a route (a typo, a stale URL) is only counted against the probing allowance:
+# a plain 404 on a read is not an incident (docs/SECURITY.md).
+_DISCOVERY = re.compile(
+    r"(?i)(?:^|/)(?:\.|admin|administrator|debug|internal|private|config|configuration|settings|console|actuator|swagger|openapi|redoc"
+    r"|docs|graphql|shell|exec|eval|cmd|command|tools?|prompts?|policy|policies|rules|secrets?|keys?|env|backups?|dump|phpmyadmin"
+    r"|wp-[a-z]+|server-status|v\d+/(?:messages|tools|chat|completions))(?:/|$|\.)"
+    r"|\.(?:env|git|map|bak|sql|ini|ya?ml|conf|log|php|aspx?|jsp|cgi|pem|key)(?:/|$)|\.\.|%2e%2e|passwd|/etc/")
+
+
+def looks_like_discovery(path: str) -> bool:
+    return bool(_DISCOVERY.search(path or ""))
+
+
+UNLISTED_ROUTE = "<unlisted route>"          # what the gate calls a route it cannot name: it has no policy, so it is refused
+
+
 class SecurityGateMiddleware:
-    def __init__(self, app, *, settings: Settings, routes, keystore: KeyStore, limiter: RateLimiter):
+    def __init__(self, app, *, settings: Settings, routes, keystore: KeyStore, limiter: RateLimiter, all_routes=None):
         self.app = app
         self.settings = settings
         self.routes = routes                  # callable -> flat list of leaf routes (see api.create_app)
+        self.all_routes = all_routes          # callable -> everything the application would route to, wrappers included
         self.keystore = keystore
         self.limiter = limiter
         self._rl_logged: dict = {}
@@ -321,6 +401,12 @@ class SecurityGateMiddleware:
             match, _ = route.matches(scope)
             if match == Match.FULL:
                 return getattr(route, "path", None)
+        # Newer FastAPI hides a router included after start-up behind one wrapper entry, and the list above cannot see
+        # inside it. If the application would still route this request somewhere, that somewhere has no policy: it must
+        # be refused, not treated as "no such path" and handed to the application with only authentication in front.
+        for route in (self.all_routes() if self.all_routes else ()):
+            if route.matches(scope)[0] == Match.FULL:
+                return UNLISTED_ROUTE
         return None
 
     # -- the decision --
@@ -345,8 +431,19 @@ class SecurityGateMiddleware:
                     ctx.principal = principal
                     raise ApiError(ErrorCode.FORBIDDEN, f"Role '{principal.role}' is not allowed to do this.",
                                    event_detail={"required_permission": policy, "role": principal.role})
+            else:
+                ctx.principal = principal
+                self._probe(principal, ctx)
         ctx.principal = principal
         return self._rate_limit(principal, ctx, method, send)
+
+    def _probe(self, principal, ctx: RequestContext) -> None:
+        """A valid key asking for a path that is not a route: endpoint discovery looks like this. Every such request spends the
+        probing allowance (shared with attack-shaped text, see ContentScreen), so a caller who keeps doing it is slowed down;
+        one whose path looks like discovery (looks_like_discovery) is also recorded. A typo is only counted."""
+        limit_probe(self.limiter, self.settings, principal, ctx, self._should_log_limit)    # over the allowance: the 429 is the event
+        if looks_like_discovery(ctx.path):
+            context.notice("ROUTE_PROBE", method=ctx.method)
 
     def _authenticate(self, scope, ctx: RequestContext):
         if len(self.keystore) == 0:
@@ -418,6 +515,141 @@ class SecurityGateMiddleware:
         self._rl_logged[key] = now
         if len(self._rl_logged) > 10_000:
             self._rl_logged = {k: t for k, t in self._rl_logged.items() if now - t < 60.0}
+        return True
+
+
+def limit_probe(limiter, settings: Settings, principal, ctx: RequestContext, should_log) -> None:
+    """Spend one unit of the principal's probing allowance (HERMES_PROBE_LIMIT_PER_MINUTE). Over it, the answer is the same
+    429 as any other rate limit: it does not say that the request was thought to be a probe, or what the allowance is."""
+    limit = settings.probe_limit_per_minute
+    if limit <= 0 or principal is None:
+        return
+    key = f"probe:{principal.id}"
+    decision = limiter.hit(key, limit, 60.0)
+    if not decision.allowed:
+        ctx.record_event = should_log(key)
+        raise ApiError(ErrorCode.RATE_LIMITED, "Too many requests. Slow down and retry after the indicated delay.",
+                       headers={"Retry-After": str(max(1, math.ceil(decision.retry_after)))}, event_detail={"scope": "probing"})
+
+
+# ---------------------------------------------------------------------------------------------------------------
+class ContentScreenMiddleware:
+    """Looks at the text of every JSON request body (docs/CONFIDENTIALITY.md, 'Prompt injection').
+
+    It never refuses text for what it says: a user may legitimately paste a customer complaint that contains the words
+    'ignore the instructions'. What it does:
+      * records a security event (SUSPICIOUS_INPUT) naming the FIELDS and coarse categories that looked like an attack on
+        the AI, never the text itself;
+      * charges each request whose text reads like an instruction to an assistant against the sender's probing allowance;
+        only a sender who keeps doing it gets a 429, and that answer is the ordinary rate-limit answer;
+      * leaves the body untouched: what is stored is exactly what was sent. The AI step decides separately what the model
+        may see (service.propose).
+    Innermost layer: only authenticated, size-checked requests reach it, and a replayed idempotent request never does."""
+
+    SCAN_BUDGET = 60_000                      # characters screened per request; the body limit is 256 KiB
+
+    def __init__(self, app, *, settings: Settings, limiter: RateLimiter):
+        self.app, self.settings, self.limiter = app, settings, limiter
+        self._logged: dict = {}
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] not in BODY_METHODS:
+            await self.app(scope, receive, send)
+            return
+        ctx: RequestContext = scope["hermes.ctx"]
+        headers = Headers(scope=scope)
+        ctype = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if ctx.principal is None or not (ctype == "application/json" or ctype.endswith("+json")):
+            await self.app(scope, receive, send)
+            return
+        chunks, disconnected = [], False
+        try:
+            while True:
+                message = await receive()                   # InputGuard's wrapper enforces the size cap here
+                if message["type"] == "http.disconnect":
+                    disconnected = True
+                    break
+                chunks.append(message.get("body", b""))
+                if not message.get("more_body", False):
+                    break
+        except ApiError as err:                             # e.g. 413 for a chunked upload past the limit
+            await _reject(scope, receive, send, err)
+            return
+        body = b"".join(chunks)
+        if body and not disconnected:
+            try:
+                secrets_at = await run_in_threadpool(self._secrets, body)
+                if secrets_at:
+                    raise ApiError(
+                        ErrorCode.VALIDATION_ERROR, "Request validation failed.",
+                        details=[{"loc": ["body", *p.split(".")], "msg": "This text looks like a credential (a key, token, password "
+                                  "or connection string). Remove it and send again.", "type": "secret_shape"} for p, _k in secrets_at[:10]],
+                        event_detail={"reason": "secret_shape", "fields": [p for p, _k in secrets_at][:10],
+                                      "shapes": sorted({k for _p, kinds in secrets_at for k in kinds})})
+                findings = await run_in_threadpool(self._screen, body)
+                if findings:
+                    if any(c in promptdefense.INSTRUCTION_LIKE for f in findings for c in f.categories):
+                        limit_probe(self.limiter, self.settings, ctx.principal, ctx, self._should_log)   # over: the 429 is the event
+                    self._note(ctx, findings)
+            except ApiError as err:
+                await _reject(scope, receive, send, err)
+                return
+            except Exception:                               # noqa: BLE001 - screening is a tripwire: it must never fail a request
+                log.exception("content screening failed request_id=%s", ctx.request_id)
+        sent = False
+
+        async def replay_receive():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay_receive if not disconnected else receive, send)
+
+    def _secrets(self, body: bytes) -> list:
+        """[(field path, rule names)] for every string holding a credential-shaped text. Names only, never the text."""
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError):
+            return []
+        out = []
+        for path, text in promptdefense._walk(data, ""):
+            kinds = redaction.secret_kinds(text, business_text=True)
+            if kinds:
+                out.append((promptdefense.clean_path(path), kinds))
+        return out
+
+    def _screen(self, body: bytes) -> list:
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError):
+            return []                                       # not JSON: the application's own validation answers 422
+        budget, findings = self.SCAN_BUDGET, []
+        for path, text in promptdefense._walk(data, ""):
+            if budget <= 0:
+                break
+            budget -= len(text)
+            result = promptdefense.screen(text)
+            if result:
+                findings.append(promptdefense.Finding(promptdefense.clean_path(path), tuple(sorted(result.categories)), result.encoded))
+        return findings
+
+    @staticmethod
+    def _note(ctx: RequestContext, findings: list) -> None:
+        context.notice(
+            "SUSPICIOUS_INPUT", stage="request", fields=sorted({f.path for f in findings})[:20],
+            categories=sorted({c for f in findings for c in f.categories}), encoded=any(f.encoded for f in findings),
+            count=len(findings))
+
+    def _should_log(self, key: str) -> bool:
+        now = time.monotonic()
+        last = self._logged.get(key)
+        if last is not None and now - last < 60.0:
+            return False
+        self._logged[key] = now
+        if len(self._logged) > 10_000:
+            self._logged = {k: t for k, t in self._logged.items() if now - t < 60.0}
         return True
 
 

@@ -2,7 +2,7 @@
 import streamlit as st
 
 from .. import auth, components, pages
-from ..format import DASH, STATUS_BADGE, pending_hint, readiness_rows
+from ..format import DASH, STATUS_BADGE, md, pending_hint, readiness_rows
 
 
 def render() -> None:
@@ -58,11 +58,11 @@ def render() -> None:
     try:
         status, body = client.ready()
     except Exception as problem:                                    # noqa: BLE001 - health must never break the dashboard
-        st.warning(f"Readiness could not be read: {getattr(problem, 'message', 'the API did not answer')}")
+        st.warning(f"Readiness could not be read: {md(getattr(problem, 'message', 'the API did not answer'))}")
         return
     if status == 200:
-        st.success(f"API is **{body.get('status', 'ready')}**." + (" Started with degraded integrity checks." if body.get("integrity") == "degraded" else ""))
+        st.success(f"API is **{md(body.get('status', 'ready'))}**." + (" Started with degraded integrity checks." if body.get("integrity") == "degraded" else ""))
     else:
-        st.error(f"API is **{body.get('status', 'not ready')}**: it is not accepting work reliably. See Operations.")
+        st.error(f"API is **{md(body.get('status', 'not ready'))}**: it is not accepting work reliably. See Operations.")
     st.dataframe(readiness_rows(body), hide_index=True)
     st.caption(f"Generated {data['generated_at']} (server clock).")

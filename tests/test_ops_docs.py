@@ -59,6 +59,7 @@ DEFAULT_ATTRS = {
     "HERMES_ENV": "env", "HERMES_AUTH_MODE": "auth_mode", "HERMES_RATE_LIMIT_PER_MINUTE": "rate_limit_per_minute",
     "HERMES_RATE_LIMIT_WRITES_PER_MINUTE": "rate_limit_writes_per_minute",
     "HERMES_AUTH_FAIL_LIMIT_PER_MINUTE": "auth_fail_limit_per_minute", "HERMES_MAX_BODY_BYTES": "max_body_bytes",
+    "HERMES_PROBE_LIMIT_PER_MINUTE": "probe_limit_per_minute",
     "HERMES_REQUIRE_IDEMPOTENCY_KEY": "require_idempotency_key", "HERMES_IDEMPOTENCY_TTL_SECONDS": "idempotency_ttl_seconds",
     "HERMES_IDEMPOTENCY_LOCK_SECONDS": "idempotency_lock_seconds", "HERMES_DB_PATH": "db_path",
     "HERMES_LOG_FORMAT": "log_format", "HERMES_LOG_LEVEL": "log_level", "HERMES_STARTUP_CHECKS": "startup_checks",
@@ -201,7 +202,7 @@ def anchors(path: Path) -> set:
 
 
 @pytest.mark.parametrize("doc", ["README.md", "docs/OPERATIONS.md", "docs/RUNBOOK.md", "docs/INCIDENT_RESPONSE.md", "docs/SECURITY.md",
-                                 "docs/ARCHITECTURE.md", "docs/PRD.md", "docs/API_ERRORS.md", "docs/DEPLOYMENT.md", "docs/CONSOLE.md"])
+                                 "docs/ARCHITECTURE.md", "docs/PRD.md", "docs/API_ERRORS.md", "docs/DEPLOYMENT.md", "docs/CONSOLE.md", "docs/CONFIDENTIALITY.md"])
 def test_every_relative_link_and_anchor_in_the_docs_resolves(doc):
     path = ROOT / doc
     text = re.sub(r"```.*?```", "", path.read_text(encoding="utf-8"), flags=re.S)

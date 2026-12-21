@@ -129,6 +129,7 @@ RULES = [
     ("unlimited reads", _set(HERMES_RATE_LIMIT_PER_MINUTE="0"), ERROR, "HERMES_RATE_LIMIT_PER_MINUTE"),
     ("unlimited writes", _set(HERMES_RATE_LIMIT_WRITES_PER_MINUTE="0"), ERROR, "HERMES_RATE_LIMIT_WRITES_PER_MINUTE"),
     ("no login throttle", _set(HERMES_AUTH_FAIL_LIMIT_PER_MINUTE="0"), ERROR, "HERMES_AUTH_FAIL_LIMIT_PER_MINUTE"),
+    ("no probing throttle", _set(HERMES_PROBE_LIMIT_PER_MINUTE="0"), ERROR, "HERMES_PROBE_LIMIT_PER_MINUTE"),
     ("idempotency key optional", _set(HERMES_REQUIRE_IDEMPOTENCY_KEY="false"), ERROR, "HERMES_REQUIRE_IDEMPOTENCY_KEY"),
     ("debug logging", _set(HERMES_LOG_LEVEL="DEBUG"), ERROR, "HERMES_LOG_LEVEL"),
     ("text logs", _set(HERMES_LOG_FORMAT="text"), WARNING, "HERMES_LOG_FORMAT"),

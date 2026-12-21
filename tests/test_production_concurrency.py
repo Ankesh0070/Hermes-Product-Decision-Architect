@@ -33,7 +33,7 @@ class Live:
         settings = dict(env="test", auth_mode="enforced", api_keys_json=json.dumps(entries),
                         db_path=str(tmp_path / "hermes.db"), ops_db_path=str(tmp_path / "ops.db"),
                         backup_dir=str(tmp_path / "backups"), rate_limit_per_minute=0,
-                        rate_limit_writes_per_minute=0, auth_fail_limit_per_minute=0)
+                        rate_limit_writes_per_minute=0, auth_fail_limit_per_minute=0, probe_limit_per_minute=0)
         settings.update(settings_over)
         self.settings = Settings(**settings)
         self.db_path = settings["db_path"]

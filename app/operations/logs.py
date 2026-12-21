@@ -24,20 +24,12 @@ import traceback
 from datetime import datetime, timezone
 from typing import Callable, Iterable, Optional
 
-from ..hardening import context
+from ..hardening import context, redaction
 
 LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 FORMATS = ("json", "text")
 ROOT_LOGGER = "hermes"
 
-_REDACTIONS = (
-    (re.compile(r"hpk_[A-Za-z0-9_\-]{8,}", re.IGNORECASE), "hpk_[REDACTED]"),       # case-insensitive: a value may have been upper-cased
-    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=\-]{8,}"), r"\1[REDACTED]"),
-    (re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}", re.IGNORECASE), "sk-ant-[REDACTED]"),
-    (re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key|authorization)\b(\s*=\s*)[^\s&,;\"']{3,}"), r"\1\2[REDACTED]"),
-    # JSON-shaped text; the optional backslashes are there because this runs on a line that is already JSON-escaped
-    (re.compile(r"(?i)(\\?\"(?:password|passwd|secret|token|api[_-]?key|authorization)\\?\"\s*:\s*\\?\")[^\"\\]+(\\?\")"), r"\1[REDACTED]\2"),
-)
 _SENSITIVE_NAME = re.compile(r"(?i)(^|[_\-.])(password|passwd|secret|token|authorization|cookie|credentials?|api[_-]?key|private[_-]?key)s?($|[_\-.])")
 _NOT_SECRET_NAMES = frozenset({"api_keys_file"})          # a path, logged in the effective configuration on purpose
 _MAX_STACK = 8000
@@ -46,9 +38,9 @@ _RESERVED = ("ts", "level", "logger", "message")
 
 
 def redact(text: str) -> str:
-    for pattern, replacement in _REDACTIONS:
-        text = pattern.sub(replacement, text)
-    return text
+    """Every tier-1 rule (hardening/redaction.py), the loose ones included: a log line is read by operators, not shown to
+    callers, so a false positive costs a word and a miss costs a key."""
+    return redaction.redact_secrets(text)
 
 
 def scrub_fields(value, name: Optional[str] = None, depth: int = 0):

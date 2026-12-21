@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
+from . import redaction
+
 log = logging.getLogger("hermes.security")
 
 SCHEMA = """
@@ -104,8 +106,8 @@ class OpsStore:
                     """INSERT INTO security_events(created_at, request_id, event_type, error_code, status, method,
                        route, path, principal_id, role, client_ip, detail_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (datetime.now(timezone.utc).isoformat(timespec="seconds"), request_id, event_type, error_code,
-                     status, method, route, path[:200], principal_id, role, client_ip,
-                     json.dumps(detail or {}, sort_keys=True, default=str)))
+                     status, method, route, redaction.redact_secrets(path[:200]), principal_id, role, client_ip,
+                     json.dumps(redaction.redact_obj(detail or {}), sort_keys=True, default=str)))
         except sqlite3.Error:
             log.exception("could not record security event request_id=%s type=%s", request_id, event_type)
 

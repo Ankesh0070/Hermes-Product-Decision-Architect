@@ -39,7 +39,8 @@ KNOWN_VARIABLES = frozenset({
     "HERMES_ENABLE_DOCS", "HERMES_OPS_DB_PATH", "HERMES_DB_PATH", "HERMES_LOG_FORMAT", "HERMES_LOG_LEVEL",
     "HERMES_STARTUP_CHECKS", "HERMES_AUTO_MIGRATE", "HERMES_SHUTDOWN_GRACE_SECONDS", "HERMES_BACKUP_DIR",
     "HERMES_DB_BUSY_TIMEOUT_MS", "HERMES_TRUSTED_PROXIES", "HERMES_REQUIRE_HTTPS", "HERMES_HSTS_SECONDS",
-    "HERMES_CORS_ALLOWED_ORIGINS", "HERMES_AI_TIMEOUT_SECONDS", "HERMES_AI_MAX_RETRIES",
+    "HERMES_CORS_ALLOWED_ORIGINS", "HERMES_AI_TIMEOUT_SECONDS", "HERMES_AI_MAX_RETRIES", "HERMES_PROBE_LIMIT_PER_MINUTE",
+    "HERMES_PROMPT_FILE",
     # not part of Settings: the application and the operator console read these themselves
     "HERMES_MODEL", "HERMES_MIN_N", "HERMES_API_URL", "HERMES_API_KEY", "HERMES_UI_ALLOW_ENV_KEY",
     "HERMES_UI_SESSION_IDLE_MINUTES", "HERMES_UI_SESSION_MAX_HOURS",
@@ -157,7 +158,8 @@ def assess(settings: Settings, environ: Optional[Mapping[str, str]] = None, *, f
         error("HERMES_ENABLE_DOCS", "would publish the API schema to anyone who can reach the server; keep it off")
     for variable, value in (("HERMES_RATE_LIMIT_PER_MINUTE", settings.rate_limit_per_minute),
                             ("HERMES_RATE_LIMIT_WRITES_PER_MINUTE", settings.rate_limit_writes_per_minute),
-                            ("HERMES_AUTH_FAIL_LIMIT_PER_MINUTE", settings.auth_fail_limit_per_minute)):
+                            ("HERMES_AUTH_FAIL_LIMIT_PER_MINUTE", settings.auth_fail_limit_per_minute),
+                            ("HERMES_PROBE_LIMIT_PER_MINUTE", settings.probe_limit_per_minute)):
         if value <= 0:
             error(variable, "is 0, which means unlimited. Set a real limit (a large number if you truly want it "
                   "loose); an unlimited limit is not a decision, it is an absence of one")
