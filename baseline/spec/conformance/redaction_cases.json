@@ -594,12 +594,12 @@
   {
    "name": "secret_uppercase_prefix",
    "profile": "default",
-   "input": "SK-ANT-ABCDEFGH12345678",
+   "input": "{{fake:uppercase_prefix}}",
    "redact_secrets": {
     "full": "sk-ant-[REDACTED]",
     "business": "sk-ant-[REDACTED]"
    },
-   "redact_internal": "SK-ANT-ABCDEFGH12345678",
+   "redact_internal": "{{fake:uppercase_prefix}}",
    "secret_kinds": {
     "full": [
      "anthropic_key"

@@ -201,6 +201,11 @@
      28
     ]
    }
+  ],
+  "uppercase_prefix": [
+   "SK-",
+   "ANT-",
+   "ABCDEFGH12345678"
   ]
  }
 }

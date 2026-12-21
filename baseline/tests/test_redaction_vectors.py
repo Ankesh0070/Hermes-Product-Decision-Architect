@@ -1,6 +1,9 @@
 """The golden record of the redaction rules (spec/conformance/redaction_cases.json), made from the rules BEFORE they were moved to
 data. Every field of every case must be reproduced; so must every other runtime's."""
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -58,3 +61,11 @@ def test_recipes_are_restricted_to_fragments_and_repeats():
             build(bad)
     with pytest.raises(KeyError):
         expand("{{fake:no_such}}", FAKES)
+
+
+def test_the_whole_folder_passes_the_package_own_secret_check():
+    """CI runs `secbase check` over this folder: a spec file with a whole key-shaped string in it fails there."""
+    root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, PYTHONPATH=str(root / "src"))
+    result = subprocess.run([sys.executable, "-m", "secbase", "check", str(root), "--strict"], capture_output=True, text=True, env=env)
+    assert result.returncode == 0, result.stdout + result.stderr
