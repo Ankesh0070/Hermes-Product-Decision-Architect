@@ -40,6 +40,9 @@ class RequestContext:
     event_detail: dict = field(default_factory=dict)
     record_event: bool = True              # a layer sets False to suppress a duplicate/noisy event
     idempotent_replay: bool = False
+    # Things worth a security event that did not make the request fail (text that looked like an attack on the AI, a model
+    # answer that was held back). Each is (event_type, detail); the request-context layer writes them when the request ends.
+    notices: list = field(default_factory=list)
 
 
 _current: contextvars.ContextVar = contextvars.ContextVar("hermes_request_context", default=None)
@@ -52,6 +55,17 @@ def current() -> Optional[RequestContext]:
 def current_request_id() -> Optional[str]:
     ctx = _current.get()
     return ctx.request_id if ctx else None
+
+
+MAX_NOTICES = 20                              # one request cannot write an unbounded number of events
+
+
+def notice(event_type: str, **detail) -> None:
+    """Record a security observation against the request being served (a no-op outside a request: a CLI run, a test that
+    calls the service directly). `detail` must hold only coarse facts (field names, categories, counts), never user text."""
+    ctx = _current.get()
+    if ctx is not None and len(ctx.notices) < MAX_NOTICES:
+        ctx.notices.append((event_type, detail))
 
 
 def activate(ctx: RequestContext):

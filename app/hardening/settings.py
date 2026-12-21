@@ -13,6 +13,7 @@ from typing import Mapping, Optional, Tuple
 from urllib.parse import urlsplit
 
 from .. import config  # noqa: F401  (importing it loads .env into os.environ)
+from . import redaction
 from .limits import MAX_BODY_BYTES
 
 ENVS = ("production", "development", "test")
@@ -30,12 +31,15 @@ class ConfigError(Exception):
 
 
 # Case-insensitive on purpose: some settings are upper-cased before they are judged (HERMES_LOG_LEVEL), and an upper-cased key is still a key.
-_SECRET_SHAPES = re.compile(r"hpk_[A-Za-z0-9_\-]{4,}|sk-ant-[A-Za-z0-9_\-]{4,}|bearer\s+\S+", re.IGNORECASE)
+# The shapes are the ones every other channel uses (hardening/redaction.py), plus anything after a bare "bearer": a value that
+# is being quoted back in an error is judged more strictly than one in a log, because a person will paste the error into a ticket.
+_BARE_BEARER = re.compile(r"bearer\s+\S+", re.IGNORECASE)
 
 
 def _shown(value, limit: int = 40) -> str:
     """A value as it may appear in an error message: secret-shaped text removed, long text cut."""
-    text = _SECRET_SHAPES.sub("[REDACTED]", str(value))
+    text = _BARE_BEARER.sub("Bearer [REDACTED]", redaction.redact_secrets(str(value)))
+    text = re.sub(r"(?i)(hpk_|sk-ant-)\S{1,}", r"\1[REDACTED]", text)       # a short or malformed key is still shown as a key
     return repr(text if len(text) <= limit else text[:limit] + "...")
 
 
@@ -102,6 +106,7 @@ class Settings:
     rate_limit_per_minute: int = 120          # reads, per principal; 0 = unlimited
     rate_limit_writes_per_minute: int = 30    # POSTs, per principal; 0 = unlimited
     auth_fail_limit_per_minute: int = 10      # failed logins per client IP before 401 turns into 429; 0 = off
+    probe_limit_per_minute: int = 8           # per principal: requests with attack-shaped text, or to paths that are not routes; 0 = off
     max_body_bytes: int = MAX_BODY_BYTES
     require_idempotency_key: bool = False     # True: every POST must carry Idempotency-Key
     idempotency_ttl_seconds: int = 24 * 3600
@@ -124,6 +129,7 @@ class Settings:
     cors_allowed_origins: Tuple[str, ...] = ()  # exact browser origins allowed to call the API; none = no CORS at all
     ai_timeout_seconds: int = 60              # the whole Claude call, per attempt
     ai_max_retries: int = 2                   # automatic retries of a failed Claude call (connection, 429, 5xx)
+    prompt_file: Optional[str] = None         # a deployment's own system prompt, kept outside the repository (docs/CONFIDENTIALITY.md)
 
     @property
     def docs_enabled(self) -> bool:
@@ -140,6 +146,7 @@ class Settings:
             rate_limit_per_minute=_int(env, "HERMES_RATE_LIMIT_PER_MINUTE", 120),
             rate_limit_writes_per_minute=_int(env, "HERMES_RATE_LIMIT_WRITES_PER_MINUTE", 30),
             auth_fail_limit_per_minute=_int(env, "HERMES_AUTH_FAIL_LIMIT_PER_MINUTE", 10),
+            probe_limit_per_minute=_int(env, "HERMES_PROBE_LIMIT_PER_MINUTE", 8),
             max_body_bytes=_int(env, "HERMES_MAX_BODY_BYTES", MAX_BODY_BYTES),
             require_idempotency_key=bool(_bool(env, "HERMES_REQUIRE_IDEMPOTENCY_KEY")),
             idempotency_ttl_seconds=_int(env, "HERMES_IDEMPOTENCY_TTL_SECONDS", 24 * 3600),
@@ -161,6 +168,7 @@ class Settings:
                                                      for o in _split(env, "HERMES_CORS_ALLOWED_ORIGINS"))),
             ai_timeout_seconds=_int(env, "HERMES_AI_TIMEOUT_SECONDS", 60),
             ai_max_retries=_int(env, "HERMES_AI_MAX_RETRIES", 2),
+            prompt_file=(env.get("HERMES_PROMPT_FILE") or "").strip() or None,
         )
 
     def validate(self) -> "Settings":

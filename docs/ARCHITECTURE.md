@@ -228,3 +228,31 @@ Design decisions worth knowing:
   the protections that keep them intact are still there, so start-up, `check`, backup verification and the restore drill all look.
 * **No fake integrations.** There is no SSO, no secret manager, no proxy included; the deployment guide says what Hermes assumes
   and the known-limitations lists say what is missing.
+
+## Confidentiality layer (black-box security)
+
+Nothing in the decision engine changed. This layer decides what may be seen, and treats every text written by a person as data. It
+adds stages around the existing flow; full design, guarantees and limits: [CONFIDENTIALITY.md](CONFIDENTIALITY.md).
+
+```
+ request  : ... -> SecurityGate (route policy, also for a route it cannot name; probe check for unknown paths)
+              -> InputGuard -> Idempotency -> ContentScreen (refuse credentials; flag instruction-like text; never reads the model)
+ propose  : service.propose -> _defend_input (redact secrets, withhold instruction-like text, strip hidden characters)
+              -> agent (fixed prompt + untrusted-data envelope; toolguard allow-list; no tools) -> provider
+              -> outputguard.inspect (withhold leaks, clean markup) -> guardrails (existing) -> a PENDING proposal
+ response : RequestContext egress filter (secret shapes replaced in every JSON answer)
+```
+
+| Module | Responsibility |
+|---|---|
+| `app/hardening/redaction.py` | One set of secret and internal-detail patterns, used for logs, events, model input and output, and responses. |
+| `app/hardening/promptdefense.py` | Normalisation, decoding, multilingual detection, quarantine of instruction-like text in the model's context. |
+| `app/hardening/outputguard.py` | The model's answer: leak detection against the protected prompt, markup cleaning, size limits. |
+| `app/hardening/toolguard.py` | The closed list of arguments a provider request may carry; the (empty) tool allow-list. |
+| `app/hardening/middleware.py` | `ContentScreenMiddleware`, the probe check, the egress filter, `UNLISTED_ROUTE` fail-closed. |
+| `app/agent.py` | The untrusted-data envelope, `HERMES_PROMPT_FILE`, the one place a model is called. |
+
+Decisions: **flag, do not reject** business text at the door (a detector that blocks teaches people to work around it, and the
+model never sees flagged text anyway); **one generic refusal** whichever internal check fired; **the model's answer is
+never trusted**, so it is checked like any other input; and **authority never comes from text**: only a role plus an exact
+confirmation phrase changes a decision.

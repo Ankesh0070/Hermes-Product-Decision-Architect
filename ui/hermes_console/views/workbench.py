@@ -5,13 +5,13 @@ Decision history moved to the Version timeline page; the review queue is the pre
 import streamlit as st
 
 from .. import auth, components, pages, renderers
-from ..format import VERDICTS, approval_phrase, denied_text
+from ..format import VERDICTS, approval_phrase, denied_text, md
 
 
 def _who(identity, key: str):
     """The name a decision is recorded under: the signed-in person's own, or typed in when the API runs without auth."""
     if identity.actor:
-        st.caption(f"Recorded as **{identity.actor}**.")
+        st.caption(f"Recorded as **{md(identity.actor)}**.")
         return identity.actor
     if identity.auth_disabled:
         return st.text_input("Your name", key=key, max_chars=120).strip() or None

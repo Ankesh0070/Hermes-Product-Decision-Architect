@@ -4,8 +4,8 @@ import streamlit as st
 
 from .. import auth, components, pages
 from ..client import ApiProblem
-from ..format import (DASH, SECURITY_EVENT_TYPES, backup_health, code, duration_text, fmt_time, pct, readiness_rows, security_rows,
-                      summarize_metrics)
+from ..format import (DASH, SECURITY_EVENT_TYPES, backup_health, code, duration_text, fmt_time, md, pct, readiness_rows,
+                      security_rows, summarize_metrics)
 
 TONE_BOX = {"success": st.success, "warning": st.warning, "error": st.error}
 
@@ -41,7 +41,7 @@ def _health(client) -> None:
     if status == 200:
         st.success("Ready: the API can take work." + (" It started with degraded integrity checks." if ready.get("integrity") == "degraded" else ""))
     else:
-        st.error(f"Not ready ({ready.get('status', 'unknown')}). The failing checks are marked below. See docs/RUNBOOK.md.")
+        st.error(f"Not ready ({md(ready.get('status', 'unknown'))}). The failing checks are marked below. See docs/RUNBOOK.md.")
     st.dataframe(readiness_rows(ready), hide_index=True)
 
 

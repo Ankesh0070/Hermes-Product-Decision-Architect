@@ -33,7 +33,7 @@ class Env:
         entries = [{"id": f"{role}-1", "actor": ACTORS[role], "role": role, "sha256": hash_key(key)}
                    for role, key in self.keys.items()] + list(extra_keys)
         settings = dict(env="test", auth_mode="enforced", api_keys_json=json.dumps(entries), ops_db_path=":memory:",
-                        rate_limit_per_minute=0, rate_limit_writes_per_minute=0, auth_fail_limit_per_minute=0)
+                        rate_limit_per_minute=0, rate_limit_writes_per_minute=0, auth_fail_limit_per_minute=0, probe_limit_per_minute=0)
         settings.update(overrides)
         self.settings = Settings(**settings)
         self.app = create_app(self.settings, rate_limiter=rate_limiter)

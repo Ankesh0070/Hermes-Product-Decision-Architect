@@ -6,6 +6,8 @@ What it checks
   1. tracked file NAMES: .env files, *.db / *.sqlite*, private keys and certificates, key stores, secrets/ folders
   2. tracked file CONTENT: API-key and token shapes (Anthropic, Hermes, GitHub, AWS, Slack, private-key blocks)
   3. .gitignore actually ignores the dangerous names (and does not ignore .env.example)
+  4. no source maps or minified bundles are tracked, and no file points at one (a source map hands anyone the original
+     source of whatever front end it belongs to; Hermes ships no browser code, so none is expected)
 
 It never prints a matched value, only the rule and file:line, so a CI log cannot leak what it found.
 Used by tests/test_repo_hygiene.py, by CI, and as an optional pre-commit hook (scripts/git-hooks/pre-commit).
@@ -28,6 +30,9 @@ SECRET_PATTERNS = {
     "Slack token": re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
     "key assigned in a config line": re.compile(r"\b(?:ANTHROPIC_API_KEY|HERMES_API_KEYS?)\s*=\s*[^\s#\"'<$]{12,}"),
 }
+
+BUNDLE_NAMES = ("*.map", "*.js.map", "*.css.map", "*.min.js", "*.min.css", "*.bundle.js", "*.chunk.js")
+SOURCE_MAP_REFERENCE = re.compile(r"(?:/[/*]|/\*)[#@]\s*sourceMappingURL\s*=")
 
 FORBIDDEN_NAMES = ("*.db", "*.db-wal", "*.db-shm", "*.db-journal", "*.sqlite", "*.sqlite3", "*.pem", "*.key",
                    "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "id_ecdsa*", "keys.json", "*api_keys*.json",
@@ -53,6 +58,9 @@ def forbidden_path(path: str):
     for pattern in FORBIDDEN_NAMES:
         if fnmatch.fnmatch(name, pattern):
             return f"forbidden file type ({pattern})"
+    for pattern in BUNDLE_NAMES:
+        if fnmatch.fnmatch(name, pattern):
+            return f"source map or minified bundle ({pattern})"
     return None
 
 
@@ -96,8 +104,12 @@ def check(root: Path) -> list:
             continue
         if b"\0" in data:
             continue
-        for rule, number in find_secrets(data.decode("utf-8", "replace")):
+        text = data.decode("utf-8", "replace")
+        for rule, number in find_secrets(text):
             problems.append(f"{rel}:{number}: looks like a {rule}; remove it and rotate the credential")
+        for number, line in enumerate(text.splitlines(), 1):
+            if SOURCE_MAP_REFERENCE.search(line) and not rel.startswith(("tests/", "scripts/")):
+                problems.append(f"{rel}:{number}: points at a source map; build without source maps")
     for name in MUST_BE_IGNORED:
         if _git(root, "check-ignore", "-q", "--no-index", name).returncode != 0:
             problems.append(f".gitignore does not ignore {name}")

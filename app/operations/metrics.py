@@ -219,7 +219,7 @@ def method_label(method: str) -> str:
 
 
 def rate_limit_scope(event_detail: dict) -> str:
-    """Which limit refused the request: failed logins per IP, or the per-key read / write bucket."""
-    if event_detail.get("scope") == "auth_failures":
-        return "auth_failures"
+    """Which limit refused the request: failed logins per IP, repeated probing, or the per-key read / write bucket."""
+    if event_detail.get("scope") in ("auth_failures", "probing"):
+        return event_detail["scope"]
     return event_detail.get("bucket") if event_detail.get("bucket") in ("read", "write") else "other"

@@ -24,6 +24,8 @@ unsafe value stops the start with a message naming the variable; nothing is sile
 | `HERMES_RATE_LIMIT_PER_MINUTE` | `120` | Reads per key per minute; `0` = unlimited. |
 | `HERMES_RATE_LIMIT_WRITES_PER_MINUTE` | `30` | `POST`s per key per minute; `0` = unlimited. |
 | `HERMES_AUTH_FAIL_LIMIT_PER_MINUTE` | `10` | Failed logins per client address per minute; `0` = off. |
+| `HERMES_PROBE_LIMIT_PER_MINUTE` | `8` | Per key per minute: how many requests that look like probing (text that tries to override or extract instructions, or a request for a path that is not a route) are answered before the key is slowed with the ordinary `429 RATE_LIMITED`; `0` = off (probing is still recorded). See CONFIDENTIALITY.md. |
+| `HERMES_PROMPT_FILE` | unset | Path to a UTF-8 text file holding the deployment's own system prompt (200 to 20,000 bytes), kept outside the repository. Unset = the prompt shipped in `app/agent.py`. The file is checked at start-up and never echoed. See CONFIDENTIALITY.md. |
 | `HERMES_MAX_BODY_BYTES` | `262144` | Largest request body. Minimum 1024. |
 | `HERMES_REQUIRE_IDEMPOTENCY_KEY` | `false` | `true` makes `Idempotency-Key` mandatory on every `POST`. |
 | `HERMES_IDEMPOTENCY_TTL_SECONDS` | `86400` | How long an answer is kept for replay. |
@@ -101,6 +103,7 @@ reported by counts and key ids only.
 | error | `HERMES_RATE_LIMIT_PER_MINUTE` | Must not be `0` (unlimited). |
 | error | `HERMES_RATE_LIMIT_WRITES_PER_MINUTE` | Must not be `0`. |
 | error | `HERMES_AUTH_FAIL_LIMIT_PER_MINUTE` | Must not be `0`: that switches off the failed-login throttle. |
+| error | `HERMES_PROBE_LIMIT_PER_MINUTE` | Must not be `0`: that switches off the throttle on repeated extraction, injection and endpoint-discovery attempts. |
 | error | `HERMES_REQUIRE_IDEMPOTENCY_KEY` | Must be on, or a client retrying a timed-out `POST` could record an approval twice. |
 | error | `HERMES_LOG_LEVEL` | Must not be `DEBUG` (libraries log request detail at that level). |
 | error | `HERMES_AUTH_MODE` | Must be `enforced`. (Refused even earlier, while the settings are read.) |
@@ -265,7 +268,7 @@ times and the verification result recorded when each backup was taken; neither e
 | `hermes_http_requests_in_flight` | gauge | | Requests being served now. |
 | `hermes_decisions_total` | counter | `kind`, `outcome` | `kind` = `draft`/`review`/`proposal`; `outcome` = `approved`, `rejected`, or `refused` by a business rule (**approval/rejection counts**). A replay is not counted twice. |
 | `hermes_evidence_validation_total` | counter | `source`, `status` | `source` = `draft_evidence`/`review`; `status` = `VALID`/`WARNING`/`BLOCKED` (**validation status counts**). |
-| `hermes_rate_limit_events_total` | counter | `scope` | Every request a rate limit refused (**rate-limit events**), even those the security-event table deduplicates. |
+| `hermes_rate_limit_events_total` | counter | `scope` | Every request a rate limit refused (**rate-limit events**), even those the security-event table deduplicates. `scope` is `read`, `write`, `auth_failures` (failed logins) or `probing` (repeated extraction, injection or endpoint-discovery attempts). |
 | `hermes_security_events_total` | counter | `event_type` | Denied, invalid or failed requests, by type. |
 | `hermes_idempotent_replays_total` | counter | | Requests answered from the idempotency store. |
 | `hermes_process_uptime_seconds` | gauge | | Seconds since this process started. |
@@ -448,6 +451,8 @@ will kill the process in the middle of the wait. The same sequence runs on Windo
 
 ## 10. Known limitations
 
+* **The probing allowance is per process,** like the other limits and the metrics. See [CONFIDENTIALITY.md section 10](CONFIDENTIALITY.md#10-what-is-guaranteed-and-what-is-not)
+  for what the confidentiality layer does and does not promise.
 * **Metrics are per process and reset on restart.** No multi-process aggregation; Hermes must run as one process anyway.
 * **No dedicated monitoring role.** A Prometheus key must be an `auditor` key, which can also read the audit log.
 * **One worker, one shared decision connection: there is no connection pool.** SQLite allows one writer, and Hermes keeps one

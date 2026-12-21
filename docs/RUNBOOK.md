@@ -194,6 +194,9 @@ Keys are read at start-up; there is no hot reload.
 * **The operator console** has no key of its own: each person signs in with their own key, so a revoked key stops working
   at the next click (the API answers `401` and the console signs that person out).
 * **A leaked key:** revoke it first, then investigate (INCIDENT_RESPONSE.md section 4).
+* **The deployment prompt** (`HERMES_PROMPT_FILE`, [CONFIDENTIALITY.md](CONFIDENTIALITY.md)) is a file read at start-up: edit it, run
+  `python -m app.operations check-config`, restart (drain first: section 9). Rotate it like a credential if it is thought to have leaked
+  (INCIDENT_RESPONSE.md section 13).
 
 ## 9. Planned restart
 

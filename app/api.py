@@ -11,7 +11,7 @@ from . import audit
 from . import review as orchestrator
 from . import decision_engine as engine
 from . import evidence_validation as evval
-from .agent import ProposerUnavailable, make_claude_proposer
+from .agent import ProposerUnavailable, load_private_prompt, make_claude_proposer
 from .db import SCHEMA_VERSION, verify_chain
 from .hardening import context as request_context
 from .hardening import production
@@ -19,8 +19,8 @@ from .hardening.auth import KeyStore
 from .hardening.errors import EVENT_TYPES, ApiError, ErrorCode, install_handlers
 from .hardening.limits import (LEN_ACTOR, LEN_CONFIRM, LEN_DATE, LEN_LONG, LEN_NAME, LEN_SHORT, LEN_TEXT,
                                MAX_COUNT, MAX_ID, MAX_THRESHOLD, text)
-from .hardening.middleware import (CorsMiddleware, IdempotencyMiddleware, InputGuardMiddleware, RequestContextMiddleware,
-                                   SecurityGateMiddleware)
+from .hardening.middleware import (ContentScreenMiddleware, CorsMiddleware, IdempotencyMiddleware, InputGuardMiddleware,
+                                   RequestContextMiddleware, SecurityGateMiddleware)
 from .hardening.opsstore import OpsStore
 from .hardening.ratelimit import InMemoryRateLimiter, RateLimiter
 from .hardening.settings import ConfigError, Settings
@@ -71,13 +71,21 @@ def _without_database(request: Request, fn):
     return wrapped
 
 
+def _public_proposal(row: dict) -> dict:
+    """A proposal as a caller sees it. The model name is an implementation detail: it stays in the database, not in answers."""
+    return {k: v for k, v in row.items() if k != "model"}
+
+
 def get_proposer(request: Request):
     """The Claude proposer, built once per app with the configured timeout and retries. Overridable in tests via
     app.dependency_overrides."""
     state = request.app.state
     if getattr(state, "proposer", None) is None:
         settings = state.settings
-        state.proposer = make_claude_proposer(timeout_seconds=settings.ai_timeout_seconds, max_retries=settings.ai_max_retries)
+        options = {"timeout_seconds": settings.ai_timeout_seconds, "max_retries": settings.ai_max_retries}
+        if settings.prompt_file:                                     # a deployment's own prompt, kept outside the repository
+            options["system_prompt"] = load_private_prompt(settings.prompt_file)
+        state.proposer = make_claude_proposer(**options)
     return state.proposer
 
 
@@ -249,7 +257,7 @@ def analyze(evidence_id: PathId, conn=Depends(get_conn)):
 @router.post("/analyses/{analysis_id}/propose")
 def propose(analysis_id: PathId, request: Request, conn=Depends(get_conn), proposer=Depends(get_proposer)):
     try:
-        return _call(service.propose, conn, analysis_id, _without_database(request, proposer))
+        return _public_proposal(_call(service.propose, conn, analysis_id, _without_database(request, proposer)))
     except ProposerUnavailable as exc:
         # Nothing was stored (the write comes after the AI call), so a retry is safe and a key is not burned.
         log.warning("proposer unavailable reason=%s retryable=%s", exc.reason, exc.retryable)
@@ -263,7 +271,7 @@ def propose(analysis_id: PathId, request: Request, conn=Depends(get_conn), propo
 
 @router.get("/proposals/{proposal_id}")
 def get_proposal(proposal_id: PathId, conn=Depends(get_conn)):
-    return _call(service.get_proposal, conn, proposal_id)
+    return _public_proposal(_call(service.get_proposal, conn, proposal_id))
 
 
 @router.post("/proposals/{proposal_id}/approve")
@@ -619,6 +627,8 @@ def create_app(settings: Optional[Settings] = None, *, rate_limiter: Optional[Ra
             if enforce_production:
                 production.enforce(settings)
             _log_configuration(settings)
+            if settings.prompt_file:
+                load_private_prompt(settings.prompt_file)             # a wrong path stops the start, not the first proposal
             if settings.auth_mode == "enforced" and len(keystore) == 0:
                 raise ConfigError("Authentication is enforced but no API keys are configured. Create one with "
                                   "`python -m app.hardening.keytool new --id <id> --role <role>` and point "
@@ -674,11 +684,14 @@ def create_app(settings: Optional[Settings] = None, *, rate_limiter: Optional[Ra
                 out.append(r)
         return out
     app.state.leaf_routes = leaf_routes
+    app.state.all_routes = lambda: list(app.router.routes)
     # add_middleware puts the LAST one added outermost:
-    # request context wraps CORS wraps gate wraps input guard wraps idempotency.
+    # request context wraps CORS wraps gate wraps input guard wraps idempotency wraps the content screen.
+    app.add_middleware(ContentScreenMiddleware, settings=settings, limiter=limiter)
     app.add_middleware(IdempotencyMiddleware, settings=settings, ops=ops)
     app.add_middleware(InputGuardMiddleware, settings=settings)
-    app.add_middleware(SecurityGateMiddleware, settings=settings, routes=leaf_routes, keystore=keystore, limiter=limiter)
+    app.add_middleware(SecurityGateMiddleware, settings=settings, routes=leaf_routes, keystore=keystore, limiter=limiter,
+                       all_routes=app.state.all_routes)
     app.add_middleware(CorsMiddleware, settings=settings)          # inside the context (logged, request id) but before the gate
     app.add_middleware(RequestContextMiddleware, ops=ops, metrics=metrics_registry, lifecycle=lifecycle, settings=settings)
     return app

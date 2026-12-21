@@ -60,6 +60,7 @@ When in doubt, stop writing, preserve the evidence, then recover.
 | Many `401`/`AUTH_FAILED` from one `client_ip` | Credential guessing | Section 4 |
 | `403 ACTOR_MISMATCH` or `FORBIDDEN` from a valid key | Someone using a key outside its role or name | Section 4 |
 | Many `429` | A client stuck in a retry loop, or an attack | Section 4 or 8 |
+| `SUSPICIOUS_INPUT`, `ROUTE_PROBE` or `OUTPUT_FILTERED` events; `429` for one key with `scope: probing` | Someone is testing for the prompt, the rules or endpoints, or a pasted text looks like an instruction | Section 13 |
 | Decisions or approvals nobody can account for | Compromised key, or misuse | Section 4 |
 
 ## 4. Suspected key compromise or misuse (SEV1)
@@ -229,3 +230,32 @@ Print this; section numbers point to the detail.
 - [ ] Timeline written; people told; set-aside files kept until the incident is closed (9, 10)
 - [ ] Review within a week; every action has one owner and a date (10)
 - [ ] This guide corrected if it misled anyone
+
+## 13. Probing, injection attempts and suspected leaks (SEV3; SEV1 if something real left)
+
+The design is in [CONFIDENTIALITY.md](CONFIDENTIALITY.md). Signals: `SUSPICIOUS_INPUT`, `ROUTE_PROBE` and `OUTPUT_FILTERED` security
+events; `hermes_rate_limit_events_total{scope="probing"}` rising; one key getting `429` while everyone else is fine.
+
+1. **Read the events** (`GET /security-events?event_type=SUSPICIOUS_INPUT`, auditor key). `detail` holds the stage, the field
+   paths and the categories, never the text; the row also has the key id, role and `request_id`. `stage: request` means that key
+   submitted it; `stage: proposal` means it was already stored (an old evidence note or approved decision text) and was withheld from
+   the model when a proposal was prepared.
+2. **Is it hostile?** Read the stored text under your normal access (the evidence record, found through
+   `GET /audit/events?request_id=<id>`). A customer quote that says "ignore previous instructions" is data, not an attack on
+   Hermes. A person typing extraction requests into several fields, or an automated key doing it, is. If hostile, treat the key as misused
+   (section 4): expire it and read what else it did.
+3. **`OUTPUT_FILTERED`, `action: withheld`** (the proposal call answered the fixed `503`; the matching `UPSTREAM_UNAVAILABLE` event
+   has `reason: output_withheld`): the model's answer was refused and nothing was stored. `kinds` says why.
+   * `repeats_instructions`: the model reproduced the prompt. If the deployment uses a private prompt (`HERMES_PROMPT_FILE`),
+     assume it is known: write a new one, replace the file, restart. Find what in the data steered the model.
+   * `secret_shape`: a credential-like text was in the answer. Find where it came from; rotate it.
+   * `internal_detail`, `instruction_like`, `too_long`: read the nearby `SUSPICIOUS_INPUT`; usually the same attacker.
+4. **`OUTPUT_FILTERED`, `action: cleaned`, `response_secret_shape`:** a stored text matched a credential shape and was replaced on its
+   way out. The record is immutable, so it stays in the database. Rotate the credential; `route` and `request_id` find the record.
+5. **A `422` with `secret_shape`** (an `INPUT_REJECTED` event whose `detail.reason` is `secret_shape`): someone pasted a credential.
+   Nothing was stored. Tell them; if it was real, rotate it.
+6. **Do not** raise `HERMES_PROBE_LIMIT_PER_MINUTE` to quiet the alerts, and do not turn the recording off: a throttle is not an
+   investigation.
+
+What the trail cannot tell you: the exact words an attacker typed into a request that was refused or throttled (they are not
+recorded, on purpose), and anything about a request that never reached the API.

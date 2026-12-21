@@ -153,6 +153,15 @@ Settings (all optional; see `.env.example`): `HERMES_ENV`, `HERMES_AUTH_MODE`, `
 `HERMES_MAX_BODY_BYTES`, `HERMES_REQUIRE_IDEMPOTENCY_KEY`, `HERMES_IDEMPOTENCY_TTL_SECONDS`, `HERMES_ENABLE_DOCS`,
 `HERMES_OPS_DB_PATH`.
 
+## Confidentiality and prompt-injection defence
+
+Text written by people (evidence, decision text) is treated as **data, never as instructions**, and the product shows only its intended
+behaviour: prompts, hidden rules, credentials, paths and internal detail are kept out of answers, errors, logs, events and the console.
+Credentials pasted into a request are refused; instruction-like text is stored, flagged and kept away from the model; the model gets no
+tools and its answer is checked (a leak is withheld, markup removed) before anything is stored; repeated probing is recorded and throttled
+with the ordinary `429`. A person must still approve every change, with the exact phrase. The shipped prompt is in this public repository
+and so is **not** secret: set `HERMES_PROMPT_FILE` for a private one. What is and is not guaranteed: [docs/CONFIDENTIALITY.md](docs/CONFIDENTIALITY.md).
+
 ## Operator console
 
 `streamlit run ui/streamlit_app.py` is a web console for the people who run decisions. It is a client of the API only: every action goes

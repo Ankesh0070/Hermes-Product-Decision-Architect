@@ -165,6 +165,16 @@ the same proxy (a separate host name is simplest), **with WebSocket upgrade enab
 the only thing that can reach it. The console has no authentication of its own beyond signing in to the API with a person's key,
 so everything in section 4 applies to it. Its pages and sessions are described in [CONSOLE.md](CONSOLE.md).
 
+Start it **from the repository root**, so Streamlit reads `.streamlit/config.toml` (no error details or tracebacks on a page,
+no developer toolbar, no file watcher, no usage statistics, XSRF protection on). Started from another directory it uses its own
+defaults, which show exceptions to the person using the page: copy the file next to where the service starts it.
+
+**A private system prompt.** The prompt shipped in `app/agent.py` is public (it is in the repository). To keep a deployment's own
+prompt private, put it in a file **outside the repository** and set `HERMES_PROMPT_FILE`: 200 to 20,000 bytes of UTF-8, readable only
+by the service user, replaced by editing the file and restarting. Hermes appends its own untrusted-data rules to whatever the file
+says and checks the file when it starts; a bad path or size stops the start without printing the path or the content
+([CONFIDENTIALITY.md](CONFIDENTIALITY.md)).
+
 ## 7. Data and backups
 
 * `HERMES_DB_PATH` and `HERMES_BACKUP_DIR` are absolute, on a local volume, writable by the service user and nobody else. A
@@ -199,6 +209,8 @@ restore including a restore drill, failure of the database and the AI service, c
 
 * Any real reverse proxy, real TLS certificate, real load balancer or container platform. The nginx and systemd snippets are
   illustrations.
+* How a real model behaves against prompt-injection or extraction attempts. The defences are tested with a scripted model that is
+  told to obey or to leak ([CONFIDENTIALITY.md](CONFIDENTIALITY.md) section 10); no real call has been made.
 * Any call to the real Anthropic API. The AI step is tested against the SDK's exception types with a scripted client; the 60 s
   default timeout has not been checked against a real proposal's duration. Measure it and adjust `HERMES_AI_TIMEOUT_SECONDS`.
 * Behaviour under load, long soak runs, or a multi-process deployment (unsupported).
