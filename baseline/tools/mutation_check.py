@@ -28,6 +28,8 @@ ING = ["tests/test_rag_ingest.py", "tests/test_contract.py"]
 TOOLS = ["tests/test_outputguard_tools.py"]
 SCREEN = ["tests/test_screening.py"]
 RED = ["tests/test_profile_redaction.py"]
+CONFIG = ["tests/test_config.py", "tests/test_config_overrides.py"]
+GUARD = ["tests/test_guard.py"]
 
 M = [
     # ---- HTTP shield
@@ -83,6 +85,19 @@ M = [
     ("M43 event fields not scrubbed", "core/events.py", "scrub_fields(detail, self.profile))", "detail)", RED + SHIELD + TOOLS),
     ("M44 profile accepts any shape", "profile.py", "                if not shape.fullmatch(value):", "                if False:", RED),
     ("M45 profile accepts non-positive limits", "profile.py", "        if self.default_field_limit < 1 or", "        if False and self.default_field_limit < 1 or", RED),
+    # ---- configuration and Guard
+    ("M46 unknown configuration keys accepted", "config/validate.py", "            if key not in allowed:", "            if False:", CONFIG),
+    ("M47 a weaker setting needs no override", "config/validate.py", "        if override_id not in declared:", "        if False:", CONFIG),
+    ("M48 expired overrides accepted", "config/validate.py", "            if expires < today:", "            if False:", CONFIG),
+    ("M49 duplicate keys in the file accepted", "config/model.py", "        if key in seen:", "        if False:", CONFIG),
+    ("M50 every caller has every role", "guard.py", "            return have >= self._rank[role]", "            return True", GUARD),
+    ("M51 body limit of the file ignored", "guard.py", "max_body_bytes=lim.body_bytes,", "max_body_bytes=10**9,", GUARD),
+    ("M52 an override that expired after the check still starts", "guard.py", "        if expired:", "        if False:", GUARD),
+    ("M53 external rate store without a shared limiter allowed", "guard.py", '        if config.rate_store == "external" and limiter is None:', "        if False:", GUARD),
+    ("M54 active overrides not recorded at start", "guard.py", "            self.log.record(events.OVERRIDE_ACTIVE,", "            (lambda *a, **k: None)(events.OVERRIDE_ACTIVE,", GUARD),
+    ("M55 tool rate limit of the file ignored", "guard.py", "spec.per_minute, spec.with_principal", "0, spec.with_principal", GUARD),
+    ("M56 citation setting of the file ignored", "guard.py", '"require_citations": self.config.require_citations', '"require_citations": True', GUARD),
+    ("M57 an empty shared limiter replaced by a private one", "http/asgi.py", "self.limiter = limiter if limiter is not None else InMemoryRateLimiter()", "self.limiter = limiter or InMemoryRateLimiter()", GUARD),
 ]
 
 
@@ -101,6 +116,8 @@ def main():
         path = SRC / rel
         original = path.read_bytes()
         text = original.decode("utf-8")
+        eol = "\r\n" if "\r\n" in text else "\n"                  # a Windows checkout has CRLF: the patterns are written with LF
+        old, new = old.replace("\n", eol), new.replace("\n", eol)
         if text.count(old) != 1:
             print(f"{label}: SKIPPED (pattern occurs {text.count(old)} times)", flush=True)
             results.append((label, "SKIPPED"))

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:secbase:event:1",
+  "title": "secbase security event",
+  "description": "One security event as plain data (SecurityEvent.as_dict in Python). `detail` never holds the text a caller sent: it holds field names, rule names, counts and fixed reason words. Every runtime emits this shape, so one log pipeline can read all of them.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["type", "severity", "correlation_id", "principal_id", "detail", "at"],
+  "properties": {
+    "type": {
+      "enum": ["SUSPICIOUS_INPUT", "SECRET_REFUSED", "OUTPUT_WITHHELD", "OUTPUT_FILTERED", "ROUTE_PROBE", "RATE_LIMITED", "AUTH_FAILED",
+               "AUTHZ_DENIED", "TOOL_DENIED", "RAG_QUARANTINED", "RAG_RELEASED", "RAG_TENANT_VIOLATION", "CITATION_REJECTED",
+               "INTERNAL_ERROR", "OVERRIDE_ACTIVE"]
+    },
+    "severity": { "enum": ["info", "warn", "alert", "critical"] },
+    "correlation_id": { "type": "string", "maxLength": 64 },
+    "principal_id": { "type": ["string", "null"], "maxLength": 64 },
+    "detail": { "type": "object" },
+    "at": { "type": "number" }
+  }
+}

@@ -3,6 +3,21 @@
 Versions follow semantic versioning. Event type names (`core/events.py`) and error codes (`core/errors.py`) are part of the
 public interface: dashboards and clients key on them, so they are added to and never renamed.
 
+## Unreleased
+
+- `config`: a project is described by one JSON file (`secbase.config.json`): vocabulary (the `Profile`), roles, routes, limits,
+  tools, RAG options, audit sinks and deployment target. Unknown keys are errors; a setting weaker than the secure default is an
+  error unless the file lists an override (id from a fixed catalogue, reason, owner, expiry). Overrides expire, are limited by
+  environment, and are recorded as `OVERRIDE_ACTIVE` at every start. See `docs/CONFIG.md`.
+- `Guard`: builds the Shield, tool runner, authorisation by role order and RAG options from a configuration. Refuses to start
+  with an expired override, or with `rate_store: external` and no shared limiter.
+- `spec/`: `config.schema.json`, `events.schema.json` and `conformance/config_cases.json` describe the format for other
+  languages and editors; every implementation must give the same errors and warnings for the same cases.
+- `secbase init --kind <kind>` and `secbase validate-config FILE [--strict]`. `check` is unchanged.
+- New event type `OVERRIDE_ACTIVE` (added, nothing renamed). `SecurityEvent.as_dict()`.
+- Fix: `Shield` replaced a shared rate limiter that was still empty with a private one (an empty limiter is falsy), so counters
+  were split and an external store was never used. The same pattern in the reference application's sink. Regression test added.
+
 ## 0.1.0
 
 First release. Extracted from the security work of the Hermes Product Decision Architect and generalised.

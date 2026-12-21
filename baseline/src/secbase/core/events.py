@@ -34,10 +34,11 @@ RAG_RELEASED = "RAG_RELEASED"                  # a person reviewed a quarantined
 RAG_TENANT_VIOLATION = "RAG_TENANT_VIOLATION"  # retrieval returned something the caller may not see (a bug or an attack)
 CITATION_REJECTED = "CITATION_REJECTED"        # an answer cited something that was not retrieved
 INTERNAL_ERROR = "INTERNAL_ERROR"
+OVERRIDE_ACTIVE = "OVERRIDE_ACTIVE"          # a configuration override is in force (id, owner, expiry; recorded at every start)
 
 SEVERITY = {AUTH_FAILED: "warn", SUSPICIOUS_INPUT: "info", ROUTE_PROBE: "info", RATE_LIMITED: "warn", AUTHZ_DENIED: "warn", SECRET_REFUSED: "warn",
             OUTPUT_FILTERED: "warn", OUTPUT_WITHHELD: "alert", TOOL_DENIED: "alert", RAG_QUARANTINED: "warn", RAG_RELEASED: "warn",
-            RAG_TENANT_VIOLATION: "critical", CITATION_REJECTED: "warn", INTERNAL_ERROR: "alert"}
+            RAG_TENANT_VIOLATION: "critical", CITATION_REJECTED: "warn", INTERNAL_ERROR: "alert", OVERRIDE_ACTIVE: "warn"}
 
 _SECRET_NAME = re.compile(r"(?i)pass(?:word|wd)?|secret|token|api[_-]?key|authorization|cookie|credential|private[_-]?key|bearer|session")
 _MAX_TEXT = 200
@@ -82,6 +83,11 @@ class SecurityEvent:
     principal_id: Optional[str]
     detail: dict
     at: float = field(default_factory=time.time)
+
+    def as_dict(self) -> dict:
+        """The event as plain data, the shape described by spec/events.schema.json."""
+        return {"type": self.type, "severity": self.severity, "correlation_id": self.correlation_id,
+                "principal_id": self.principal_id, "detail": self.detail, "at": self.at}
 
 
 class EventSink(Protocol):
