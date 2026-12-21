@@ -35,3 +35,27 @@ jobs:
       - run: pip install -r requirements.txt
       # Offline suite only: Claude is faked, no API key needed. Live evals stay skipped (RUN_LIVE unset).
       - run: python -m pytest -q
+
+  baseline:
+    # The reusable security baseline (baseline/). Its own tests, plus proof that the core installs and imports with no third-party package.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Core installs and imports in a clean environment with nothing else installed
+        run: |
+          python -m venv "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/pip" install ./baseline
+          "$RUNNER_TEMP/clean/bin/python" -c "import secbase, secbase.core.screening, secbase.core.outputguard, secbase.core.tools, secbase.rag.ingest, secbase.rag.retrieval, secbase.pipeline, secbase.http.asgi; print('core imports ok')"
+          "$RUNNER_TEMP/clean/bin/python" -c "import importlib.metadata as m; extra = sorted({d.metadata['Name'].lower() for d in m.distributions()} - {'secbase', 'pip', 'setuptools', 'wheel'}); assert not extra, extra"
+          "$RUNNER_TEMP/clean/bin/python" -m secbase check baseline
+      - name: Baseline test suite
+        run: |
+          pip install "./baseline[test]"
+          cd baseline && python -m pytest -q

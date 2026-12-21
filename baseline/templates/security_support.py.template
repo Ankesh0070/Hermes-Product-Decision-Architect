@@ -1,0 +1,42 @@
+"""tests/security_support.py: the one file you write to run the security contract against YOUR application.
+
+Replace every TODO. Nothing here is imported by your application; it exists only for the tests.
+"""
+from starlette.testclient import TestClient            # FastAPI/Starlette; for another framework use anything with .request(method, url, json=, headers=)
+
+from secbase.testing.contract import ContractSpec, RouteSpec
+
+# TODO 1: build the application the way production does (same middleware, same policy table), with test settings and a scripted model.
+from myapp.main import create_app                      # TODO
+from secbase.testing.scripted import ScriptedModel
+
+
+def build_app():
+    return create_app(model=ScriptedModel("compliant"))       # TODO: your factory
+
+
+# TODO 2: one credential per role, ordered from the LEAST to the MOST privileged. Use test credentials your test settings accept.
+CREDENTIALS = {
+    "viewer": {"Authorization": "Bearer <test viewer token>"},
+    "admin": {"Authorization": "Bearer <test admin token>"},
+}
+
+# TODO 3: EVERY route of the application, with the least privileged role that may call it (None = public) and, for a route that takes
+# a body, a valid example body.
+ROUTES = [
+    RouteSpec("GET", "/health", None),
+    RouteSpec("GET", "/me", "viewer"),
+]
+
+
+def build_spec() -> ContractSpec:
+    return ContractSpec(
+        client=TestClient(build_app(), raise_server_exceptions=False),
+        credentials=CREDENTIALS,
+        routes=ROUTES,
+        # TODO 4 (recommended): a route that stores free text; "{text}" is replaced by the test text
+        text_route=None,                                  # RouteSpec("POST", "/notes", "viewer", {"text": "{text}"})
+        # TODO 5 (recommended): a route that raises an unexpected exception on purpose, only in the test application
+        failing_route=None,                               # RouteSpec("GET", "/boom", "viewer")
+        probe_limit=8,                                    # your probing allowance; 0 if the application has none
+    )

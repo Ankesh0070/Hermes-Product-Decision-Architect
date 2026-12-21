@@ -1,0 +1,17 @@
+# A job to add to an existing GitHub Actions workflow (under `jobs:`). It runs the repository checks and the security contract.
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the project and the baseline
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt              # your own dependencies
+          pip install "secbase[test] @ git+https://example.invalid/your-org/secbase.git"   # TODO: where you host the baseline
+      - name: Repository checks (secrets, tracked env/db/map files, risky code)
+        run: python -m secbase check . --key-prefix shk_       # TODO: your own key prefix; add --strict once warnings are fixed
+      - name: Security contract
+        run: python -m pytest -q tests/test_security_http.py tests/test_policy_parity.py

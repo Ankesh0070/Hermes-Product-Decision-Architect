@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "secbase"
+version = "0.1.0"
+description = "A reusable security baseline for LLM and RAG applications: prompt-injection defence, secret redaction, output firewall, tool allow-list, route policy, abuse controls, RAG isolation and adversarial tests."
+readme = "README.md"
+requires-python = ">=3.10"
+# The core uses the standard library only. Adapters bring their own dependency (extras below).
+dependencies = []
+
+[project.optional-dependencies]
+asgi = ["starlette>=0.37"]
+test = ["pytest>=8.0", "fastapi>=0.110", "httpx>=0.27", "starlette>=0.37"]
+
+[project.scripts]
+secbase = "secbase.cli.check:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+secbase = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-p no:cacheprovider"
