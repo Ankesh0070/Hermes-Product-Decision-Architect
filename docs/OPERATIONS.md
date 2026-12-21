@@ -66,16 +66,59 @@ unsafe value stops the start with a message naming the variable; nothing is sile
 
 ### A production profile
 
+A complete, commented, secret-free profile is [`deploy/production.env.example`](../deploy/production.env.example). Copy it
+outside the repository, change the paths, and judge it with `python -m app.operations check-config --env-file <file>`. The
+minimum, if you would rather write your own:
+
 ```text
 HERMES_API_KEYS_FILE=/etc/hermes/api_keys.json
 HERMES_DB_PATH=/var/lib/hermes/hermes.db
 HERMES_BACKUP_DIR=/var/lib/hermes/backups
 HERMES_REQUIRE_IDEMPOTENCY_KEY=true
-HERMES_LOG_FORMAT=json
-HERMES_SHUTDOWN_GRACE_SECONDS=20
+HERMES_TRUSTED_PROXIES=127.0.0.1
+HERMES_REQUIRE_HTTPS=true
+HERMES_HSTS_SECONDS=86400
 ```
 
 Leave `HERMES_ENV`, `HERMES_AUTH_MODE`, `HERMES_STARTUP_CHECKS` and `HERMES_AUTO_MIGRATE` unset: their defaults are the safe ones.
+
+### 1a. The production rules
+
+`check-config` judges a configuration as a production deployment, and `serve` / `uvicorn app.api:app` apply the same judgement
+when `HERMES_ENV=production` (the default). An **error** stops the start (exit `3` from `check-config`, a refusal from `serve`
+that lists every error at once); a **warning** is printed and logged (`production_check`) but allows the start. Any other
+`HERMES_ENV` gets one warning and no further judgement. Values, paths and key material are never printed; a key file is
+reported by counts and key ids only.
+
+| Severity | Variable | The rule |
+|---|---|---|
+| error | `HERMES_API_KEYS_FILE` | Keys are required: none configured, the file is missing, unreadable or malformed, or **every** key has expired. (The same applies to the inline `HERMES_API_KEYS`.) |
+| error | `HERMES_DB_PATH` | Must be a real file: not `:memory:`, **explicitly set** (the default `hermes.db` is relative to wherever the process happens to start), and in a directory the service can write. |
+| error | `HERMES_OPS_DB_PATH` | Must not be `:memory:` (security events and idempotency keys would vanish on restart). Unset means the same file as the database. |
+| error | `HERMES_BACKUP_DIR` | If set, it must be creatable and writable. |
+| error | `HERMES_STARTUP_CHECKS` | Must be `enforce`: `warn` and `off` would start on a corrupt database or a broken hash chain. |
+| error | `HERMES_ENABLE_DOCS` | Must be off: the API schema is not for strangers. |
+| error | `HERMES_RATE_LIMIT_PER_MINUTE` | Must not be `0` (unlimited). |
+| error | `HERMES_RATE_LIMIT_WRITES_PER_MINUTE` | Must not be `0`. |
+| error | `HERMES_AUTH_FAIL_LIMIT_PER_MINUTE` | Must not be `0`: that switches off the failed-login throttle. |
+| error | `HERMES_REQUIRE_IDEMPOTENCY_KEY` | Must be on, or a client retrying a timed-out `POST` could record an approval twice. |
+| error | `HERMES_LOG_LEVEL` | Must not be `DEBUG` (libraries log request detail at that level). |
+| error | `HERMES_AUTH_MODE` | Must be `enforced`. (Refused even earlier, while the settings are read.) |
+| warning | `HERMES_API_KEYS_FILE` | No live `approver` or `admin` key (nobody could decide); a key that never expires; expired keys left in the file; on POSIX, a file readable by group or others. |
+| warning | `HERMES_DB_PATH` | A relative path. |
+| warning | `HERMES_BACKUP_DIR` | Not set: backups go to `./backups`, probably the same disk as the database. |
+| warning | `HERMES_LOG_FORMAT` | Not `json`. |
+| warning | `HERMES_MAX_BODY_BYTES` | Above 1 MiB: no endpoint needs it. |
+| warning | `HERMES_REQUIRE_HTTPS` | Off: a trusted proxy forwarding plain HTTP would be served. |
+| warning | `HERMES_HSTS_SECONDS` | `0`: no `Strict-Transport-Security` header. |
+| warning | `HERMES_TRUSTED_PROXIES` | Empty: behind a proxy every request appears to come from the proxy, and the login throttle would lock everyone out together. |
+| warning | `HERMES_CORS_ALLOWED_ORIGINS` | A cleartext `http://` origin (other than localhost). |
+| warning | `ANTHROPIC_API_KEY` | Not set: proposals answer `503 UPSTREAM_UNAVAILABLE`; everything else works. |
+| warning | `HERMES_*` | A `HERMES_` variable Hermes does not read: almost always a typo, and a typo in a safety setting silently leaves the default. |
+| warning | `HERMES_ENV` | Not `production`: none of the above was applied. |
+
+Three of these are **warnings, not errors, on purpose**: HTTPS refusal, HSTS and trusted proxies depend on a proxy Hermes
+cannot see, so refusing to start would make a correct plain-loopback test deployment impossible. A real deployment sets all three.
 
 ## 2. Running the server
 

@@ -201,7 +201,7 @@ def anchors(path: Path) -> set:
 
 
 @pytest.mark.parametrize("doc", ["README.md", "docs/OPERATIONS.md", "docs/RUNBOOK.md", "docs/INCIDENT_RESPONSE.md", "docs/SECURITY.md",
-                                 "docs/ARCHITECTURE.md", "docs/PRD.md", "docs/API_ERRORS.md"])
+                                 "docs/ARCHITECTURE.md", "docs/PRD.md", "docs/API_ERRORS.md", "docs/DEPLOYMENT.md", "docs/CONSOLE.md"])
 def test_every_relative_link_and_anchor_in_the_docs_resolves(doc):
     path = ROOT / doc
     text = re.sub(r"```.*?```", "", path.read_text(encoding="utf-8"), flags=re.S)
@@ -226,3 +226,39 @@ def test_the_runbook_section_numbers_the_other_docs_refer_to_exist():
     incident = {int(n): t for n, t in re.findall(r"^## (\d+)\. (.+)$", INCIDENT, re.M)}
     assert incident[4].startswith("Suspected key compromise") and incident[5].startswith("The hash chain")
     assert incident[6].startswith("Corrupt") and incident[7].startswith("After a crash") and incident[8].startswith("Errors")
+
+
+# ---------------------------------------------------------------------------------- the production rules, and the role matrix
+def _production_rule_rows() -> set:
+    text = OPERATIONS.split("### 1a. The production rules", 1)[1].split("\n## 2.", 1)[0]
+    return {(m.group(1), m.group(2)) for m in re.finditer(r"^\| (error|warning) \| `([A-Za-z_*]+)` \|", text, re.M)}
+
+
+def test_every_production_rule_the_code_applies_is_listed_in_section_1a():
+    from test_production_gate import RULES
+    documented = _production_rule_rows()
+    for label, _mutate, severity, variable in RULES:
+        assert (severity, variable) in documented, f"the rule '{label}' ({severity} on {variable}) is not in OPERATIONS.md section 1a"
+
+
+def test_section_1a_names_only_settings_the_code_knows():
+    from app.hardening.production import KNOWN_VARIABLES
+    for severity, variable in _production_rule_rows():
+        assert variable in KNOWN_VARIABLES or variable in ("HERMES_*", "ANTHROPIC_API_KEY"), f"{variable} is not a setting Hermes reads"
+
+
+def test_the_role_matrix_in_security_md_is_the_one_the_code_enforces():
+    """The table people read to decide who gets which role must be the table the server enforces."""
+    from app.hardening.policy import ROLE_PERMISSIONS, ROLES
+    security = (Path(__file__).resolve().parent.parent / "docs" / "SECURITY.md").read_text(encoding="utf-8")
+    section = security.split("## 4. Authorization", 1)[1].split("\n## 5.", 1)[0]
+    rows = re.findall(r"^\| `([a-z]+:[a-z]+)`[^|]*\|((?:[^|]*\|){%d})\s*$" % len(ROLES), section, re.M)
+    assert rows, "no permission rows were found in SECURITY.md section 4"
+    documented = {permission: {role for role, cell in zip(ROLES, cells.split("|")[:len(ROLES)]) if "yes" in cell.lower()}
+                  for permission, cells in rows}
+    in_code = {}
+    for role, permissions in ROLE_PERMISSIONS.items():
+        for permission in permissions:
+            in_code.setdefault(str(getattr(permission, "value", permission)), set()).add(role)
+    assert documented == in_code, {p: (documented.get(p), in_code.get(p)) for p in set(documented) | set(in_code)
+                                   if documented.get(p) != in_code.get(p)}

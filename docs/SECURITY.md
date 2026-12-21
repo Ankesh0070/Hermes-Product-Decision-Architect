@@ -221,12 +221,16 @@ searched across products with `GET /audit/events` (section 6 there).
 
 ## 9. Deployment checklist
 
+The full guide, with the proxy requirements and an illustrative configuration, is [DEPLOYMENT.md](DEPLOYMENT.md). In short:
+
 1. Put Hermes behind a **TLS-terminating reverse proxy**. Hermes does not speak TLS; a bearer key over plain HTTP can be sniffed.
-2. Generate keys with `keytool`, store the key file outside the repo with owner-only permissions, set `HERMES_API_KEYS_FILE`.
-3. Leave `HERMES_ENV` unset (production) and `HERMES_AUTH_MODE` unset (enforced). Set `HERMES_REQUIRE_IDEMPOTENCY_KEY=true` for programmatic clients.
+   Set `HERMES_TRUSTED_PROXIES` to that proxy, `HERMES_REQUIRE_HTTPS=true` and `HERMES_HSTS_SECONDS`, and make sure the app port is reachable only by the proxy.
+2. Generate keys with `keytool` (with an expiry), store the key file outside the repo with owner-only permissions, set `HERMES_API_KEYS_FILE`.
+3. Leave `HERMES_ENV` unset (production) and `HERMES_AUTH_MODE` unset (enforced). Set `HERMES_REQUIRE_IDEMPOTENCY_KEY=true`.
+   **Run `python -m app.operations check-config --env-file <your file>`**: production refuses to start on any error it lists.
 4. Run **one worker process** (`python -m app.operations serve`, or `uvicorn app.api:app` with no `--workers`): the in-process
-   rate limiter is per process and the decision database uses one shared connection. Put the database and `HERMES_OPS_DB_PATH`
-   on a backed-up volume, and **schedule `python -m app.operations backup`** (and copy the result off the machine).
+   rate limiter is per process and the decision database has one connection that requests take in turn. Put the database and `HERMES_OPS_DB_PATH`
+   on a backed-up volume, **schedule `python -m app.operations backup` and `restore-drill`** (and copy the result off the machine).
 5. Give each person their own key and `actor` name. People sign in to the operator console with their own key
    (see [CONSOLE.md](CONSOLE.md)); do not set `HERMES_UI_ALLOW_ENV_KEY=true` on a shared host, because the shared
    `HERMES_API_KEY` would make everyone act as one person.
@@ -251,22 +255,36 @@ from before this milestone; and a full production-configured lifecycle (draft, r
 metric, the audit query's filters, paging and hostile input, backup and restore (tamper detection, atomicity), fail-closed
 start-up, crash recovery, graceful shutdown with a real signal sent to a real server process, and a check that this
 documentation names every setting, metric and command.
+`tests/test_production_*.py` add the production-readiness layer: every production rule broken one at a time and the
+deployment template (`test_production_gate`), secret canaries through every output, the network boundary against simulated
+proxies (`test_production_network`), 16-way concurrent approvals on a real file (`test_production_concurrency`), schema
+protections, backup, restore and the restore drill (`test_production_database`), AI and storage failures with retry safety
+(`test_production_reliability`), and console sessions driven with a fake clock (`test_production_console_session`). The role
+matrix in this document is compared with the code by `test_ops_docs`.
 
 ## 11. Known limitations
 
 * **The operator console** ([CONSOLE.md](CONSOLE.md)) keeps the signed-in key in the Streamlit server's memory for the
-  session (no cookie, no disk, no URL) and has no logout-everywhere or idle timeout; restarting Streamlit signs everyone out.
+  session (no cookie, no disk, no URL). Sessions end after an idle period and a maximum age (section 12), but there is no
+  logout-everywhere and no way to end one person's session from the server; restarting Streamlit signs everyone out. An idle
+  tab keeps its key in server memory until its next click (Streamlit only runs code when the browser sends something).
   Hiding a button for a role is a convenience, not a control: the API decides. "Reject needs a reason" is enforced by the console, not the API.
 * **Roles are global.** There are no per-product permissions or tenants: any approver may approve any product.
 * **No four-eyes rule.** The person who authored a draft may also approve it if their role allows both. Separation is
   by role, not by person.
-* **Keys are static bearer tokens.** There is no login, session, SSO/OIDC or per-key scope below the role. Revocation
-  and rotation need a restart.
-* **Rate limits are per process and the client address is the socket peer.** Behind a reverse proxy every client
-  shares the proxy's address, so the per-address failed-login bucket is shared too, and `X-Forwarded-For` is deliberately
-  not trusted (it is spoofable). Per-key limits are unaffected. Use the `RateLimiter` hook or the proxy for fleet-wide limits.
-* **One shared domain connection.** The decision engine still uses a single SQLite connection (as before). Run one worker.
+* **Keys are static bearer tokens.** There is no login, session, SSO/OIDC, MFA or per-key scope below the role. Revocation
+  and rotation need a restart. A leaked key works until it expires or is removed and the service restarts.
+* **Rate limits are per process.** The client address is the socket peer unless that peer is one of `HERMES_TRUSTED_PROXIES`, in which
+  case it is the address the proxy forwarded (section 12). If the proxy is not configured as trusted, every client shares the
+  proxy's address and the failed-login bucket is shared too. Per-key limits are unaffected. Use the `RateLimiter` hook or the proxy for fleet-wide limits.
+* **One shared domain connection, used in turn.** The decision engine uses a single SQLite connection; requests take it one at a
+  time with a bounded wait (`HERMES_DB_BUSY_TIMEOUT_MS`, then `503`). Run one worker, and one process per database file.
   The security-event and idempotency stores are separate connections and do not share this limit.
+* **`HTTPS_REQUIRED` cannot catch a proxy that sends no `X-Forwarded-Proto`.** It refuses what a trusted proxy *says* was plain
+  HTTP; a missing header is treated as "not stated". Rely on the proxy and the network layout for the real guarantee.
+* **Operator commands are recorded in a text file** beside the backups (best effort, not tamper-evident), and read-only
+  operator commands are not recorded at all. The OS user in a record is only as trustworthy as the OS accounts.
+* **No real proxy, TLS, load balancer, Anthropic call or load test was run** to produce this release; see DEPLOYMENT.md section 9.
 * **Idempotency crash window.** If the process dies after a decision is committed but before its response is stored, a
   retry with the same key (after the 60-second lock) re-executes. For approvals the domain guards (`ALREADY_DECIDED`,
   `STALE_VERSION`) turn that into a conflict; for creates it could duplicate.
@@ -279,3 +297,51 @@ documentation names every setting, metric and command.
 * The audit gaps noted earlier remain: draft creation, draft evidence and the AI-proposal pipeline steps are not
   written to the audit log (they now do appear in access logs and, when refused, in security events).
 * The Anthropic API key is still read from the environment. Treat the host as trusted; this layer protects the API, not the machine it runs on.
+
+
+## 12. Production readiness (v1.0): what was added, and the decisions behind it
+
+**Fail closed at start.** With `HERMES_ENV=production` (the default) the service refuses to start, and `check-config` exits `3`,
+if authentication is not enforced, no usable key exists, the database is in memory or its path was never set, the start-up
+checks are not `enforce`, docs are published, any rate limit is `0`, idempotency keys are optional or the log level is `DEBUG`
+(the full list, with the warnings, is [OPERATIONS.md section 1a](OPERATIONS.md#1a-the-production-rules)). The gate also guards `uvicorn app.api:app`,
+so the start path is not a way round it. Weaker posture that depends on infrastructure Hermes cannot see (HTTPS, HSTS, trusted
+proxies) is a warning, so a loopback test deployment still starts.
+
+**No secret in a log, a screen or an error.** Every log line is scrubbed: values of fields named like a password, secret, token,
+authorization, cookie, credential, API key or private key (not a bare `key`, so `key_id` stays readable), and anything shaped like an API key, a bearer token, `password=...` or a JSON
+`"password": "..."` are replaced before the line is written. `check-config` and `config_loaded` print counts and key ids, never a key
+or digest; configuration errors echo a value only after scrubbing and truncating it; provider errors from the AI service are mapped
+to a fixed reason and the provider's text is dropped; the console never shows the key it holds.
+
+**Network boundary.**
+
+| Control | Behaviour |
+|---|---|
+| Security headers | On **every** answer, including `401`, `404`, `413`, `415`, `422`, `503`: `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` (not on the dev-only docs pages), `Permissions-Policy`, `Cross-Origin-Resource-Policy: same-origin`, `Cross-Origin-Opener-Policy: same-origin`. |
+| HSTS | `Strict-Transport-Security: max-age=N` only when `HERMES_HSTS_SECONDS` > 0; never `includeSubDomains` or `preload` (decisions about a whole domain). |
+| Client address | `X-Forwarded-For` and `X-Forwarded-Proto` are believed **only** when the socket peer is in `HERMES_TRUSTED_PROXIES`. The list is read from the **right**, skipping trusted hops, so an address a client prepends is never used; a malformed hop means the peer is used. The address feeds the failed-login throttle and the logs. |
+| HTTPS | With `HERMES_REQUIRE_HTTPS=true`, a request a trusted proxy reports as non-HTTPS is refused `403 HTTPS_REQUIRED` and recorded. Health probes are exempt (an orchestrator probes over plain HTTP). |
+| CORS | No CORS headers unless `HERMES_CORS_ALLOWED_ORIGINS` lists exact origins (`*`, paths, credentials and non-http(s) are refused at start). A preflight from a listed origin is answered `204` before authentication, restricted to `GET, POST, OPTIONS` and a fixed header list; from an unlisted origin, method or header it is refused `403` and recorded. `Access-Control-Allow-Credentials` is never sent. CORS is a browser rule, not authentication: a listed origin still has to present a key, and an unlisted one is not blocked from calling the API with `curl`. |
+| Input | Unchanged: body size, content type, field lengths, ranges, `NaN`, depth, all before the handler runs. |
+
+**Console sessions.** Idle (30 min) and absolute (8 h) limits, checked on every run of every page with a monotonic clock; a missing or
+backwards clock reading ends the session; nonsense settings fall back to the defaults, never to "no limit"; the key is dropped at once
+on expiry and nothing is sent to the API afterwards. In production the console never offers "continue without a key" and ignores `HERMES_API_KEY`.
+
+**Database.** Concurrent requests take the one connection in turn (a bug found while building this release: sixteen simultaneous
+approvals of one proposal could be reported as done several times or not recorded; see `test_production_concurrency`). Start-up compares the
+schema with what this build creates and **refuses a database whose append-only triggers were dropped or neutralised**, before it can
+be written to, so tampering that leaves the hash chain valid is still caught. A backup of such a database is unverified (exit `3`), is never
+pruned and cannot be restored.
+
+**Dependencies.** The AI call is bounded (`HERMES_AI_TIMEOUT_SECONDS` per attempt, `HERMES_AI_MAX_RETRIES`), and its failure, or a
+storage failure, is a `503` that says whether to retry, stores nothing, and does not use up an `Idempotency-Key`. Request-level hard
+deadlines are **deliberately not implemented**: cancelling a handler mid-write would invite the very duplicate a retry then causes;
+each dependency is bounded instead.
+
+**Operator actions.** `backup`, `restore`, `migrate` and `restore-drill` write `started` and `finished` records (user, host, file
+names, outcome) to `operator-audit.jsonl` beside the backups ([OPERATIONS.md section 7](OPERATIONS.md#operator-audit-trail)).
+
+**The authentication deployment contract** (what Hermes guarantees, what the deployer must do, what is not provided) is
+[DEPLOYMENT.md section 4](DEPLOYMENT.md#4-authentication-the-deployment-contract).

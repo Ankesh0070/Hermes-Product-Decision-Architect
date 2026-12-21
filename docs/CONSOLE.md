@@ -18,11 +18,19 @@ streamlit run ui/streamlit_app.py              # the console, http://localhost:8
   access itself: it hides or disables what your role cannot do **for clarity**, and the API enforces it.
   A forbidden call still comes back as `403` and the console says so in words.
 * If the API later refuses the key (`401`: revoked, expired, rotated), the console signs you out and says why.
+* **Sessions expire.** After `HERMES_UI_SESSION_IDLE_MINUTES` without activity (default 30) and after `HERMES_UI_SESSION_MAX_HOURS`
+  however busy (default 8) you are signed out, the key is dropped from memory and nothing more is sent to the API. Both limits
+  are checked on every click of every page, with a monotonic clock, so changing the machine's clock does not extend a session;
+  a missing or backwards clock reading ends it. Out-of-range or non-numeric settings fall back to the defaults, never to "no limit".
+  Streamlit runs code only when the browser sends something, so a tab nobody touches keeps its key in server memory until its next
+  click (which is refused) or until the tab closes or Streamlit restarts.
 * `HERMES_API_KEY` in the console's environment is **ignored** unless you also set `HERMES_UI_ALLOW_ENV_KEY=true`.
   A shared key would make everyone who can reach the page act as the same person, and a name on a decision must be a person's own
   (SECURITY.md section 5). The opt-in exists for a single-user development machine.
 * If the API itself runs with `HERMES_AUTH_MODE=disabled` (development only), pressing **Continue without a key**
   works, a red banner says authentication is off, and decisions are recorded under the name you type.
+  **With `HERMES_ENV=production` the console has no such button** and never uses `HERMES_API_KEY` from its environment, whatever
+  else is set: in production the only way in is a person's own key.
   Opening the sign-in page sends the API **nothing**: an unauthenticated probe would be a recorded security event.
 
 ## 2. Pages

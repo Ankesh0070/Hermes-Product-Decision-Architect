@@ -7,7 +7,9 @@ revision propose karta hai, **explicit approval** maangta hai, aur tabhi naya **
 - Maths aur validation **code** karta hai (reproducible). Claude sirf proposal likhta hai (structured, Hinglish).
 - Approval ke bina koi decision nahi badalta. Purana version kabhi edit/delete nahi hota (DB triggers + hash chain).
 - Docs: [PRD](docs/PRD.md) | [Architecture](docs/ARCHITECTURE.md) | [Schema](app/schema.sql) |
-  [Security model](docs/SECURITY.md) | [API error contract](docs/API_ERRORS.md) | [Operator console](docs/CONSOLE.md)
+  [Security model](docs/SECURITY.md) | [API error contract](docs/API_ERRORS.md) | [Operator console](docs/CONSOLE.md) |
+  [Deployment guide](docs/DEPLOYMENT.md) | [Operations](docs/OPERATIONS.md) | [Runbook](docs/RUNBOOK.md) |
+  [Incident response](docs/INCIDENT_RESPONSE.md)
 
 ## Setup
 ```powershell
@@ -194,3 +196,29 @@ python -m app.operations check --full          # read-only health check of the d
 
 Settings: `HERMES_DB_PATH`, `HERMES_LOG_FORMAT`, `HERMES_LOG_LEVEL`, `HERMES_STARTUP_CHECKS`, `HERMES_AUTO_MIGRATE`,
 `HERMES_SHUTDOWN_GRACE_SECONDS`, `HERMES_BACKUP_DIR` (defaults are the safe ones; see `.env.example`).
+
+
+## Production readiness (v1.0)
+
+Hermes is built to be **run** by someone who did not write it, and to fail closed when it is configured or damaged badly.
+Start with [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md); the template is [`deploy/production.env.example`](deploy/production.env.example).
+
+```powershell
+python -m app.operations check-config --env-file /etc/hermes/hermes.env     # judge a configuration; exit 3 = errors
+python -m app.operations serve                                              # production refuses to start on any error
+python -m app.operations restore-drill                                      # prove the newest backup restores and starts
+```
+
+| Area | What it does | Details |
+|---|---|---|
+| Configuration | `HERMES_ENV=production` (the default) is judged: no keys, an in-memory or unset database path, checks not `enforce`, docs on, an unlimited rate limit, optional idempotency keys or `DEBUG` logging all **stop the start**. Secrets never appear in output. | OPERATIONS.md section 1a |
+| Authentication | Per-person bearer keys (digests only, with expiry), five roles checked on the server for every route, default deny; console sessions expire. **No SSO or MFA**: the contract is written down. | DEPLOYMENT.md section 4, SECURITY.md |
+| Network | Security headers on every answer, trusted-proxy client address, optional HTTPS refusal and HSTS, exact-origin CORS (none by default). **TLS is the reverse proxy's job.** | DEPLOYMENT.md section 5, SECURITY.md section 12 |
+| Database | One connection used in turn with a bounded wait (this fixed a real duplicate-approval race), schema and append-only triggers verified at every start, backup/restore with a restore drill. | RUNBOOK.md sections 6 and 7 |
+| Reliability | Bounded AI call and database wait, `503` answers that say whether to retry and never burn an `Idempotency-Key`, graceful drain, liveness and readiness probes. | API_ERRORS.md, OPERATIONS.md |
+| Observability | JSON logs with request ids, Prometheus metrics, audit and security events, operator audit trail, recent errors in the console. | OPERATIONS.md, INCIDENT_RESPONSE.md |
+
+**Known limitations, stated plainly:** no TLS in the app; one process and one SQLite file (no pool, no clustering); roles are global;
+rate limits and metrics are per process; revoking a key needs a restart; no SSO/OIDC/MFA; the operator audit file is not tamper-evident;
+**no real Anthropic call, reverse proxy or load test was run to produce this release**, so those are documented assumptions, not
+verified facts (DEPLOYMENT.md section 9). The full lists are in SECURITY.md section 11 and OPERATIONS.md section 10.

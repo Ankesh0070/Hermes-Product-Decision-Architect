@@ -14,6 +14,7 @@ When in doubt, stop writing, preserve the evidence, then recover.
    ```powershell
    curl.exe -s http://127.0.0.1:8000/health/ready          # which check fails, if any
    python -m app.operations check --full                   # database health, hash chains, schema (read-only)
+   python -m app.operations check-config                   # is the configuration still one production accepts
    python -m app.operations list-backups                   # is there a verified backup, and how old is it
    ```
    and the log lines around the first error (`jq 'select(.level=="ERROR" or .level=="WARNING")'`).
@@ -35,7 +36,9 @@ When in doubt, stop writing, preserve the evidence, then recover.
 
 | You see | Most likely | Go to |
 |---|---|---|
+| Process exits at start: `Refusing to start: HERMES_ENV=production and N problem(s)` | The production gate: a setting is unsafe or missing (the message names each one) | Fix the named settings; `python -m app.operations check-config --env-file <file>`. Never set `HERMES_ENV=development` to get round it |
 | Process exits at start with `hash chain broken` | The history was altered outside the app | Section 5 |
+| Process exits at start and the problems mention a missing trigger or `schema:` | The append-only protections were dropped or neutralised, or the file is not from this version | Section 5 (treat as tampering until shown otherwise); never recreate the trigger by hand and carry on |
 | Process exits at start: `supports up to N` | Old code against a newer database | RUNBOOK section 5 (restore + old code, or deploy the new code) |
 | Process exits at start: `migration was interrupted` | A migration was killed half way | Section 6 |
 | Process exits at start: `HERMES_AUTO_MIGRATE is false, so migrate deliberately first` | The database is older and automatic migration is off | RUNBOOK section 4 step 5: run `python -m app.operations migrate` (it backs up first) |
@@ -49,6 +52,10 @@ When in doubt, stop writing, preserve the evidence, then recover.
 | `/health/ready` is 503, `auth` fails | Auth is enforced and no key is loaded | Check the key file; restart after fixing |
 | `/health/ready` is 503, `lifecycle` shows `draining` | A stop is in progress (or a signal arrived) | Normal if you stopped it; otherwise find who sent the signal |
 | 5xx rate up (`hermes_http_errors_total{status=~"5.."}`) | An unexpected failure | Section 8 |
+| `503 UPSTREAM_UNAVAILABLE` on proposals only | The AI service is slow, down, rate limiting or rejecting the key | Section 8 step 6 |
+| `503 SERVICE_UNAVAILABLE` with `Retry-After: 5`, not draining | The database is busy for longer than `HERMES_DB_BUSY_TIMEOUT_MS`, or locked by another process | Section 6 step 3 |
+| `403 HTTPS_REQUIRED` | A client or a proxy path is using plain `http` | Fix the client URL or the proxy's `X-Forwarded-Proto`; do not turn `HERMES_REQUIRE_HTTPS` off |
+| Every client shows the same `client_ip`, and logins lock people out together | `HERMES_TRUSTED_PROXIES` does not match the proxy's address | Fix the setting; check `check-config` warnings |
 | Latency up, no errors | Slow disk, a large audit query, a backup running, CPU | Section 8 |
 | Many `401`/`AUTH_FAILED` from one `client_ip` | Credential guessing | Section 4 |
 | `403 ACTOR_MISMATCH` or `FORBIDDEN` from a valid key | Someone using a key outside its role or name | Section 4 |
@@ -82,7 +89,9 @@ Credential guessing alone (many `AUTH_FAILED`, no success) needs no restore: con
 
 `hash chain broken: product N at version V` means an approved decision was changed after it was written, or the history was
 rewritten. The application cannot do this itself: the database refuses updates and deletes, so someone edited the file
-directly (or dropped the protecting trigger first).
+directly (or dropped the protecting trigger first). **A start that is refused because an append-only trigger is missing or no
+longer raises is the same incident**, caught one step earlier: whoever dropped it could then have rewritten history without the
+chain noticing until the next check. Follow this section, and treat every backup taken since the trigger disappeared as suspect.
 
 1. **Stop writing.** If the service is up, stop it gracefully. Do **not** start it with `HERMES_STARTUP_CHECKS=warn` or `off`
    on this file: that is how a damaged record gets served again.
@@ -139,6 +148,17 @@ and the copy of the crash image is in `<HERMES_BACKUP_DIR>/crash-image-<UTC>/`.
 4. **A flood of 429**: the rate limiter is doing its job. Find the key or address (`GET /security-events?event_type=RATE_LIMITED`:
    logged once per caller per minute), contact the owner, and block at the proxy if it is hostile. Raising the limit is not a fix.
 5. **A flood of 503 with `draining`**: a stop is in progress, or a restart loop. Check the supervisor.
+6. **`UPSTREAM_UNAVAILABLE`** (proposals only; everything else keeps working): the answer carries no provider text on purpose.
+   `GET /security-events?event_type=UPSTREAM_UNAVAILABLE` (auditor) and the log line `proposer unavailable` give the `reason`
+   (`timeout`, `connection`, `http_429`, `http_5xx`, `declined`, `no_structured_output`, `unusable_output`, `api_error`). Retryable
+   reasons come with `Retry-After`; the client may retry with the **same** `Idempotency-Key` (nothing was stored, the key is not used
+   up). `http_401`/`http_403` or a rejected credential means the Anthropic key is wrong or revoked: that is a configuration fix, not a retry.
+   A long outage does not need a restart. People can still prepare drafts and decide on existing proposals.
+
+**Where to see recent errors, fastest first:** the console's **Operations** page (recent security events, including every
+`SERVER_ERROR`); `GET /security-events?limit=100` (auditor key); the log lines with `"level":"ERROR"`; and, for one report from
+one person, the `request_id` in their error answer, which finds the answer, the access-log line, the security event and the audit row
+together. The metrics tell you *how many* (`hermes_http_errors_total`), the request id tells you *which*.
 
 ## 9. Communication
 
@@ -167,8 +187,45 @@ your policy requires, and update this guide if it misled anyone.
 ## 11. What the audit trail can and cannot tell you
 
 * **Can:** who approved or rejected each decision and when; the evidence and validation behind it; the request that did it; every
-  refused or invalid attempt (security events); every request the access log recorded, including reads.
+  refused or invalid attempt (security events); every request the access log recorded, including reads; which operator ran
+  `backup`, `restore`, `migrate` or `restore-drill`, when, on which host and with what outcome (`operator-audit.jsonl` beside the backups).
 * **Cannot:** anything done by editing the database file directly leaves no audit row (that is what the hash chain and the
   start-up check are for); the draft-creation, draft-evidence and AI-proposal steps are not audited (known gap, SECURITY.md section 11); the
   client address is the socket peer, which is your proxy unless you log it there; metrics reset on restart, so use the logs
   for history. A person who holds a valid key is, to Hermes, that person.
+
+
+## 12. The one-page checklist
+
+Print this; section numbers point to the detail.
+
+**First fifteen minutes**
+- [ ] One person in charge; start time written down (1)
+- [ ] `health/ready`, `check --full`, `check-config`, `list-backups` read; first error line found by `request_id` or time (1)
+- [ ] Severity chosen (2); matching section opened (3)
+- [ ] Nothing deleted, nothing restarted as a reflex, `HERMES_STARTUP_CHECKS` still `enforce` (1)
+
+**If the record may be wrong (SEV1: chain broken, trigger missing, unknown decisions)**
+- [ ] Writes stopped; service stopped gracefully (5)
+- [ ] Database folder copied read-only, SHA-256 noted; an unverified backup taken (5)
+- [ ] Extent found: which products, from which version, when (5)
+- [ ] Route to the file closed *before* restoring (5)
+- [ ] Restored from a backup that verifies and predates the incident; `check --full` clean; `restore-drill` clean (RUNBOOK 7)
+- [ ] Gap reconciled with the people who made the decisions (RUNBOOK 7)
+
+**If a key may be exposed (SEV1)**
+- [ ] Key removed or expired, service restarted gracefully (4, RUNBOOK 8)
+- [ ] Everything that key did listed from the audit log and access log (4)
+- [ ] Each decision it made confirmed or re-decided by its named owner (4)
+- [ ] New key issued; the person told; the old one confirmed refused (`401`)
+
+**If the service is down or degraded (SEV2/3)**
+- [ ] Which probe fails and which check inside it (3, 6)
+- [ ] Recent errors read: console Operations page, `GET /security-events`, log by `request_id` (8)
+- [ ] AI outage? Only proposals fail; say so to users (8 step 6)
+- [ ] Rolled back the last deploy if it started with one (RUNBOOK 5)
+
+**Closing**
+- [ ] Timeline written; people told; set-aside files kept until the incident is closed (9, 10)
+- [ ] Review within a week; every action has one owner and a date (10)
+- [ ] This guide corrected if it misled anyone

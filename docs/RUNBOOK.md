@@ -29,9 +29,14 @@ virtual environment active, as the **same user the service runs as** (so file pe
    ```
    Create one `auditor` key for the metrics scraper (`--id prometheus --role auditor`). Store the key file **outside the
    repository**, readable only by the service user.
-4. **Settings.** Create the environment file (or the platform's equivalent) from the production profile in
-   OPERATIONS.md section 1. At minimum `HERMES_API_KEYS_FILE`, `HERMES_DB_PATH` (absolute), `HERMES_BACKUP_DIR` (absolute).
-   Do **not** set `HERMES_ENV`, `HERMES_AUTH_MODE`, `HERMES_STARTUP_CHECKS` or `HERMES_AUTO_MIGRATE`.
+4. **Settings.** Copy `deploy/production.env.example` to a path outside the repository (owner-only) and edit the three paths. The rule
+   list is OPERATIONS.md section 1a. At minimum `HERMES_API_KEYS_FILE`, `HERMES_DB_PATH` (absolute), `HERMES_BACKUP_DIR` (absolute).
+   Do **not** set `HERMES_ENV`, `HERMES_AUTH_MODE`, `HERMES_STARTUP_CHECKS` or `HERMES_AUTO_MIGRATE` to anything but the template's values.
+   **Judge it before starting** (exit `0` = no errors; read every warning):
+   ```powershell
+   python -m app.operations check-config --env-file /etc/hermes/hermes.env
+   ```
+   A production start refuses on any error, so this is the same answer you would get by trying.
 5. **Start.**
    ```powershell
    python -m app.operations serve --host 127.0.0.1 --port 8000
@@ -124,6 +129,18 @@ Also:
 * **Protect them like the database.** They contain every decision and the audit trail.
 * **Keep a long-lived copy** outside the `--keep` window (daily for a month, monthly for a year) if your retention rules require it.
 * **Unverified backups are evidence**, not trash: they are never pruned. Do not delete one until the incident that produced it is closed.
+  A backup counts as unverified when its checksum, its hash chains **or its schema protections** (the append-only triggers) fail.
+* **Schedule the drill** (section 7) right after the backup job, and alert on its exit code too.
+
+**Who ran what.** `backup`, `restore`, `migrate` and `restore-drill` append a `started` and a `finished` line to
+`operator-audit.jsonl` in the backup directory: when, the OS user, the host, the file *names* (never paths or contents), the
+outcome and the exit code. It is written only when the directory already exists (a mistyped `--out` creates nothing), it is a
+plain text file (anyone who can write to the directory can edit it, so it is a record, not proof), and a failed write prints a
+warning on standard error without stopping the operation. **Copy it off the machine with the backups.** To read it:
+
+```powershell
+Get-Content backups\operator-audit.jsonl | ConvertFrom-Json | Where-Object phase -eq finished | Format-Table at, command, user, outcome
+```
 
 ## 7. Restore
 
