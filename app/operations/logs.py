@@ -31,9 +31,9 @@ FORMATS = ("json", "text")
 ROOT_LOGGER = "hermes"
 
 _REDACTIONS = (
-    (re.compile(r"hpk_[A-Za-z0-9_\-]{8,}"), "hpk_[REDACTED]"),
+    (re.compile(r"hpk_[A-Za-z0-9_\-]{8,}", re.IGNORECASE), "hpk_[REDACTED]"),       # case-insensitive: a value may have been upper-cased
     (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=\-]{8,}"), r"\1[REDACTED]"),
-    (re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}"), "sk-ant-[REDACTED]"),
+    (re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}", re.IGNORECASE), "sk-ant-[REDACTED]"),
     (re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key|authorization)\b(\s*=\s*)[^\s&,;\"']{3,}"), r"\1\2[REDACTED]"),
     # JSON-shaped text; the optional backslashes are there because this runs on a line that is already JSON-escaped
     (re.compile(r"(?i)(\\?\"(?:password|passwd|secret|token|api[_-]?key|authorization)\\?\"\s*:\s*\\?\")[^\"\\]+(\\?\")"), r"\1[REDACTED]\2"),

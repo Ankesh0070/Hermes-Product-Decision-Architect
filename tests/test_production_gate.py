@@ -251,6 +251,37 @@ def test_error_messages_never_contain_the_value_of_a_secret(tmp_path):
         assert CANARY_RAW_KEY not in text and CANARY_ANTHROPIC not in text, text
 
 
+# every setting whose bad value is echoed back in an error message
+ECHOING_SETTINGS = ["HERMES_ENV", "HERMES_AUTH_MODE", "HERMES_LOG_FORMAT", "HERMES_LOG_LEVEL", "HERMES_STARTUP_CHECKS",
+                    "HERMES_RATE_LIMIT_PER_MINUTE", "HERMES_MAX_BODY_BYTES", "HERMES_REQUIRE_HTTPS", "HERMES_TRUSTED_PROXIES",
+                    "HERMES_CORS_ALLOWED_ORIGINS", "HERMES_AI_TIMEOUT_SECONDS", "HERMES_HSTS_SECONDS"]
+SECRETS_IN_THE_WRONG_PLACE = {"a key": CANARY_RAW_KEY, "an Anthropic key": CANARY_ANTHROPIC, "a bearer header": "Bearer " + CANARY_RAW_KEY}
+
+
+@pytest.mark.parametrize("what", sorted(SECRETS_IN_THE_WRONG_PLACE))
+@pytest.mark.parametrize("variable", ECHOING_SETTINGS)
+def test_a_secret_pasted_into_the_wrong_setting_is_not_echoed_back_in_the_error(variable, what):
+    """A person who pastes their key into the wrong variable has just put a secret into an error message that will be
+    logged and pasted into a ticket. The message may name the variable; it must not repeat the value, not even the 40
+    characters a truncating message would keep (the old assertion compared the whole key, which truncation hides)."""
+    secret = SECRETS_IN_THE_WRONG_PLACE[what]
+    body = secret.split()[-1]
+    with pytest.raises(ConfigError) as caught:
+        Settings.from_env({variable: secret}).validate()
+    text = str(caught.value)
+    assert variable in text
+    assert body[4:20] not in text and body[:12] not in text, text
+    assert "[REDACTED]" in text, text
+
+
+@pytest.mark.parametrize("secret", [CANARY_RAW_KEY, CANARY_ANTHROPIC], ids=["hermes key", "anthropic key"])
+def test_a_secret_is_redacted_from_log_text_whatever_its_case(secret):
+    from app.operations.logs import redact
+    for variant in (secret, secret.upper(), secret.lower()):
+        out = redact(f"calling with {variant} now")
+        assert variant[4:20] not in out and "[REDACTED]" in out, out
+
+
 def test_check_config_reports_a_malformed_value_as_a_problem_not_a_crash(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("HERMES_RATE_LIMIT_PER_MINUTE", "lots")
     assert cli.main(["check-config"]) == cli.EXIT_PROBLEM

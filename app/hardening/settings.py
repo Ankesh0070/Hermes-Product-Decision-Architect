@@ -29,7 +29,8 @@ class ConfigError(Exception):
     malformed value, a short scrubbed copy of it: a secret pasted into the wrong variable must not end up in a log."""
 
 
-_SECRET_SHAPES = re.compile(r"hpk_[A-Za-z0-9_\-]{4,}|sk-ant-[A-Za-z0-9_\-]{4,}|(?i:bearer)\s+\S+")
+# Case-insensitive on purpose: some settings are upper-cased before they are judged (HERMES_LOG_LEVEL), and an upper-cased key is still a key.
+_SECRET_SHAPES = re.compile(r"hpk_[A-Za-z0-9_\-]{4,}|sk-ant-[A-Za-z0-9_\-]{4,}|bearer\s+\S+", re.IGNORECASE)
 
 
 def _shown(value, limit: int = 40) -> str:
