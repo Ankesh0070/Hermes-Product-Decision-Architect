@@ -1,0 +1,10 @@
+"""tests/test_policy_parity.py: every route has a policy entry, and every policy entry has a route."""
+from secbase.http.starlette_routes import policy_gaps
+
+from myapp.main import create_app, POLICY                # TODO: your factory and your RoutePolicy
+
+
+def test_every_route_has_a_policy_entry_and_every_entry_a_route():
+    without_policy, without_route = policy_gaps(create_app(), POLICY)
+    assert not without_policy, f"routes the Shield would refuse: {without_policy}"
+    assert not without_route, f"policy entries for routes that do not exist: {without_route}"

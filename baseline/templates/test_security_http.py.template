@@ -1,0 +1,11 @@
+"""tests/test_security_http.py: the HTTP security contract, run against your application."""
+import pytest
+
+from secbase.testing.contract import HttpSecurityContract
+from security_support import build_spec                 # tests/security_support.py (see security_support.py.template)
+
+
+class TestHttpSecurity(HttpSecurityContract):
+    @pytest.fixture
+    def spec(self):
+        return build_spec()

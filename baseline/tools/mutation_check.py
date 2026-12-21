@@ -1,0 +1,126 @@
+"""Mutation checks: switch one defence off at a time and confirm the package's own tests notice.
+
+A test suite that passes proves little if it would also pass with the defence removed. This script removes one defence at a
+time (a line is changed in `src/secbase`), runs the tests that should notice, and expects them to FAIL. A mutation that is not
+noticed ("SURVIVED") is a hole in the tests, not a pass.
+
+    cd baseline
+    python tools/mutation_check.py            # all
+    python tools/mutation_check.py M27 M28    # some
+
+SAFETY: it edits files under src/secbase in place and restores each one in a `finally` block, then compares hashes. Run it on a
+clean checkout, with nothing else running tests, and do not interrupt it with kill -9. If it is interrupted, `git checkout
+src` restores the sources. It is a development tool: it is not run by CI and not shipped in the wheel.
+"""
+import hashlib
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src" / "secbase"
+
+SHIELD = ["tests/test_shield.py", "tests/test_contract.py"]
+CHAT = ["tests/test_chat_pipeline.py"]
+RAG_ANS = ["tests/test_rag_answer.py"]
+RET = ["tests/test_rag_retrieval.py", "tests/test_contract.py"]
+ING = ["tests/test_rag_ingest.py", "tests/test_contract.py"]
+TOOLS = ["tests/test_outputguard_tools.py"]
+SCREEN = ["tests/test_screening.py"]
+RED = ["tests/test_profile_redaction.py"]
+
+M = [
+    # ---- HTTP shield
+    ("M01 unlisted route is served", "http/asgi.py", "            elif permission is None:                                        # a route nobody wrote a rule for: fail closed", "            elif False:                                        # mutated", SHIELD),
+    ("M02 authorisation skipped", "http/asgi.py", "            elif not self.authorize(principal, permission):", "            elif False:", SHIELD),
+    ("M03 credential in a body accepted", "http/asgi.py", "        if refused:\n            self.log.record(events.SECRET_REFUSED,", "        if False:\n            self.log.record(events.SECRET_REFUSED,", SHIELD),
+    ("M04 egress redaction off", "http/asgi.py", "            clean = redaction.redact_obj(data, profile=profile)", "            clean = data", SHIELD),
+    ("M05 one huge field can spend more than the scan budget", "http/asgi.py", "            head = text[:budget]", "            head = text", SHIELD),
+    ("M06 unknown paths not counted as probing", "http/asgi.py", "        self._spend_probe(pid, cid, \"unknown_path\")", "        pass", SHIELD),
+    ("M07 authentication failures not counted", "http/asgi.py", "self._count_auth_failure(scope)                            # per client address", "pass                            # per client address", SHIELD),
+    ("M08 instruction-like input costs nothing", "http/asgi.py", "                self._spend_probe(pid, cid, \"instruction_like\")", "                pass", SHIELD),
+    ("M09 body size limit not enforced", "http/asgi.py", "            if size > self.max_body:", "            if False:", SHIELD),
+    ("M10 per-principal rate limit never limits", "core/ratelimit.py", "        if bucket[0] >= 1.0:", "        if True:", SHIELD + ["tests/test_outputguard_tools.py"]),
+    # ---- screening and envelope
+    ("M11 long text screened in the first window only", "core/screening.py", "        if start + MAX_SCAN_CHARS >= limit:", "        if True:", SCREEN),
+    ("M12 data block not escaped", "core/envelope.py", 'body = body.replace("<", "\\\\u003c").replace(">", "\\\\u003e").replace("&", "\\\\u0026")', "body = body", SCREEN + CHAT),
+    ("M13 data block marker is fixed", "core/envelope.py", "    nonce = nonce or secrets.token_hex(8)", '    nonce = nonce or "0000"', SCREEN + CHAT),
+    # ---- chat pipeline and output guard
+    ("M14 output guard bypassed in the pipeline", "pipeline.py", "            clean, notes = self.guard.inspect(text)", "            clean, notes = text, []", CHAT + RAG_ANS),
+    ("M15 hostile message reaches the model", "pipeline.py", "        text = screening.WITHHELD if found.instruction_like or found.incomplete else screening.strip_invisible(message)", "        text = screening.strip_invisible(message)", CHAT),
+    ("M16 hostile history reaches the model", "pipeline.py", "        turns.append({\"role\": role, \"text\": screening.WITHHELD if found.instruction_like else screening.strip_invisible(text)})", "        turns.append({\"role\": role, \"text\": screening.strip_invisible(text)})", CHAT),
+    ("M17 prompt copies tolerated", "core/outputguard.py", "SHINGLE_HITS = 2", "SHINGLE_HITS = 99", TOOLS + CHAT),
+    ("M18 secrets in answers tolerated", "core/outputguard.py", "            if redaction.contains_secret(text, business_text=True, profile=profile):", "            if False:", TOOLS + CHAT),
+    ("M19 internal details in answers tolerated", "core/outputguard.py", "            if any(rule.search(text) for _name, rule in rules):", "            if False:", TOOLS + CHAT),
+    # ---- tools
+    ("M20 tool permission not checked", "core/tools.py", "        if principal is None or not self.authorize(principal, tool.permission):", "        if principal is None:", TOOLS),
+    ("M21 unknown tool arguments accepted", "core/tools.py", "        if extra:\n            raise self._deny(\"unknown_argument\"", "        if False:\n            raise self._deny(\"unknown_argument\"", TOOLS),
+    ("M22 tool results not screened", "core/tools.py", "        if found.instruction_like or found.incomplete:", "        if False:", TOOLS),
+    ("M23 tool handler does not get the caller", "core/tools.py", "raw = tool.handler(principal, **clean) if tool.with_principal else tool.handler(**clean)", "raw = tool.handler(**clean)", TOOLS),
+    ("M24 model request carries any argument", "core/tools.py", "    if extra:\n        raise RequestPolicyViolation(\"model request has arguments", "    if False:\n        raise RequestPolicyViolation(\"model request has arguments", TOOLS),
+    ("M25 paths not confined", "core/tools.py", "    if target != base and base not in target.parents:", "    if False:", TOOLS),
+    ("M26 url host list ignored", "core/tools.py", "    if host not in {h.lower() for h in hosts}:", "    if False:", TOOLS),
+    # ---- retrieval
+    ("M27 tenant filter not sent to the store", "rag/retrieval.py", '        server_filters = {**user_filters, "tenant_id": caller.tenant_id}', "        server_filters = {**user_filters}", RET),
+    ("M28 second check of results off", "rag/retrieval.py", "            if not may_read(chunk, caller):", "            if False:", RET),
+    ("M29 caller-supplied filter keys accepted", "rag/retrieval.py", "        if extra:\n            raise self._deny(caller, \"filter_key\"", "        if False:\n            raise self._deny(caller, \"filter_key\"", RET),
+    ("M30 quarantined chunks served", "rag/retrieval.py", "    if chunk.quarantined or chunk.tenant_id != caller.tenant_id:", "    if chunk.tenant_id != caller.tenant_id:", RET),
+    ("M31 ACL ignored", "rag/retrieval.py", "    return not chunk.acl or caller.id in chunk.acl or bool(set(chunk.acl) & set(caller.groups))", "    return True", RET),
+    ("M32 backend errors escape with the store's text", "rag/retrieval.py", "        except Exception:                                                              # noqa: BLE001 - the store's error text is not for the caller", "        except KeyboardInterrupt:", RET),
+    ("M33 cache key without the tenant", "rag/retrieval.py", "        return (caller.tenant_id, caller.id, tuple(sorted(caller.groups)), query, tuple(sorted((filters or {}).items())))", "        return (query, tuple(sorted((filters or {}).items())))", RET),
+    # ---- ingestion
+    ("M34 raw text not screened before cleaning", "rag/ingest.py", "    whole_categories = set(whole.categories) | set(raw_found.categories)", "    whole_categories = set(whole.categories)", ING),
+    ("M35 hidden HTML text reaches the index", "rag/ingest.py", "        (self.hidden if self._is_hidden() else self.visible).append(data)", "        self.visible.append(data)", ING),
+    ("M36 PDF with active content accepted", "rag/ingest.py", "        if pdf_active_content(data):", "        if False:", ING),
+    ("M37 hidden instruction in a curated document tolerated", "rag/ingest.py", "    doc_quarantine = bool(hidden_found and _instruction_like(hidden_found.categories) and policy.quarantine_on_hidden_instruction)", "    doc_quarantine = False", ING),
+    # ---- answers
+    ("M38 answers need no citation", "rag/citations.py", "    ok = (bool(cited) or not require_citations) and unsupported == 0", "    ok = unsupported == 0", RAG_ANS),
+    ("M39 invented citation ids kept", "rag/citations.py", "        if cid in by_id:", "        if True:", RAG_ANS),
+    ("M40 fabricated quotes pass", "rag/citations.py", "        if len(quote.split()) >= min_quote_words and quote not in supported_text:", "        if False:", RAG_ANS),
+    ("M41 leak guard off", "pipeline.py", "        if leaks and self.strict_leaks:", "        if False:", RAG_ANS + ["tests/test_contract.py"]),
+    # ---- redaction, profile, events
+    ("M42 provider keys not redacted", "core/redaction.py", "def redact_secrets(text: str, *, business_text: bool = False, profile: Profile = DEFAULT) -> str:", "def redact_secrets(text: str, *, business_text: bool = False, profile: Profile = DEFAULT) -> str:\n    return text", RED + SHIELD),
+    ("M43 event fields not scrubbed", "core/events.py", "scrub_fields(detail, self.profile))", "detail)", RED + SHIELD + TOOLS),
+    ("M44 profile accepts any shape", "profile.py", "                if not shape.fullmatch(value):", "                if False:", RED),
+    ("M45 profile accepts non-positive limits", "profile.py", "        if self.default_field_limit < 1 or", "        if False and self.default_field_limit < 1 or", RED),
+]
+
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def main():
+    only = set(sys.argv[1:])
+    files = sorted({SRC / m[1] for m in M})
+    before = {f: digest(f) for f in files}
+    results = []
+    for label, rel, old, new, tests in M:
+        if only and label.split()[0] not in only:
+            continue
+        path = SRC / rel
+        original = path.read_bytes()
+        text = original.decode("utf-8")
+        if text.count(old) != 1:
+            print(f"{label}: SKIPPED (pattern occurs {text.count(old)} times)", flush=True)
+            results.append((label, "SKIPPED"))
+            continue
+        try:
+            path.write_bytes(text.replace(old, new).encode("utf-8"))
+            proc = subprocess.run([sys.executable, "-m", "pytest", *tests, "-q", "-x", "--no-header", "-p", "no:cacheprovider"],
+                                  cwd=ROOT, capture_output=True, text=True, timeout=900)
+            tail = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()][-1:]
+            verdict = "BITES" if proc.returncode != 0 else "SURVIVED  <<<<<<"
+            print(f"{label}: {verdict} | {tail}", flush=True)
+            results.append((label, verdict.split()[0]))
+        finally:
+            path.write_bytes(original)
+    after = {f: digest(f) for f in files}
+    print("restored byte-for-byte:", before == after, flush=True)
+    counts = {}
+    for _l, v in results:
+        counts[v] = counts.get(v, 0) + 1
+    print("summary:", counts, flush=True)
+
+
+main()

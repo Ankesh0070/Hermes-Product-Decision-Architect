@@ -231,3 +231,12 @@ python -m app.operations restore-drill                                      # pr
 rate limits and metrics are per process; revoking a key needs a restart; no SSO/OIDC/MFA; the operator audit file is not tamper-evident;
 **no real Anthropic call, reverse proxy or load test was run to produce this release**, so those are documented assumptions, not
 verified facts (DEPLOYMENT.md section 9). The full lists are in SECURITY.md section 11 and OPERATIONS.md section 10.
+
+## Reusable security baseline
+
+The security controls of this project (secret redaction, prompt-injection screening, output firewall, tool allow-list, route policy,
+rate limits, audit events, RAG isolation) have been separated into a package, [`baseline/`](baseline/README.md), with an
+integration guide, a threat model, a deployment checklist and reusable contract tests, so that other projects can adopt the
+same controls and the same attack tests. This project does **not yet use that package**: its own `app/hardening` code is
+unchanged, and `tests/test_baseline_parity.py` fails if the two ever disagree on the shared attack and benign corpora.
+The package has its own CI job and its own tests (`cd baseline && python -m pytest -q`); the root `pytest` run does not collect them.

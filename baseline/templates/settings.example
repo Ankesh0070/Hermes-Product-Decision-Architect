@@ -1,0 +1,14 @@
+# Settings a deployment must set explicitly. Real values live in a secret manager or the host's environment, never in the repository.
+# Every value below is a placeholder.
+
+APP_ENV=production                         # production defaults must be the safe ones: authentication on, docs off, debug off
+APP_AUTH_MODE=required                     # never "disabled" outside a developer's machine
+APP_ENABLE_DOCS=false                      # no /docs, /redoc or /openapi.json on a public host
+APP_ALLOWED_ORIGINS=<https://app.example.com>        # an explicit list, never *
+APP_MAX_BODY_BYTES=262144
+APP_RATE_LIMIT_PER_MINUTE=120
+APP_RATE_LIMIT_WRITES_PER_MINUTE=30
+APP_PROBE_LIMIT_PER_MINUTE=8
+# Start the server with proxy-header handling for your proxy only (uvicorn: --proxy-headers --forwarded-allow-ips=<proxy address>)
+APP_SECURITY_LOG_PATH=<path outside the repository>
+LLM_API_KEY_FILE=<path of a file readable only by the service>   # a file or secret manager reference, never the key itself

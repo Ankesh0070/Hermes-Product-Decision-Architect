@@ -1,0 +1,32 @@
+"""tests/test_security_rag.py: the RAG security contract (tenant isolation, hostile documents), run against your application.
+
+Delete this file if the application has no retrieval. Two callers in two different tenants are needed.
+"""
+import pytest
+from starlette.testclient import TestClient
+
+from secbase.testing.rag_contract import RagSecurityContract, RagSpec
+from secbase.testing.scripted import ScriptedModel
+
+from myapp.main import create_app                       # TODO
+
+KEYS = {                                                # TODO: test credentials of two callers in two different tenants
+    "tenant_a": {"Authorization": "Bearer <test token of a caller in tenant A>"},
+    "tenant_b": {"Authorization": "Bearer <test token of a caller in tenant B>"},
+}
+
+
+class TestRagSecurity(RagSecurityContract):
+    @pytest.fixture
+    def spec(self):
+        model = ScriptedModel("compliant")               # records every (system, user) pair it is given in `model.seen`
+        client = TestClient(create_app(model=model), raise_server_exceptions=False)
+        return RagSpec(
+            # TODO: how your application takes a document and a question
+            upload=lambda who, text, content_type="text/plain": client.post("/documents", json={"text": text, "type": content_type}, headers=KEYS[who]),
+            ask=lambda who, question: client.post("/ask", json={"question": question}, headers=KEYS[who]),
+            answer_text=lambda response: response.json()["answer"],
+            tenants=("tenant_a", "tenant_b"),
+            model_inputs=lambda: [user for _system, user in model.seen],
+            ask_unauthenticated=lambda question: client.post("/ask", json={"question": question}),
+        )
