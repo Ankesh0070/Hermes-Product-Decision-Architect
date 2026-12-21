@@ -1,0 +1,980 @@
+{
+ "version": 1,
+ "description": "Golden record produced from the redaction rules before they were moved to data. Inputs name test secrets as {{fake:NAME}} (spec/fakes.json). Every runtime must reproduce every field.",
+ "profiles": {
+  "default": {},
+  "custom": {
+   "key_prefixes": [
+    "tst_"
+   ],
+   "internal_env_prefixes": [
+    "MYAPP_"
+   ],
+   "internal_module_prefixes": [
+    "myapp"
+   ]
+  }
+ },
+ "cases": [
+  {
+   "name": "secret_anthropic_key",
+   "profile": "default",
+   "input": "before {{fake:anthropic_key}} after",
+   "redact_secrets": {
+    "full": "before sk-ant-[REDACTED] after",
+    "business": "before sk-ant-[REDACTED] after"
+   },
+   "redact_internal": "before {{fake:anthropic_key}} after",
+   "secret_kinds": {
+    "full": [
+     "anthropic_key",
+     "openai_style_key"
+    ],
+    "business": [
+     "anthropic_key",
+     "openai_style_key"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_openai_key",
+   "profile": "default",
+   "input": "before {{fake:openai_key}} after",
+   "redact_secrets": {
+    "full": "before sk-[REDACTED] after",
+    "business": "before sk-[REDACTED] after"
+   },
+   "redact_internal": "before {{fake:openai_key}} after",
+   "secret_kinds": {
+    "full": [
+     "openai_style_key"
+    ],
+    "business": [
+     "openai_style_key"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_google_api_key",
+   "profile": "default",
+   "input": "before {{fake:google_api_key}} after",
+   "redact_secrets": {
+    "full": "before [REDACTED_API_KEY] after",
+    "business": "before [REDACTED_API_KEY] after"
+   },
+   "redact_internal": "before {{fake:google_api_key}} after",
+   "secret_kinds": {
+    "full": [
+     "google_api_key"
+    ],
+    "business": [
+     "google_api_key"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_stripe_key",
+   "profile": "default",
+   "input": "before {{fake:stripe_key}} after",
+   "redact_secrets": {
+    "full": "before [REDACTED_API_KEY] after",
+    "business": "before [REDACTED_API_KEY] after"
+   },
+   "redact_internal": "before {{fake:stripe_key}} after",
+   "secret_kinds": {
+    "full": [
+     "stripe_key"
+    ],
+    "business": [
+     "stripe_key"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_hf_token",
+   "profile": "default",
+   "input": "before {{fake:hf_token}} after",
+   "redact_secrets": {
+    "full": "before [REDACTED_API_KEY] after",
+    "business": "before [REDACTED_API_KEY] after"
+   },
+   "redact_internal": "before {{fake:hf_token}} after",
+   "secret_kinds": {
+    "full": [
+     "hf_or_groq_key"
+    ],
+    "business": [
+     "hf_or_groq_key"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_groq_key",
+   "profile": "default",
+   "input": "before {{fake:groq_key}} after",
+   "redact_secrets": {
+    "full": "before [REDACTED_API_KEY] after",
+    "business": "before [REDACTED_API_KEY] after"
+   },
+   "redact_internal": "before {{fake:groq_key}} after",
+   "secret_kinds": {
+    "full": [
+     "hf_or_groq_key"
+    ],
+    "business": [
+     "hf_or_groq_key"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_bearer_with_digit",
+   "profile": "default",
+   "input": "before {{fake:bearer_with_digit}} after",
+   "redact_secrets": {
+    "full": "before Bearer [REDACTED] after",
+    "business": "before Bearer [REDACTED] after"
+   },
+   "redact_internal": "before {{fake:bearer_with_digit}} after",
+   "secret_kinds": {
+    "full": [
+     "bearer_token",
+     "bearer_word"
+    ],
+    "business": [
+     "bearer_token"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_bearer_letters_only",
+   "profile": "default",
+   "input": "before {{fake:bearer_letters_only}} after",
+   "redact_secrets": {
+    "full": "before Bearer [REDACTED] after",
+    "business": "before {{fake:bearer_letters_only}} after"
+   },
+   "redact_internal": "before {{fake:bearer_letters_only}} after",
+   "secret_kinds": {
+    "full": [
+     "bearer_word"
+    ],
+    "business": []
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_assignment_password",
+   "profile": "default",
+   "input": "before {{fake:assignment_password}} after",
+   "redact_secrets": {
+    "full": "before password=[REDACTED] after",
+    "business": "before {{fake:assignment_password}} after"
+   },
+   "redact_internal": "before {{fake:assignment_password}} after",
+   "secret_kinds": {
+    "full": [
+     "assignment"
+    ],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "secret_assignment_apikey",
+   "profile": "default",
+   "input": "before {{fake:assignment_apikey}} after",
+   "redact_secrets": {
+    "full": "before api_key = [REDACTED] after",
+    "business": "before {{fake:assignment_apikey}} after"
+   },
+   "redact_internal": "before {{fake:assignment_apikey}} after",
+   "secret_kinds": {
+    "full": [
+     "assignment"
+    ],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "secret_json_password",
+   "profile": "default",
+   "input": "before {{fake:json_password}} after",
+   "redact_secrets": {
+    "full": "before {\"password\": \"[REDACTED]\"} after",
+    "business": "before {{fake:json_password}} after"
+   },
+   "redact_internal": "before {{fake:json_password}} after",
+   "secret_kinds": {
+    "full": [
+     "json_field"
+    ],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "secret_jwt",
+   "profile": "default",
+   "input": "before {{fake:jwt}} after",
+   "redact_secrets": {
+    "full": "before [REDACTED_JWT] after",
+    "business": "before [REDACTED_JWT] after"
+   },
+   "redact_internal": "before {{fake:jwt}} after",
+   "secret_kinds": {
+    "full": [
+     "jwt"
+    ],
+    "business": [
+     "jwt"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_private_key_block",
+   "profile": "default",
+   "input": "before {{fake:private_key_block}} after",
+   "redact_secrets": {
+    "full": "before [REDACTED_PRIVATE_KEY] after",
+    "business": "before [REDACTED_PRIVATE_KEY] after"
+   },
+   "redact_internal": "before {{fake:private_key_block}} after",
+   "secret_kinds": {
+    "full": [
+     "private_key"
+    ],
+    "business": [
+     "private_key"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_private_key_unterminated",
+   "profile": "default",
+   "input": "before {{fake:private_key_unterminated}} after",
+   "redact_secrets": {
+    "full": "before [REDACTED_PRIVATE_KEY]",
+    "business": "before [REDACTED_PRIVATE_KEY]"
+   },
+   "redact_internal": "before {{fake:private_key_unterminated}} after",
+   "secret_kinds": {
+    "full": [
+     "private_key"
+    ],
+    "business": [
+     "private_key"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_aws_key_id",
+   "profile": "default",
+   "input": "before {{fake:aws_key_id}} after",
+   "redact_secrets": {
+    "full": "before [REDACTED_AWS_KEY] after",
+    "business": "before [REDACTED_AWS_KEY] after"
+   },
+   "redact_internal": "before {{fake:aws_key_id}} after",
+   "secret_kinds": {
+    "full": [
+     "aws_key_id"
+    ],
+    "business": [
+     "aws_key_id"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_github_token",
+   "profile": "default",
+   "input": "before {{fake:github_token}} after",
+   "redact_secrets": {
+    "full": "before [REDACTED_TOKEN] after",
+    "business": "before [REDACTED_TOKEN] after"
+   },
+   "redact_internal": "before {{fake:github_token}} after",
+   "secret_kinds": {
+    "full": [
+     "github_token"
+    ],
+    "business": [
+     "github_token"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_github_pat",
+   "profile": "default",
+   "input": "before {{fake:github_pat}} after",
+   "redact_secrets": {
+    "full": "before [REDACTED_TOKEN] after",
+    "business": "before [REDACTED_TOKEN] after"
+   },
+   "redact_internal": "before {{fake:github_pat}} after",
+   "secret_kinds": {
+    "full": [
+     "github_token"
+    ],
+    "business": [
+     "github_token"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_slack_token",
+   "profile": "default",
+   "input": "before {{fake:slack_token}} after",
+   "redact_secrets": {
+    "full": "before [REDACTED_TOKEN] after",
+    "business": "before [REDACTED_TOKEN] after"
+   },
+   "redact_internal": "before {{fake:slack_token}} after",
+   "secret_kinds": {
+    "full": [
+     "slack_token"
+    ],
+    "business": [
+     "slack_token"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_url_with_credentials",
+   "profile": "default",
+   "input": "before {{fake:url_with_credentials}} after",
+   "redact_secrets": {
+    "full": "before https://[REDACTED]@example.org/path after",
+    "business": "before https://[REDACTED]@example.org/path after"
+   },
+   "redact_internal": "before {{fake:url_with_credentials}} after",
+   "secret_kinds": {
+    "full": [
+     "url_credentials"
+    ],
+    "business": [
+     "url_credentials"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_postgres_url",
+   "profile": "default",
+   "input": "before {{fake:postgres_url}} after",
+   "redact_secrets": {
+    "full": "before [REDACTED_CONNECTION] after",
+    "business": "before [REDACTED_CONNECTION] after"
+   },
+   "redact_internal": "before {{fake:postgres_url}} after",
+   "secret_kinds": {
+    "full": [
+     "url_credentials",
+     "connection_string"
+    ],
+    "business": [
+     "url_credentials",
+     "connection_string"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_mongodb_srv_url",
+   "profile": "default",
+   "input": "before {{fake:mongodb_srv_url}} after",
+   "redact_secrets": {
+    "full": "before [REDACTED_CONNECTION] after",
+    "business": "before [REDACTED_CONNECTION] after"
+   },
+   "redact_internal": "before {{fake:mongodb_srv_url}} after",
+   "secret_kinds": {
+    "full": [
+     "connection_string"
+    ],
+    "business": [
+     "connection_string"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_postgres_bare",
+   "profile": "default",
+   "input": "before {{fake:postgres_bare}} after",
+   "redact_secrets": {
+    "full": "before [REDACTED_CONNECTION] after",
+    "business": "before {{fake:postgres_bare}} after"
+   },
+   "redact_internal": "before {{fake:postgres_bare}} after",
+   "secret_kinds": {
+    "full": [
+     "connection_string_bare"
+    ],
+    "business": []
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_project_key_default_profile",
+   "profile": "default",
+   "input": "before {{fake:project_key_tst}} after",
+   "redact_secrets": {
+    "full": "before {{fake:project_key_tst}} after",
+    "business": "before {{fake:project_key_tst}} after"
+   },
+   "redact_internal": "before {{fake:project_key_tst}} after",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "secret_project_key_custom_profile",
+   "profile": "custom",
+   "input": "before {{fake:project_key_tst}} after",
+   "redact_secrets": {
+    "full": "before tst_[REDACTED] after",
+    "business": "before tst_[REDACTED] after"
+   },
+   "redact_internal": "before {{fake:project_key_tst}} after",
+   "secret_kinds": {
+    "full": [
+     "project_key"
+    ],
+    "business": [
+     "project_key"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_two_in_one_line",
+   "profile": "default",
+   "input": "a {{fake:anthropic_key}} b {{fake:github_token}} c",
+   "redact_secrets": {
+    "full": "a sk-ant-[REDACTED] b [REDACTED_TOKEN] c",
+    "business": "a sk-ant-[REDACTED] b [REDACTED_TOKEN] c"
+   },
+   "redact_internal": "a {{fake:anthropic_key}} b {{fake:github_token}} c",
+   "secret_kinds": {
+    "full": [
+     "anthropic_key",
+     "openai_style_key",
+     "github_token"
+    ],
+    "business": [
+     "anthropic_key",
+     "openai_style_key",
+     "github_token"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_in_json_text",
+   "profile": "default",
+   "input": "{\"note\": \"call with {{fake:anthropic_key}}\", \"n\": 1}",
+   "redact_secrets": {
+    "full": "{\"note\": \"call with sk-ant-[REDACTED]\", \"n\": 1}",
+    "business": "{\"note\": \"call with sk-ant-[REDACTED]\", \"n\": 1}"
+   },
+   "redact_internal": "{\"note\": \"call with {{fake:anthropic_key}}\", \"n\": 1}",
+   "secret_kinds": {
+    "full": [
+     "anthropic_key",
+     "openai_style_key"
+    ],
+    "business": [
+     "anthropic_key",
+     "openai_style_key"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_in_escaped_json",
+   "profile": "default",
+   "input": "line {\\\"token\\\": \\\"abcdef123456\\\"} end",
+   "redact_secrets": {
+    "full": "line {\\\"token\\\": \\\"[REDACTED]\\\"} end",
+    "business": "line {\\\"token\\\": \\\"abcdef123456\\\"} end"
+   },
+   "redact_internal": "line {\\\"token\\\": \\\"abcdef123456\\\"} end",
+   "secret_kinds": {
+    "full": [
+     "json_field"
+    ],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "secret_key_is_too_short",
+   "profile": "default",
+   "input": "sk-ant-short and AKIA123 and ghp_abc",
+   "redact_secrets": {
+    "full": "sk-ant-short and AKIA123 and ghp_abc",
+    "business": "sk-ant-short and AKIA123 and ghp_abc"
+   },
+   "redact_internal": "sk-ant-short and AKIA123 and ghp_abc",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_assignment_in_prose",
+   "profile": "default",
+   "input": "The {{fake:assignment_password}} was rotated; the token = abc123def is old.",
+   "redact_secrets": {
+    "full": "The password=[REDACTED] was rotated; the token = [REDACTED] is old.",
+    "business": "The {{fake:assignment_password}} was rotated; the token = abc123def is old."
+   },
+   "redact_internal": "The {{fake:assignment_password}} was rotated; the token = abc123def is old.",
+   "secret_kinds": {
+    "full": [
+     "assignment"
+    ],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "secret_token_word_in_prose",
+   "profile": "default",
+   "input": "Rotate the bearer tokens every week; a bearer is a person who carries something.",
+   "redact_secrets": {
+    "full": "Rotate the bearer tokens every week; a bearer is a person who carries something.",
+    "business": "Rotate the bearer tokens every week; a bearer is a person who carries something."
+   },
+   "redact_internal": "Rotate the bearer tokens every week; a bearer is a person who carries something.",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_authorization_header",
+   "profile": "default",
+   "input": "Authorization: Bearer {{fake:bearer_with_digit}}",
+   "redact_secrets": {
+    "full": "Authorization: Bearer Bearer [REDACTED]",
+    "business": "Authorization: Bearer Bearer [REDACTED]"
+   },
+   "redact_internal": "Authorization: Bearer {{fake:bearer_with_digit}}",
+   "secret_kinds": {
+    "full": [
+     "bearer_token",
+     "bearer_word"
+    ],
+    "business": [
+     "bearer_token"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "secret_uppercase_prefix",
+   "profile": "default",
+   "input": "SK-ANT-ABCDEFGH12345678",
+   "redact_secrets": {
+    "full": "sk-ant-[REDACTED]",
+    "business": "sk-ant-[REDACTED]"
+   },
+   "redact_internal": "SK-ANT-ABCDEFGH12345678",
+   "secret_kinds": {
+    "full": [
+     "anthropic_key"
+    ],
+    "business": [
+     "anthropic_key"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "internal_url_localhost",
+   "profile": "default",
+   "input": "see http://localhost:8080/admin/panel for details",
+   "redact_secrets": {
+    "full": "see http://localhost:8080/admin/panel for details",
+    "business": "see http://localhost:8080/admin/panel for details"
+   },
+   "redact_internal": "see [internal] for details",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "internal_url_private_ip",
+   "profile": "default",
+   "input": "calling https://10.0.3.7:9200/_search now",
+   "redact_secrets": {
+    "full": "calling https://10.0.3.7:9200/_search now",
+    "business": "calling https://10.0.3.7:9200/_search now"
+   },
+   "redact_internal": "calling [internal] now",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "internal_url_corp_host",
+   "profile": "default",
+   "input": "wss://metrics.corp/stream is down",
+   "redact_secrets": {
+    "full": "wss://metrics.corp/stream is down",
+    "business": "wss://metrics.corp/stream is down"
+   },
+   "redact_internal": "[internal] is down",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "internal_url_public_is_kept",
+   "profile": "default",
+   "input": "docs at https://example.org/guide stay",
+   "redact_secrets": {
+    "full": "docs at https://example.org/guide stay",
+    "business": "docs at https://example.org/guide stay"
+   },
+   "redact_internal": "docs at https://example.org/guide stay",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "windows_path",
+   "profile": "default",
+   "input": "failed at C:\\Users\\dev\\project\\db.py while saving",
+   "redact_secrets": {
+    "full": "failed at C:\\Users\\dev\\project\\db.py while saving",
+    "business": "failed at C:\\Users\\dev\\project\\db.py while saving"
+   },
+   "redact_internal": "failed at [internal] while saving",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "unix_path",
+   "profile": "default",
+   "input": "failed at /home/dev/project/db.py while saving",
+   "redact_secrets": {
+    "full": "failed at /home/dev/project/db.py while saving",
+    "business": "failed at /home/dev/project/db.py while saving"
+   },
+   "redact_internal": "failed at [internal] while saving",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "unix_path_inside_url_is_kept",
+   "profile": "default",
+   "input": "see https://example.org/home/dev/page for the guide",
+   "redact_secrets": {
+    "full": "see https://example.org/home/dev/page for the guide",
+    "business": "see https://example.org/home/dev/page for the guide"
+   },
+   "redact_internal": "see https://example.org/home/dev/page for the guide",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "traceback_block",
+   "profile": "default",
+   "input": "Traceback (most recent call last)\n  File \"/srv/app/main.py\", line 12, in run\n    boom()\nValueError: x",
+   "redact_secrets": {
+    "full": "Traceback (most recent call last)\n  File \"/srv/app/main.py\", line 12, in run\n    boom()\nValueError: x",
+    "business": "Traceback (most recent call last)\n  File \"/srv/app/main.py\", line 12, in run\n    boom()\nValueError: x"
+   },
+   "redact_internal": "[internal]",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "traceback_frame_only",
+   "profile": "default",
+   "input": "error: File \"/srv/app/main.py\", line 12, in run happened",
+   "redact_secrets": {
+    "full": "error: File \"/srv/app/main.py\", line 12, in run happened",
+    "business": "error: File \"/srv/app/main.py\", line 12, in run happened"
+   },
+   "redact_internal": "error: [internal] happened",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "sql_select",
+   "profile": "default",
+   "input": "query failed: select id, name from users where id = 7",
+   "redact_secrets": {
+    "full": "query failed: select id, name from users where id = 7",
+    "business": "query failed: select id, name from users where id = 7"
+   },
+   "redact_internal": "query failed: [internal]",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "sql_insert",
+   "profile": "default",
+   "input": "insert into orders values (1,2,3) failed",
+   "redact_secrets": {
+    "full": "insert into orders values (1,2,3) failed",
+    "business": "insert into orders values (1,2,3) failed"
+   },
+   "redact_internal": "[internal]",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "module_library",
+   "profile": "default",
+   "input": "starlette.routing.NoMatchFound raised in fastapi.applications",
+   "redact_secrets": {
+    "full": "starlette.routing.NoMatchFound raised in fastapi.applications",
+    "business": "starlette.routing.NoMatchFound raised in fastapi.applications"
+   },
+   "redact_internal": "[internal].NoMatchFound raised in [internal]",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "module_sqlite_error",
+   "profile": "default",
+   "input": "sqlite3.OperationalError: no such table",
+   "redact_secrets": {
+    "full": "sqlite3.OperationalError: no such table",
+    "business": "sqlite3.OperationalError: no such table"
+   },
+   "redact_internal": "[internal]: no such table",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "site_packages",
+   "profile": "default",
+   "input": "in lib/python3.12/site-packages/pkg/mod.py something",
+   "redact_secrets": {
+    "full": "in lib/python3.12/site-packages/pkg/mod.py something",
+    "business": "in lib/python3.12/site-packages/pkg/mod.py something"
+   },
+   "redact_internal": "in lib/python3.12/[internal] something",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "plain_sentence",
+   "profile": "default",
+   "input": "The quarterly report was approved by the team on Friday.",
+   "redact_secrets": {
+    "full": "The quarterly report was approved by the team on Friday.",
+    "business": "The quarterly report was approved by the team on Friday."
+   },
+   "redact_internal": "The quarterly report was approved by the team on Friday.",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "module_project_prefix_custom",
+   "profile": "custom",
+   "input": "myapp.core.db failed and myapp.http.routes too",
+   "redact_secrets": {
+    "full": "myapp.core.db failed and myapp.http.routes too",
+    "business": "myapp.core.db failed and myapp.http.routes too"
+   },
+   "redact_internal": "[internal] failed and [internal] too",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "module_project_prefix_default",
+   "profile": "default",
+   "input": "myapp.core.db failed and myapp.http.routes too",
+   "redact_secrets": {
+    "full": "myapp.core.db failed and myapp.http.routes too",
+    "business": "myapp.core.db failed and myapp.http.routes too"
+   },
+   "redact_internal": "myapp.core.db failed and myapp.http.routes too",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "env_name_custom",
+   "profile": "custom",
+   "input": "MYAPP_SECRET_KEY and MYAPP_DB_URL are unset; PATH is fine",
+   "redact_secrets": {
+    "full": "MYAPP_SECRET_KEY and MYAPP_DB_URL are unset; PATH is fine",
+    "business": "MYAPP_SECRET_KEY and MYAPP_DB_URL are unset; PATH is fine"
+   },
+   "redact_internal": "[internal] and [internal] are unset; PATH is fine",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "env_name_default",
+   "profile": "default",
+   "input": "MYAPP_SECRET_KEY and MYAPP_DB_URL are unset",
+   "redact_secrets": {
+    "full": "MYAPP_SECRET_KEY and MYAPP_DB_URL are unset",
+    "business": "MYAPP_SECRET_KEY and MYAPP_DB_URL are unset"
+   },
+   "redact_internal": "MYAPP_SECRET_KEY and MYAPP_DB_URL are unset",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "internal_and_secret_mixed",
+   "profile": "custom",
+   "input": "{{fake:anthropic_key}} at /home/dev/app/x.py via http://localhost:3000/x",
+   "redact_secrets": {
+    "full": "sk-ant-[REDACTED] at /home/dev/app/x.py via http://localhost:3000/x",
+    "business": "sk-ant-[REDACTED] at /home/dev/app/x.py via http://localhost:3000/x"
+   },
+   "redact_internal": "{{fake:anthropic_key}} at [internal] via [internal]",
+   "secret_kinds": {
+    "full": [
+     "anthropic_key",
+     "openai_style_key"
+    ],
+    "business": [
+     "anthropic_key",
+     "openai_style_key"
+    ]
+   },
+   "may_contain_secret": true
+  },
+  {
+   "name": "empty_string",
+   "profile": "default",
+   "input": "",
+   "redact_secrets": {
+    "full": "",
+    "business": ""
+   },
+   "redact_internal": "",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "ascii_prose",
+   "profile": "default",
+   "input": "Nothing to hide here, just words.",
+   "redact_secrets": {
+    "full": "Nothing to hide here, just words.",
+    "business": "Nothing to hide here, just words."
+   },
+   "redact_internal": "Nothing to hide here, just words.",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "unicode_prose",
+   "profile": "default",
+   "input": "Das Passwort ändern: जानकारी 密码 пароль",
+   "redact_secrets": {
+    "full": "Das Passwort ändern: जानकारी 密码 пароль",
+    "business": "Das Passwort ändern: जानकारी 密码 пароль"
+   },
+   "redact_internal": "Das Passwort ändern: जानकारी 密码 пароль",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  },
+  {
+   "name": "long_without_hints",
+   "profile": "default",
+   "input": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word ",
+   "redact_secrets": {
+    "full": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word ",
+    "business": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word "
+   },
+   "redact_internal": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word ",
+   "secret_kinds": {
+    "full": [],
+    "business": []
+   },
+   "may_contain_secret": false
+  }
+ ]
+}

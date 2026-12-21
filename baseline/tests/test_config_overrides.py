@@ -47,7 +47,7 @@ def test_every_override_is_documented():
 
 def test_an_override_does_not_work_for_another_setting():
     data = {"version": 1, "project": {"name": "shop-api", "kind": "api", "level": "L0"}, "limits": {"rate_read_per_min": 0},
-            "overrides": [{"id": "limits.large_body", "reason": "documented for the audit trail", "owner": "ankesh", "expires": "2027-01-10"}]}
+            "overrides": [{"id": "limits.large_body", "reason": "documented for the audit trail", "owner": "platform-team", "expires": "2027-01-10"}]}
     codes = {i.code for i in validate_config(data, today=TODAY)}
     assert "needs_override" in codes and "unused_override" in codes
 
@@ -56,7 +56,7 @@ def test_limits_of_override_life_depend_on_the_environment():
     def case(environment, expires):
         return {"version": 1, "project": {"name": "shop-api", "kind": "api", "level": "L0", "environment": environment},
                 "limits": {"rate_read_per_min": 0},
-                "overrides": [{"id": "rate.unlimited", "reason": "documented for the audit trail", "owner": "ankesh", "expires": expires}]}
+                "overrides": [{"id": "rate.unlimited", "reason": "documented for the audit trail", "owner": "platform-team", "expires": expires}]}
     assert not [i for i in validate_config(case("development", "2027-10-01"), today=TODAY) if i.level == "error"]
     assert [i.code for i in validate_config(case("production", "2027-10-01"), today=TODAY) if i.level == "error"] == ["override_too_long"]
     assert not [i for i in validate_config(case("production", "2027-03-01"), today=TODAY) if i.level == "error"]
@@ -65,7 +65,7 @@ def test_limits_of_override_life_depend_on_the_environment():
 
 def test_today_is_the_last_valid_day():
     data = {"version": 1, "project": {"name": "shop-api", "kind": "api", "level": "L0"}, "limits": {"rate_read_per_min": 0},
-            "overrides": [{"id": "rate.unlimited", "reason": "documented for the audit trail", "owner": "ankesh", "expires": "2026-12-21"}]}
+            "overrides": [{"id": "rate.unlimited", "reason": "documented for the audit trail", "owner": "platform-team", "expires": "2026-12-21"}]}
     codes = {i.code for i in validate_config(data, today=date(2026, 12, 21))}
     assert "override_expired" not in codes and "override_expiring" in codes
     assert "override_expired" in {i.code for i in validate_config(data, today=date(2026, 12, 22))}
@@ -73,7 +73,7 @@ def test_today_is_the_last_valid_day():
 
 def test_a_config_with_overrides_still_builds_and_keeps_them():
     data = {"version": 1, "project": {"name": "shop-api", "kind": "api", "level": "L0"}, "limits": {"rate_read_per_min": 0},
-            "overrides": [{"id": "rate.unlimited", "reason": "documented for the audit trail", "owner": "ankesh", "expires": "2027-01-10"}]}
+            "overrides": [{"id": "rate.unlimited", "reason": "documented for the audit trail", "owner": "platform-team", "expires": "2027-01-10"}]}
     cfg = parse_config(data, today=TODAY)
     assert [(o.id, o.expires) for o in cfg.overrides] == [("rate.unlimited", date(2027, 1, 10))]
     assert cfg.expired_overrides(date(2027, 1, 11)) == cfg.overrides

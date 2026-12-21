@@ -20,10 +20,10 @@ What this is not: a proof that no secret can get out. It recognises *shapes*; a 
 caught only where a field's NAME says it is secret (events.scrub_fields) or where it never entered the system.
 Project-specific key prefixes and internal names come from the `Profile`.
 """
-import re
 from functools import lru_cache
 from typing import Any, NamedTuple, Pattern
 
+from .. import rules as _rules
 from ..profile import DEFAULT, Profile
 
 MAX_DEPTH = 12
@@ -36,81 +36,28 @@ class Rule(NamedTuple):
     business_safe: bool        # may run over text people wrote (answers, stored notes) without mangling ordinary prose
 
 
-_TOKEN = r"[A-Za-z0-9._~+/=\-]"
+_FILE = _rules.load("redaction")          # the patterns, replacements and hints are data: spec/rules/redaction.json
 
-_BASE_SECRET_RULES = (
-    Rule("anthropic_key", re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}", re.I), "sk-ant-[REDACTED]", True),
-    Rule("openai_style_key", re.compile(r"\bsk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_\-]{24,}"), "sk-[REDACTED]", True),
-    Rule("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"), "[REDACTED_API_KEY]", True),
-    Rule("stripe_key", re.compile(r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"), "[REDACTED_API_KEY]", True),
-    Rule("hf_or_groq_key", re.compile(r"\b(?:hf_[A-Za-z0-9]{30,}|gsk_[A-Za-z0-9]{40,})"), "[REDACTED_API_KEY]", True),
-    Rule("bearer_token", re.compile(rf"(?i)\b(bearer\s+)(?=[A-Za-z0-9._~+/=\-]*\d){_TOKEN}{{16,}}"), r"\1[REDACTED]", True),
-    Rule("bearer_word", re.compile(rf"(?i)\b(bearer\s+){_TOKEN}{{8,}}"), r"\1[REDACTED]", False),
-    Rule("assignment", re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key|authorization)\b(\s*=\s*)[^\s&,;\"']{3,}"),
-         r"\1\2[REDACTED]", False),
-    # JSON-shaped text; the optional backslashes are there because this can run on a line that is already JSON-escaped
-    Rule("json_field", re.compile(r"(?i)(\\?\"(?:password|passwd|secret|token|api[_-]?key|authorization)\\?\"\s*:\s*\\?\")[^\"\\]+(\\?\")"),
-         r"\1[REDACTED]\2", False),
-    Rule("jwt", re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"), "[REDACTED_JWT]", True),
-    Rule("private_key", re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z]+ )*PRIVATE KEY-----|$)"),
-         "[REDACTED_PRIVATE_KEY]", True),
-    Rule("aws_key_id", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]", True),
-    Rule("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})\b"), "[REDACTED_TOKEN]", True),
-    Rule("slack_token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"), "[REDACTED_TOKEN]", True),
-    # a URL with a user name and password in front of the host: those two are the secret, the rest is just an address
-    Rule("url_credentials", re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{1,24}://)[^\s/:@\"'<>]{1,100}:[^\s/@\"'<>]{1,200}@"), r"\1[REDACTED]@", True),
-    Rule("connection_string", re.compile(
-        r"(?i)\b(?:sqlite|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|mssql|oracle)(?:\+[a-z0-9]+)?://[^\s\"'<>]{1,200}"),
-         "[REDACTED_CONNECTION]", True),
-    Rule("connection_string_bare", re.compile(
-        r"(?i)\b(?:sqlite|postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|amqps?|mssql):[^\s/\"'<>=][^\s\"'<>]{2,200}"),
-         "[REDACTED_CONNECTION]", False),
-)
 
-_HOST_INTERNAL = (r"localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|"
-                  r"172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|\[::1\]|"
-                  r"[a-z0-9\-]+(?:\.[a-z0-9\-]+)*\.(?:internal|local|lan|corp|intranet|home\.arpa)")
+def _as_rules(compiled) -> tuple:
+    return tuple(Rule(c.id, c.pattern, c.attrs["replacement"], c.attrs["business_safe"]) for c in compiled)
 
-_LIBRARIES = ("starlette", "fastapi", "pydantic", "uvicorn", "anthropic", "streamlit", "httpx", "anyio", "flask", "werkzeug",
-              "django", "sqlalchemy", "langchain", "llama_index", "openai", "chromadb", "faiss", "psycopg2", "pymongo")
 
-_BASE_INTERNAL_RULES = (
-    Rule("internal_url", re.compile(rf"(?i)\b(?:https?|wss?|ftp)://(?:{_HOST_INTERNAL})(?::\d{{1,5}})?[^\s\"'<>]*"),
-         "[internal]", False),
-    Rule("windows_path", re.compile(r"(?i)\b[a-z]:\\(?:[^\s\\/:*?\"<>|]+\\)*[^\s\\/:*?\"<>|]*"), "[internal]", False),
-    Rule("unix_path", re.compile(r"(?<![\w.:/-])/(?:home|Users|var|etc|opt|tmp|usr|root|srv|mnt|proc|workspace|app|data)/[^\s\"'<>:;,)]+"),
-         "[internal]", False),
-    Rule("traceback", re.compile(r"Traceback \(most recent call last\)[\s\S]*|File \"[^\"]+\", line \d+(?:, in \S+)?"), "[internal]", False),
-    Rule("sql_text", re.compile(r"(?i)\b(?:select\s+[\w*,\s.\"]{1,80}\s+from|insert\s+into|delete\s+from|update\s+\w+\s+set|pragma\s+\w+)\b[^\n]{0,120}"),
-         "[internal]", False),
-)
-
+# The rules that do not depend on the project (the project's own are added by the templates in the file, in the order written).
+_BASE_SECRET_RULES = _as_rules(_rules.static(_FILE.groups["secret"]))
+_BASE_INTERNAL_RULES = _as_rules(_rules.static(_FILE.groups["internal"]))
 # Anything that cannot possibly match is skipped without running a dozen regexes over a large body.
-_BASE_HINTS = ("sk-", "sk_", "rk_", "aiza", "hf_", "gsk_", "bearer", "-----begin", "eyj", "akia", "asia", "ghp_", "gho_", "ghu_",
-               "ghs_", "ghr_", "github_pat_", "xox", "://", "sqlite:", "postgres", "mysql", "mongodb", "redis", "amqp", "mssql",
-               "oracle:", "mariadb")
+_BASE_HINTS = _FILE.lists["hints"]
 
 
 @lru_cache(maxsize=64)
 def secret_rules(profile: Profile = DEFAULT) -> tuple:
-    own = tuple(Rule("project_key", re.compile(re.escape(p) + r"[A-Za-z0-9_\-]{8,}", re.I), p + "[REDACTED]", True)
-                for p in profile.key_prefixes)
-    return own + _BASE_SECRET_RULES
+    return _as_rules(_rules.expand(_FILE.groups["secret"], profile))
 
 
 @lru_cache(maxsize=64)
 def internal_rules(profile: Profile = DEFAULT) -> tuple:
-    rules = list(_BASE_INTERNAL_RULES)
-    modules = "|".join(re.escape(m) for m in profile.internal_module_prefixes)
-    libs = "|".join(_LIBRARIES)
-    own = rf"(?:(?:{modules})(?:\.[a-z_][a-z0-9_]*){{1,4}}|" if modules else "(?:"
-    rules.append(Rule("module_path", re.compile(
-        rf"\b{own}sqlite3\.[A-Za-z]+Error|[\w.\-]*site-packages[\w./\\\-]*|(?:{libs})(?:\.[a-z_][a-z0-9_]*){{1,4}})\b"),
-        "[internal]", False))
-    names = [re.escape(p) + r"[A-Z0-9_]{2,}" for p in profile.internal_env_prefixes]
-    if names:
-        rules.append(Rule("env_name", re.compile(r"\b(?:" + "|".join(names) + r")\b"), "[internal]", False))
-    return tuple(rules)
+    return _as_rules(_rules.expand(_FILE.groups["internal"], profile))
 
 
 @lru_cache(maxsize=64)

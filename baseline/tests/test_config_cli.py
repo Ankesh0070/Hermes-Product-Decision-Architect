@@ -82,7 +82,7 @@ def test_validate_exit_codes(tmp_path, capsys):
 
 def test_strict_makes_warnings_fail(tmp_path, capsys):
     data = preset("api")
-    data["overrides"] = [{"id": "rate.unlimited", "reason": "documented for the audit trail", "owner": "ankesh",
+    data["overrides"] = [{"id": "rate.unlimited", "reason": "documented for the audit trail", "owner": "platform-team",
                           "expires": (date.today() + timedelta(days=30)).isoformat()}]
     path = tmp_path / "c.json"
     path.write_text(json.dumps(data), encoding="utf-8")
@@ -94,7 +94,7 @@ def test_strict_makes_warnings_fail(tmp_path, capsys):
 def test_validate_uses_the_date_it_is_given(tmp_path):
     data = preset("api")
     data["limits"] = {"rate_read_per_min": 0}
-    data["overrides"] = [{"id": "rate.unlimited", "reason": "documented for the audit trail", "owner": "ankesh", "expires": "2027-01-10"}]
+    data["overrides"] = [{"id": "rate.unlimited", "reason": "documented for the audit trail", "owner": "platform-team", "expires": "2027-01-10"}]
     path = tmp_path / "c.json"
     path.write_text(json.dumps(data), encoding="utf-8")
     assert validate_file(str(path), today=date(2026, 12, 21))[0] == 0

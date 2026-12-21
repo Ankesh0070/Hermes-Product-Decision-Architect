@@ -7,6 +7,8 @@ name = "secbase"
 version = "0.1.0"
 description = "A reusable security baseline for LLM and RAG applications: prompt-injection defence, secret redaction, output firewall, tool allow-list, route policy, abuse controls, RAG isolation and adversarial tests."
 readme = "README.md"
+license = { text = "Apache-2.0" }
+classifiers = ["License :: OSI Approved :: Apache Software License"]
 requires-python = ">=3.10"
 # The core uses the standard library only. Adapters bring their own dependency (extras below).
 dependencies = []
@@ -22,7 +24,7 @@ secbase = "secbase.__main__:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-secbase = ["py.typed"]
+secbase = ["py.typed", "rules_data/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

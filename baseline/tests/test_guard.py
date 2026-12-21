@@ -172,7 +172,7 @@ def test_auth_failure_limit_is_enforced():
 
 def test_zero_rate_means_unlimited_only_with_an_override():
     data = config_data(limits={"rate_read_per_min": 0},
-                       overrides=[{"id": "rate.unlimited", "reason": "load test in staging only", "owner": "ankesh", "expires": "2027-01-10"}])
+                       overrides=[{"id": "rate.unlimited", "reason": "load test in staging only", "owner": "platform-team", "expires": "2027-01-10"}])
     _, client, _, _ = build(data)
     assert all(client.get("/me", headers=auth("tok-member")).status_code == 200 for _ in range(30))
     with pytest.raises(ConfigError):
@@ -324,8 +324,8 @@ def test_rag_options_come_from_the_file():
     assert opts["profile"] is guard.profile and opts["log"] is guard.log
     lenient = config_data(project={"name": "shop-api", "kind": "rag", "level": "L2"},
                           rag={"require_citations": False, "strict_leaks": False},
-                          overrides=[{"id": "rag.no_citations", "reason": "answers are cited by the UI instead", "owner": "ankesh", "expires": "2027-01-10"},
-                                     {"id": "rag.lenient_leaks", "reason": "internal demo corpus, no private data", "owner": "ankesh", "expires": "2027-01-10"}])
+                          overrides=[{"id": "rag.no_citations", "reason": "answers are cited by the UI instead", "owner": "platform-team", "expires": "2027-01-10"},
+                                     {"id": "rag.lenient_leaks", "reason": "internal demo corpus, no private data", "owner": "platform-team", "expires": "2027-01-10"}])
     opts = Guard(parse_config(lenient, today=TODAY), today=TODAY).rag_options()
     assert opts["require_citations"] is False and opts["strict_leaks"] is False
 
@@ -338,19 +338,19 @@ def test_vocabulary_reaches_the_engine():
 
 def test_active_overrides_are_recorded_at_every_start():
     data = config_data(limits={"rate_read_per_min": 0},
-                       overrides=[{"id": "rate.unlimited", "reason": "load test in staging only", "owner": "ankesh", "expires": "2027-01-10"}])
+                       overrides=[{"id": "rate.unlimited", "reason": "load test in staging only", "owner": "platform-team", "expires": "2027-01-10"}])
     sink = events.MemorySink()
     Guard(parse_config(data, today=TODAY), sink=sink, today=TODAY)
     started = [e for e in sink.events if e.type == events.OVERRIDE_ACTIVE]
     assert len(started) == 1
     assert started[0].severity == "warn"
-    assert started[0].detail == {"override": "rate.unlimited", "owner": "ankesh", "expires": "2027-01-10", "days_left": 20}
+    assert started[0].detail == {"override": "rate.unlimited", "owner": "platform-team", "expires": "2027-01-10", "days_left": 20}
     assert not [e for e in sink.events if e.type != events.OVERRIDE_ACTIVE]
 
 
 def test_an_override_that_expires_after_the_file_was_checked_stops_the_start():
     data = config_data(limits={"rate_read_per_min": 0},
-                       overrides=[{"id": "rate.unlimited", "reason": "load test in staging only", "owner": "ankesh", "expires": "2027-01-10"}])
+                       overrides=[{"id": "rate.unlimited", "reason": "load test in staging only", "owner": "platform-team", "expires": "2027-01-10"}])
     cfg = parse_config(data, today=TODAY)
     Guard(cfg, today=date(2027, 1, 10))                                  # the last valid day
     with pytest.raises(ConfigError) as caught:
@@ -370,7 +370,7 @@ def test_external_rate_store_needs_a_limiter():
 
 def test_no_sink_is_a_null_sink_and_needs_its_override():
     data = config_data(audit={"sinks": []},
-                       overrides=[{"id": "audit.no_sink", "reason": "events are collected by the platform", "owner": "ankesh", "expires": "2027-01-10"}])
+                       overrides=[{"id": "audit.no_sink", "reason": "events are collected by the platform", "owner": "platform-team", "expires": "2027-01-10"}])
     guard = Guard(parse_config(data, today=TODAY), today=TODAY)
     assert isinstance(guard.log.sink, NullSink) if hasattr(guard.log, "sink") else True
     guard.log.record(events.SUSPICIOUS_INPUT, correlation_id="c1")       # must not raise
@@ -400,7 +400,7 @@ def test_emitted_events_match_the_event_schema():
     schema = json.loads((Path(__file__).resolve().parents[1] / "spec" / "events.schema.json").read_text(encoding="utf-8"))
     checker = jsonschema.Draft202012Validator(schema)
     data = config_data(limits={"rate_read_per_min": 0},
-                       overrides=[{"id": "rate.unlimited", "reason": "load test in staging only", "owner": "ankesh", "expires": "2027-01-10"}])
+                       overrides=[{"id": "rate.unlimited", "reason": "load test in staging only", "owner": "platform-team", "expires": "2027-01-10"}])
     guard, client, sink, _ = build(data)
     client.get("/admin/stats", headers=auth("tok-member"))
     client.get("/me", headers=auth("bad"))
