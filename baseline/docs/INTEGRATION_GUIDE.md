@@ -30,6 +30,11 @@ PROFILE = Profile(name="myproject", key_prefixes=("mpk_",), internal_env_prefixe
 
 Done when: `python -m secbase check . --key-prefix mpk_` runs and reports nothing, or only things you can explain.
 
+**Or describe it in a file.** Instead of writing the `Profile`, the route policy and the tool definitions in code, a project can keep them
+in one JSON file and build the engine from it: `secbase init --kind api`, edit, `secbase validate-config secbase.config.json`, then
+`Guard(load_config(...))` (sections 3, 5 and 6 below show what each piece does; `Guard.shield`, `Guard.tool_runner` and
+`Guard.rag_options` build them from the file). Every setting, the secure defaults and the override rules are in [CONFIG.md](CONFIG.md).
+
 ## 3. L0: the HTTP shield
 
 Write the policy table. One line per route; the value is the permission the caller must hold, or `PUBLIC`.

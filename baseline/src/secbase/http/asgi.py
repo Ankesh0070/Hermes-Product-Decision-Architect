@@ -81,7 +81,7 @@ class Shield:
                  inline_scan_bytes: int = 8 * 1024):
         self.app, self.policy, self.resolver = app, policy, resolver
         self.authenticate, self.authorize, self.log, self.profile = authenticate, authorize, log, profile
-        self.limiter = limiter or InMemoryRateLimiter()
+        self.limiter = limiter if limiter is not None else InMemoryRateLimiter()      # an empty shared limiter is still the one to use
         self.probes = ProbeAllowance(self.limiter, probe_limit_per_minute)
         self.principal_id = principal_id or (lambda p: str(getattr(p, "id", p)))
         self.rate_read, self.rate_write = rate_limit_per_minute, rate_limit_writes_per_minute

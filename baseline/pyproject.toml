@@ -13,10 +13,10 @@ dependencies = []
 
 [project.optional-dependencies]
 asgi = ["starlette>=0.37"]
-test = ["pytest>=8.0", "fastapi>=0.110", "httpx>=0.27", "starlette>=0.37"]
+test = ["pytest>=8.0", "fastapi>=0.110", "httpx>=0.27", "starlette>=0.37", "jsonschema>=4.18"]
 
 [project.scripts]
-secbase = "secbase.cli.check:main"
+secbase = "secbase.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

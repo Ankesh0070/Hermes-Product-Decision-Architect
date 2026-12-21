@@ -44,6 +44,7 @@ Then follow [docs/INTEGRATION_GUIDE.md](docs/INTEGRATION_GUIDE.md). The shortest
 |---|---|
 | [docs/BASELINE.md](docs/BASELINE.md) | first: what each part does, and what it guarantees and does not |
 | [docs/INTEGRATION_GUIDE.md](docs/INTEGRATION_GUIDE.md) | wiring it into a project, with code |
+| [docs/CONFIG.md](docs/CONFIG.md) | describing a project in one JSON file (`secbase init`, `secbase validate-config`), every setting, the overrides |
 | [docs/RAG_SECURITY.md](docs/RAG_SECURITY.md) | any project that stores or retrieves documents |
 | [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) | the generic threat model the controls answer |
 | [docs/DEPLOYMENT_CHECKLIST.md](docs/DEPLOYMENT_CHECKLIST.md) | before the first production use |

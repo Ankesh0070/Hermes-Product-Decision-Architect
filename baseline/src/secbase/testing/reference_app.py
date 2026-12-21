@@ -76,7 +76,7 @@ def create_app(*, tokens: Mapping[str, Principal], model: Callable[[str, str], s
                backend: Optional[InMemoryBackend] = None, boom_message: str = "database password=hunter2 at /srv/app/db.py",
                shield_options: Optional[dict] = None) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)           # no schema or docs in production
-    sink = sink or events.MemorySink()
+    sink = sink if sink is not None else events.MemorySink()
     log = events.SecurityLog(sink, profile)
     backend = backend or InMemoryBackend()
     guard = outputguard.OutputGuard(profile)

@@ -1,0 +1,4220 @@
+{
+ "version": 1,
+ "description": "Every runtime must give exactly these error and warning codes for these configurations on the given date. `schema` says whether spec/config.schema.json accepts the file (a file the schema rejects must also have errors).",
+ "cases": [
+  {
+   "name": "valid_minimal",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "tiny-app",
+     "kind": "web",
+     "level": "L0"
+    }
+   },
+   "errors": [],
+   "warnings": []
+  },
+  {
+   "name": "valid_full",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [],
+   "warnings": []
+  },
+  {
+   "name": "valid_production_short_override",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "production"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     },
+     {
+      "match": "POST /hook",
+      "access": "public"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "overrides": [
+     {
+      "id": "routes.public_write",
+      "reason": "documented for the audit trail",
+      "owner": "ankesh",
+      "expires": "2027-01-20"
+     }
+    ]
+   },
+   "errors": [],
+   "warnings": []
+  },
+  {
+   "name": "valid_serverless_external_store",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "deployment": {
+     "target": "vercel",
+     "rate_store": "external"
+    }
+   },
+   "errors": [],
+   "warnings": []
+  },
+  {
+   "name": "not_an_object",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": [],
+   "errors": [
+    "wrong_type"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "missing_project",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": {
+    "version": 1
+   },
+   "errors": [
+    "missing_key"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "unknown_top_level_key",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "limts": {}
+   },
+   "errors": [
+    "unknown_key"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "typo_inside_limits",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "limits": {
+     "rate_read_per_minute": 5
+    }
+   },
+   "errors": [
+    "unknown_key"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "version_two",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": {
+    "version": 2,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [
+    "bad_value"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "version_is_text",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": {
+    "version": "1",
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [
+    "wrong_type"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "bad_kind",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "website",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [
+    "bad_value"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "bad_name_uppercase",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "Shop",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [
+    "bad_value"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "bool_where_number_expected",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "limits": {
+     "rate_read_per_min": true
+    }
+   },
+   "errors": [
+    "wrong_type"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "body_bytes_too_big",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "limits": {
+     "body_bytes": 70000000
+    }
+   },
+   "errors": [
+    "bad_value"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "vocabulary_list_is_text",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": "shk_"
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [
+    "wrong_type"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "route_unknown_role",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /x",
+      "access": "role:ghost"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [
+    "unknown_role"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "route_bad_access_word",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /x",
+      "access": "everyone"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [
+    "bad_value"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "route_duplicate",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /x",
+      "access": "public"
+     },
+     {
+      "match": "GET /x",
+      "access": "authenticated"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [
+    "duplicate"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "route_wildcard",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /files/*",
+      "access": "public"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [
+    "bad_value"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "route_dot_dot",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /a/../b",
+      "access": "public"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [
+    "bad_value"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "route_tenant_scoped_but_public",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /x",
+      "access": "public",
+      "tenant_scoped": true
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [
+    "bad_value"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "tenant_scoped_without_tenant_key",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ]
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [
+    "tenant_key_missing"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "public_write_needs_override",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "POST /hook",
+      "access": "public"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [
+    "needs_override"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "public_write_with_override",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "POST /hook",
+      "access": "public"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "overrides": [
+     {
+      "id": "routes.public_write",
+      "reason": "documented for the audit trail",
+      "owner": "ankesh",
+      "expires": "2027-01-15"
+     }
+    ]
+   },
+   "errors": [],
+   "warnings": []
+  },
+  {
+   "name": "override_expired",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "limits": {
+     "rate_read_per_min": 0
+    },
+    "overrides": [
+     {
+      "id": "rate.unlimited",
+      "reason": "documented for the audit trail",
+      "owner": "ankesh",
+      "expires": "2026-12-01"
+     }
+    ]
+   },
+   "errors": [
+    "override_expired"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "override_too_long_in_production",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "production"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "limits": {
+     "rate_read_per_min": 0
+    },
+    "overrides": [
+     {
+      "id": "rate.unlimited",
+      "reason": "documented for the audit trail",
+      "owner": "ankesh",
+      "expires": "2027-06-01"
+     }
+    ]
+   },
+   "errors": [
+    "override_too_long"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "override_expiring_soon",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "limits": {
+     "rate_read_per_min": 0
+    },
+    "overrides": [
+     {
+      "id": "rate.unlimited",
+      "reason": "documented for the audit trail",
+      "owner": "ankesh",
+      "expires": "2026-12-30"
+     }
+    ]
+   },
+   "errors": [],
+   "warnings": [
+    "override_expiring"
+   ]
+  },
+  {
+   "name": "override_unknown_id",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "overrides": [
+     {
+      "id": "everything.off",
+      "reason": "documented for the audit trail",
+      "owner": "ankesh",
+      "expires": "2027-01-15"
+     }
+    ]
+   },
+   "errors": [
+    "unknown_override"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "override_unused",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "overrides": [
+     {
+      "id": "rate.unlimited",
+      "reason": "documented for the audit trail",
+      "owner": "ankesh",
+      "expires": "2027-01-15"
+     }
+    ]
+   },
+   "errors": [],
+   "warnings": [
+    "unused_override"
+   ]
+  },
+  {
+   "name": "override_duplicate",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "limits": {
+     "rate_read_per_min": 0
+    },
+    "overrides": [
+     {
+      "id": "rate.unlimited",
+      "reason": "documented for the audit trail",
+      "owner": "ankesh",
+      "expires": "2027-01-15"
+     },
+     {
+      "id": "rate.unlimited",
+      "reason": "documented for the audit trail",
+      "owner": "ankesh",
+      "expires": "2027-01-15"
+     }
+    ]
+   },
+   "errors": [
+    "duplicate"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "override_not_a_real_date",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "limits": {
+     "rate_read_per_min": 0
+    },
+    "overrides": [
+     {
+      "id": "rate.unlimited",
+      "reason": "documented for the audit trail",
+      "owner": "ankesh",
+      "expires": "2026-02-31"
+     }
+    ]
+   },
+   "errors": [
+    "invalid_date",
+    "needs_override"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "override_reason_too_short",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "limits": {
+     "rate_read_per_min": 0
+    },
+    "overrides": [
+     {
+      "id": "rate.unlimited",
+      "reason": "short",
+      "owner": "ankesh",
+      "expires": "2027-01-15"
+     }
+    ]
+   },
+   "errors": [
+    "bad_value",
+    "needs_override"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "override_missing_owner",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "limits": {
+     "rate_read_per_min": 0
+    },
+    "overrides": [
+     {
+      "id": "rate.unlimited",
+      "reason": "documented for the audit trail",
+      "expires": "2027-01-15"
+     }
+    ]
+   },
+   "errors": [
+    "missing_key",
+    "needs_override"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "rate_zero_needs_override",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "limits": {
+     "rate_read_per_min": 0
+    }
+   },
+   "errors": [
+    "needs_override"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "rate_zero_with_override",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "limits": {
+     "rate_read_per_min": 0
+    },
+    "overrides": [
+     {
+      "id": "rate.unlimited",
+      "reason": "documented for the audit trail",
+      "owner": "ankesh",
+      "expires": "2027-01-15"
+     }
+    ]
+   },
+   "errors": [],
+   "warnings": []
+  },
+  {
+   "name": "large_body_needs_override",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "limits": {
+     "body_bytes": 2000000
+    }
+   },
+   "errors": [
+    "needs_override"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "large_body_with_override",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "limits": {
+     "body_bytes": 2000000
+    },
+    "overrides": [
+     {
+      "id": "limits.large_body",
+      "reason": "documented for the audit trail",
+      "owner": "ankesh",
+      "expires": "2027-01-15"
+     }
+    ]
+   },
+   "errors": [],
+   "warnings": []
+  },
+  {
+   "name": "serverless_memory_store_needs_override",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "deployment": {
+     "target": "vercel"
+    }
+   },
+   "errors": [
+    "needs_override"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "serverless_memory_store_with_override",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "deployment": {
+     "target": "vercel"
+    },
+    "overrides": [
+     {
+      "id": "rate.memory_store_serverless",
+      "reason": "documented for the audit trail",
+      "owner": "ankesh",
+      "expires": "2027-01-15"
+     }
+    ]
+   },
+   "errors": [],
+   "warnings": []
+  },
+  {
+   "name": "serverless_memory_store_but_rate_limits_off",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "deployment": {
+     "target": "vercel"
+    },
+    "limits": {
+     "rate_read_per_min": 0,
+     "rate_write_per_min": 0
+    },
+    "overrides": [
+     {
+      "id": "rate.unlimited",
+      "reason": "documented for the audit trail",
+      "owner": "ankesh",
+      "expires": "2027-01-15"
+     }
+    ]
+   },
+   "errors": [],
+   "warnings": []
+  },
+  {
+   "name": "audit_no_sink_needs_override",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "audit": {
+     "sinks": []
+    }
+   },
+   "errors": [
+    "needs_override"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "audit_no_sink_with_override",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "audit": {
+     "sinks": []
+    },
+    "overrides": [
+     {
+      "id": "audit.no_sink",
+      "reason": "documented for the audit trail",
+      "owner": "ankesh",
+      "expires": "2027-01-15"
+     }
+    ]
+   },
+   "errors": [],
+   "warnings": []
+  },
+  {
+   "name": "rag_without_citations_with_override",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L2",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "rag": {
+     "require_citations": false
+    },
+    "overrides": [
+     {
+      "id": "rag.no_citations",
+      "reason": "documented for the audit trail",
+      "owner": "ankesh",
+      "expires": "2027-01-15"
+     }
+    ]
+   },
+   "errors": [],
+   "warnings": []
+  },
+  {
+   "name": "rag_lenient_leaks_with_override",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L2",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "rag": {
+     "strict_leaks": false
+    },
+    "overrides": [
+     {
+      "id": "rag.lenient_leaks",
+      "reason": "documented for the audit trail",
+      "owner": "ankesh",
+      "expires": "2027-01-15"
+     }
+    ]
+   },
+   "errors": [],
+   "warnings": []
+  },
+  {
+   "name": "tool_http_scheme_with_override",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "t",
+      "access": "authenticated",
+      "args": {
+       "u": {
+        "kind": "url",
+        "hosts": [
+         "example.org"
+        ],
+        "schemes": [
+         "http"
+        ]
+       }
+      }
+     }
+    ],
+    "overrides": [
+     {
+      "id": "tools.http_url",
+      "reason": "documented for the audit trail",
+      "owner": "ankesh",
+      "expires": "2027-01-15"
+     }
+    ]
+   },
+   "errors": [],
+   "warnings": []
+  },
+  {
+   "name": "audit_unknown_sink",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "audit": {
+     "sinks": [
+      "carrier-pigeon"
+     ]
+    }
+   },
+   "errors": [
+    "bad_value"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "deployment_bad_target",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "deployment": {
+     "target": "mainframe"
+    }
+   },
+   "errors": [
+    "bad_value"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "tool_arg_without_kind",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "t",
+      "access": "authenticated",
+      "args": {
+       "a": {}
+      }
+     }
+    ]
+   },
+   "errors": [
+    "missing_key"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "tool_public_access",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "t",
+      "access": "public"
+     }
+    ]
+   },
+   "errors": [
+    "bad_value"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "tool_tenant_scoped_without_principal",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "t",
+      "access": "authenticated",
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [
+    "tenant_scoped_needs_principal"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "tool_url_without_hosts",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "t",
+      "access": "authenticated",
+      "args": {
+       "u": {
+        "kind": "url"
+       }
+      }
+     }
+    ]
+   },
+   "errors": [
+    "missing_key"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "tool_path_without_root",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "t",
+      "access": "authenticated",
+      "args": {
+       "p": {
+        "kind": "path"
+       }
+      }
+     }
+    ]
+   },
+   "errors": [
+    "missing_key"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "tool_enum_without_choices",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "t",
+      "access": "authenticated",
+      "args": {
+       "e": {
+        "kind": "enum"
+       }
+      }
+     }
+    ]
+   },
+   "errors": [
+    "missing_key"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "tool_http_scheme_needs_override",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "t",
+      "access": "authenticated",
+      "args": {
+       "u": {
+        "kind": "url",
+        "hosts": [
+         "example.org"
+        ],
+        "schemes": [
+         "http"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "errors": [
+    "needs_override"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "tool_rate_zero_needs_override",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "t",
+      "access": "authenticated",
+      "per_minute": 0
+     }
+    ]
+   },
+   "errors": [
+    "needs_override"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "tool_duplicate_name",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "t",
+      "access": "authenticated"
+     },
+     {
+      "name": "t",
+      "access": "authenticated"
+     }
+    ]
+   },
+   "errors": [
+    "duplicate"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "tool_invalid_regex",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "t",
+      "access": "authenticated",
+      "args": {
+       "a": {
+        "kind": "str",
+        "pattern": "("
+       }
+      }
+     }
+    ]
+   },
+   "errors": [
+    "invalid_pattern"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "tool_field_that_does_not_fit_the_kind",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "t",
+      "access": "authenticated",
+      "args": {
+       "a": {
+        "kind": "bool",
+        "max_len": 5
+       }
+      }
+     }
+    ]
+   },
+   "errors": [
+    "unknown_key"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "tool_with_valid_url_arg",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "t",
+      "access": "authenticated",
+      "args": {
+       "u": {
+        "kind": "url",
+        "hosts": [
+         "example.org"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "errors": [],
+   "warnings": []
+  },
+  {
+   "name": "tools_at_level_zero",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L0",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [
+    "level_too_low"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "rag_section_at_level_one",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ],
+    "rag": {
+     "require_citations": true
+    }
+   },
+   "errors": [
+    "level_too_low"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "rag_kind_needs_level_two",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "rag",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [
+    "level_too_low"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "agent_kind_at_level_zero",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "bot",
+     "kind": "agent",
+     "level": "L0"
+    }
+   },
+   "errors": [
+    "level_too_low"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "mobile_with_routes",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "phone-app",
+     "kind": "mobile",
+     "level": "L0"
+    },
+    "routes": [
+     {
+      "match": "GET /x",
+      "access": "public"
+     }
+    ]
+   },
+   "errors": [
+    "not_allowed_for_kind"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "rag_without_citations_needs_override",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L2",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "rag": {
+     "require_citations": false
+    }
+   },
+   "errors": [
+    "needs_override"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "rag_lenient_leaks_needs_override",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L2",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "rag": {
+     "strict_leaks": false
+    }
+   },
+   "errors": [
+    "needs_override"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "roles_reserved_word",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "public"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [],
+    "tools": []
+   },
+   "errors": [
+    "bad_value"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "roles_duplicate",
+   "today": "2026-12-21",
+   "schema": false,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "shk_"
+     ],
+     "internal_env_prefixes": [
+      "SHOP_"
+     ],
+     "authority_nouns": [
+      "refund"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "member"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [
+    "duplicate"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "vocabulary_prefix_too_short",
+   "today": "2026-12-21",
+   "schema": true,
+   "config": {
+    "version": 1,
+    "project": {
+     "name": "shop-api",
+     "kind": "api",
+     "level": "L1",
+     "environment": "development"
+    },
+    "vocabulary": {
+     "key_prefixes": [
+      "x"
+     ]
+    },
+    "auth": {
+     "roles": [
+      "member",
+      "admin"
+     ],
+     "tenant_key": "org_id"
+    },
+    "routes": [
+     {
+      "match": "GET /health",
+      "access": "public"
+     },
+     {
+      "match": "GET /orders/{order_id}",
+      "access": "role:member",
+      "tenant_scoped": true
+     },
+     {
+      "match": "POST /orders",
+      "access": "role:member"
+     }
+    ],
+    "tools": [
+     {
+      "name": "lookup_order",
+      "access": "role:member",
+      "args": {
+       "order_id": {
+        "kind": "uuid"
+       }
+      },
+      "with_principal": true,
+      "tenant_scoped": true
+     }
+    ]
+   },
+   "errors": [
+    "invalid_vocabulary"
+   ],
+   "warnings": []
+  }
+ ]
+}
