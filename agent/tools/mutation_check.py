@@ -52,9 +52,10 @@ M = [
     ("M26 the model's note beside a call is not capped", L, "text[:MAX_NOTE_CHARS]", "text", ALL),
     ("M27 the run's correlation id is not passed to the tool runner", L, "correlation_id=cid)\n                except ToolDenied:", "correlation_id=\"\")\n                except ToolDenied:", ALL),
     ("M28 a withheld tool result is traced as ok", L, 'outcome = "withheld" if result.withheld else ("flagged" if result.flagged else "ok")', 'outcome = "ok"', ALL),
-    ("M29 limits are not range-checked", "types.py", "if value <= 0 or value > ceiling:", "if False:", ALL),
+    ("M29 limits are not range-checked", "types.py", "if not (0 < value <= ceiling):", "if False:", ALL),
     ("M30 a boolean is accepted as a limit", "types.py", "if isinstance(value, bool) or not isinstance(value, int if whole else (int, float)):", "if not isinstance(value, int if whole else (int, float)):", ALL),
     ("M31 every tool call gets the same number", L, 'call_id = f"call_{st.calls}"', 'call_id = "call_1"', ALL),
+    ("M32 a NaN limit is accepted (the old two-comparison check)", "types.py", "if not (0 < value <= ceiling):", "if value <= 0 or value > ceiling:", ALL),
 ]
 
 

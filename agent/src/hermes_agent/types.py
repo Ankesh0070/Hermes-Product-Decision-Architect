@@ -75,8 +75,10 @@ class Limits:
             whole = name != "max_seconds"
             if isinstance(value, bool) or not isinstance(value, int if whole else (int, float)):
                 raise ValueError(f"{name} must be a number")
-            if value <= 0 or value > ceiling:
-                raise ValueError(f"{name} must be between 1 and {ceiling}")
+            # one chain on purpose: every comparison with NaN is False, so `value <= 0 or value > ceiling` let NaN through,
+            # and a NaN wall clock is a wall clock that never expires. Here NaN fails the chain, and so do 0, negatives and infinity.
+            if not (0 < value <= ceiling):
+                raise ValueError(f"{name} must be a finite number above 0 and at most {ceiling}")
 
 
 @dataclass(frozen=True)

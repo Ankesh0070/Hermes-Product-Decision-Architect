@@ -7,10 +7,28 @@ from hermes_agent.types import HARD
 
 
 @pytest.mark.parametrize("name", sorted(HARD))
-@pytest.mark.parametrize("bad", [0, -1, True, "5", None, 10 ** 9])
+@pytest.mark.parametrize("bad", [0, -1, True, "5", None, 10 ** 9, float("nan"), float("inf"), float("-inf"), 0.0, -0.0])
 def test_a_limit_that_is_zero_negative_not_a_number_or_beyond_its_ceiling_is_refused(name, bad):
     with pytest.raises(ValueError):
         Limits(**{name: bad})
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), 0, 0.0, -0.0, -1, -0.001, 3600.01, 10 ** 400])
+def test_a_wall_clock_that_is_not_finite_not_positive_or_beyond_its_ceiling_is_refused(bad):
+    with pytest.raises(ValueError):
+        Limits(max_seconds=bad)
+
+
+@pytest.mark.parametrize("good", [0.001, 1, 59.5, 120, 3600, 3600.0])
+def test_a_wall_clock_that_is_finite_positive_and_within_its_ceiling_is_accepted(good):
+    assert Limits(max_seconds=good).max_seconds == good
+
+
+def test_a_run_started_with_a_valid_tiny_wall_clock_really_stops():
+    clock = Clock()
+    app = App(ScriptedModel([use(call("slow")), use(call("echo", text="never"))]), clock=clock, limits=Limits(max_seconds=0.001))
+    result = app.run()
+    assert (result.stop, result.detail) == (Stop.BUDGET, "seconds") and app.calls == [("slow",)]
 
 
 def test_the_defaults_are_inside_the_ceilings():
