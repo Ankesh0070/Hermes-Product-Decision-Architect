@@ -47,7 +47,8 @@ never imports one.
 
 ## What this slice does not do
 
-- **No planning of its own.** The model decides each step; the loop only bounds it. A plan as validated data is slice A2.
+- **No planning of its own.** In `Agent` the model decides each step; the loop only bounds it. A plan as validated data, with
+  approval gates, is `PlannedAgent` (slice A2): [AGENT_PLANNING.md](AGENT_PLANNING.md).
 - **No files, no code execution, no memory.** Slices A3, A4, A5. Until then the only tools are the ones an application registers.
 - **No real provider.** Tests use a scripted model. A model that is persuaded to misbehave is the case the loop is tested against;
   how often a real model misbehaves is not measured here.
@@ -58,12 +59,13 @@ never imports one.
 - **Calls run one at a time.** No parallel tool calls.
 - **Arguments from untrusted text.** If a tool result (data) influences what the model asks for next, that call is still held to the
   allow-list, the caller's permission and the argument schema, but a call that is *allowed* and *well formed* will run. The loop
-  cannot tell that the model was nudged; keep dangerous tools behind permissions the caller does not have, and, later, behind approval (A2).
+  cannot tell that the model was nudged; keep dangerous tools behind permissions the caller does not have, or use `PlannedAgent`,
+  where such a tool needs approval.
 - **The task screening can refuse an honest task** that happens to read like an attack (for example one that quotes an injection
   string to study it). The run then ends with `input_refused`; nothing runs.
 - **It does not check that an answer is true.** Self-verification is slice A6.
 
 ## Tests
 
-`pytest` in this folder (140 tests, standard library + secbase only). `python tools/mutation_check.py` switches 31 defences off one
-at a time and expects the tests to notice; it is a development tool and is not run by CI.
+`pytest` in this folder (standard library + secbase only). `python tools/mutation_check.py` switches defences off one at a time
+and expects the tests to notice; it is a development tool and is not run by CI.

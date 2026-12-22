@@ -21,7 +21,7 @@ def imports(tree):
 
 
 def test_the_package_has_the_files_it_should():
-    assert {f.name for f in FILES} >= {"__init__.py", "loop.py", "types.py", "testing.py"}
+    assert {f.name for f in FILES} >= {"__init__.py", "loop.py", "types.py", "testing.py", "plan.py", "planner.py", "approval.py"}
 
 
 def test_only_the_standard_library_and_secbase_are_imported():

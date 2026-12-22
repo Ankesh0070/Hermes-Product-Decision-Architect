@@ -1,7 +1,8 @@
 """A small application for the tests: a few tools, a caller with permissions, a security log, and an agent wired together."""
 from dataclasses import dataclass, field
 
-from hermes_agent import Agent, Limits
+from hermes_agent import Agent, Limits, PlannedAgent
+from hermes_agent.testing import ScriptedModel, say
 from secbase.core import events
 from secbase.core.tools import Param, Tool, ToolRegistry, ToolRunner
 from secbase.testing.fakes import build
@@ -101,3 +102,27 @@ class App:
             out.extend(m.content for m in transcript)
             out.append(repr(tools))
         return "\n".join(out)
+
+
+class PlannedApp(App):
+    """The same application, with the planned agent. `turns` are the model replies after the plan."""
+
+    def __init__(self, plan, *turns, approver=None, policy=None, limits: Limits = Limits(), clock: Clock = None, model=None,
+                 authorize=None):
+        self.calls: list = []
+        self.sink = events.MemorySink()
+        self.clock = clock or Clock()
+        self.model = model or ScriptedModel([say(plan) if isinstance(plan, str) else plan, *turns])
+        self.registry = make_registry(self.calls, self.clock)
+        runner = ToolRunner(self.registry, authorize=authorize or (lambda p, perm: perm in p.permissions),
+                            log=events.SecurityLog(self.sink))
+        extra = {"policy": policy} if policy else {}
+        self.agent = PlannedAgent(self.model, runner, approver=approver, limits=limits, log=events.SecurityLog(self.sink),
+                                  clock=self.clock, **extra)
+
+    def run(self, task="Do the task and report.", principal=WRITER, **kwargs):
+        return self.agent.run(principal, task, **kwargs)
+
+    def shown(self, index: int) -> str:
+        """What the model was shown in its `index`-th call (0 is the planning call)."""
+        return "\n".join(m.content for m in self.model.seen[index][1])

@@ -6,6 +6,7 @@ test can assert what the model was, and was not, given.
 
     model = ScriptedModel([use(call("lookup", id=3)), say("The answer is 7.")])
 """
+import json
 from typing import Any, Callable
 
 from .types import ToolCall, Turn
@@ -53,6 +54,40 @@ class RepeatingModel:
     def __call__(self, system: str, transcript: tuple, tools: tuple):
         self.seen.append((system, transcript, tools))
         return self.turn
+
+
+def step_reason(id: str, title: str = "", after: tuple = ()) -> dict:
+    return {"id": id, "title": title or id, "kind": "reason", "depends_on": list(after)}
+
+
+def step_tool(id: str, *tools: str, title: str = "", after: tuple = (), max_calls: Any = None) -> dict:
+    step = {"id": id, "title": title or id, "kind": "tool", "tools": list(tools), "depends_on": list(after)}
+    if max_calls is not None:
+        step["max_calls"] = max_calls
+    return step
+
+
+def step_fixed(id: str, tool: str, title: str = "", after: tuple = (), **arguments: Any) -> dict:
+    return {"id": id, "title": title or id, "kind": "fixed_call", "call": {"name": tool, "arguments": arguments},
+            "depends_on": list(after)}
+
+
+def plan_json(*steps: dict, goal: str = "carry out the task") -> str:
+    return json.dumps({"version": 1, "goal": goal, "steps": list(steps)})
+
+
+class ScriptedApprover:
+    """Answers in order (an Exception is raised); after the last one, keeps giving it. `seen` keeps every request."""
+
+    def __init__(self, *answers: Any):
+        self.answers, self.seen = list(answers) or [True], []
+
+    def __call__(self, principal: Any, request: Any):
+        self.seen.append(request)
+        answer = self.answers[min(len(self.seen), len(self.answers)) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
 
 Script = Callable[[str, tuple, tuple], Any]
