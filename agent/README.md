@@ -11,4 +11,5 @@ Status: slices A1 (the loop kernel, `Agent`), A2 (planned runs, `PlannedAgent`) 
 ```
 pip install ./baseline ./agent[test]
 cd agent && python -m pytest -q
+cd agent && python -m evals          # offline evaluation with a scripted model: see evals/README.md
 ```
