@@ -82,3 +82,27 @@ jobs:
         run: |
           pip install ./baseline "./agent[test]"
           cd agent && python -m pytest -q
+
+  adapter:
+    # The Claude adapter (adapters/claude/). Offline: a fake client. No provider SDK is installed and no secret is given.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Installs and imports in a clean environment with no provider SDK
+        run: |
+          python -m venv "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/pip" install ./baseline ./agent ./adapters/claude
+          "$RUNNER_TEMP/clean/bin/python" -c "import hermes_claude_adapter; print(hermes_claude_adapter.__version__)"
+          "$RUNNER_TEMP/clean/bin/python" -c "import importlib.util as u; assert u.find_spec('anthropic') is None"
+          "$RUNNER_TEMP/clean/bin/python" -m secbase check adapters/claude
+      - name: Adapter test suite
+        run: |
+          pip install ./baseline ./agent "./adapters/claude[test]"
+          cd adapters/claude && python -m pytest -q

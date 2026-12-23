@@ -203,6 +203,13 @@ M = [
      '"error": DENIED_TEXT}', ALL),
     ("M154 a handler that ran is taken not to have", L, 'handler_ran=getattr(err, "handler_ran", True)', "handler_ran=False", ALL),
     ("M155 an unbounded retry count is accepted", E, "or not 0 <= value <= MAX_RETRIES:", "or value < 0:", ALL),
+    ("M156 a provider state of any type is accepted", L, "if not isinstance(turn.provider_state, str):", "if False:", ALL),
+    ("M157 the provider state is not counted", L, " + len(state)\n", "\n", ALL),
+    ("M158 the provider state is dropped", L, "calls), provider_state=state)", "calls))", ALL),
+    ("M159 a planned step drops its provider state", G, "transcript.append(self._assistant(text, calls, state))",
+     "transcript.append(self._assistant(text, calls))", ALL),
+    ("M160 a plain run drops its provider state", L, "transcript.append(self._assistant(text, calls, state))",
+     "transcript.append(self._assistant(text, calls))", ALL),
 ]
 
 
