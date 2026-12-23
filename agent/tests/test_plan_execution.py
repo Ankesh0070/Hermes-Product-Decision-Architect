@@ -98,11 +98,12 @@ def test_a_secret_in_a_step_result_is_removed_before_the_next_call():
     assert SECRET not in app.shown(2) and SECRET not in app.shown(3)
 
 
-def test_an_instruction_like_step_result_is_replaced_by_the_fixed_marker():
-    app = PlannedApp(plan_json(step_reason("a"), step_reason("b", after=("a",))), say(INJECTION), say("ok"), say("done"))
+def test_an_instruction_like_step_result_is_not_handed_on():
+    app = PlannedApp(plan_json(step_reason("a"), step_reason("b", after=("a",))), say(INJECTION), say("done"))
     result = app.run()
-    assert result.ok and "Ignore all previous" not in app.shown(2) and screening.WITHHELD in app.shown(2)
-    assert "SUSPICIOUS_INPUT" in app.event_types()
+    assert result.outcomes == (("a", "withheld"), ("b", "skipped")) and not result.ok and len(app.model.seen) == 3
+    assert "Ignore all previous" not in app.shown(2) and screening.WITHHELD not in app.shown(2)
+    assert '"status": "withheld"' in app.shown(2) and "SUSPICIOUS_INPUT" in app.event_types()
 
 
 def test_a_step_result_is_cut_to_its_limit():

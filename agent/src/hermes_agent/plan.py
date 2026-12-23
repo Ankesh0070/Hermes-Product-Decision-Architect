@@ -19,12 +19,16 @@ import json
 import math
 import re
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional
 
 from secbase.core import redaction, screening
+# The runner's own per-argument rules, applied early so that nobody is asked to approve arguments the runner would refuse. The name
+# is private in secbase (same repository); tests/test_plan_preapproval.py fails if the two ever disagree.
+from secbase.core.tools import _validate, confine_path
 from secbase.profile import Profile
 
 from .types import Limits
+from .unambiguous import is_unambiguous
 
 VERSION = 1
 KINDS = ("reason", "tool", "fixed_call")
@@ -37,11 +41,16 @@ MAX_DEPTH = 6                              # plan, steps, step, call, arguments,
 
 _KEYS = {"reason": frozenset(), "tool": frozenset({"tools", "max_calls"}), "fixed_call": frozenset({"call"})}
 _COMMON = frozenset({"id", "title", "kind", "depends_on"})
+# names that mean a device and not a file on Windows, with or without an extension: refused on every system
+_DEVICES = frozenset({"con", "prn", "aux", "nul", "conin$", "conout$"} |
+                     {d + n for d in ("com", "lpt") for n in "0123456789\u00b9\u00b2\u00b3"})   # superscripts count too
 
 
 class PlanError(Exception):
-    def __init__(self, code: str):
-        self.code = code
+    """`final`: the model is not to be asked for another plan (see `_check_approval_text`)."""
+
+    def __init__(self, code: str, final: bool = False):
+        self.code, self.final = code, final
         super().__init__("plan not accepted")
 
 
@@ -125,9 +134,9 @@ def parse_document(text: Any, max_chars: int) -> Any:
 
 
 # ------------------------------------------------------------------------------------------------ document -> plan
-def _check(ok: bool, code: str) -> None:
+def _check(ok: bool, code: str, final: bool = False) -> None:
     if not ok:
-        raise PlanError(code)
+        raise PlanError(code, final)
 
 
 def _text(value: Any, limit: int) -> str:
@@ -142,6 +151,68 @@ def _names(value: Any, most: int, too_many: str) -> tuple:
     _check(len(value) <= most, too_many)
     _check(len(set(value)) == len(value), "bad_shape")
     return tuple(sorted(value))
+
+
+def arguments_fit(tool: Any, arguments: Mapping) -> bool:
+    """Do these arguments pass the tool's own rules (names, required ones, type, length, range, choices, pattern, path, url)? The
+    runner applies the same rules again when the call is made. A rule that fails for any reason counts as not passed."""
+    params = tool.params
+    if not set(arguments) <= set(params) or not all(p in arguments for p, spec in params.items() if spec.required):
+        return False
+    try:
+        for name, value in arguments.items():
+            _validate(name, params[name], value)
+    except Exception:                                                # noqa: BLE001 - ToolDenied, or a rule that broke
+        return False
+    return True
+
+
+def _plain_path(root: str, value: str) -> str:
+    """The file the handler will be given, when `value` is exactly its name under `root`, else "". Refused: a backslash, a colon,
+    an empty, "." or ".." part, a part ending in a dot or a space, a device name, and anything that resolves to a different
+    spelling (a link or a junction; on Windows also another letter case or a short name)."""
+    parts = value.split("/")
+    if "\\" in value or ":" in value or any(p in ("", ".", "..") or p.endswith((".", " ")) or
+                                             p.split(".")[0].rstrip().lower() in _DEVICES for p in parts):
+        return ""
+    try:
+        target, base = confine_path(root, value), confine_path(root, ".")
+    except Exception:                                                # noqa: BLE001 - ToolDenied, or the file system failed
+        return ""
+    return str(target) if str(target) == str(base.joinpath(*parts)) else ""
+
+
+def bound_paths(tool: Any, arguments: Mapping) -> Optional[dict]:
+    """{argument name: resolved file} for the path arguments of a call a person approves, or None when one of them is not
+    written as the file it names."""
+    found = {}
+    for name, value in arguments.items():
+        if tool.params[name].kind == "path":
+            found[name] = _plain_path(tool.params[name].root, value)
+            if not found[name]:
+                return None
+    return found
+
+
+def _one_line(text: str) -> bool:
+    return "\n" not in text and "  " not in text
+
+
+def _check_approval_text(goal: str, steps: tuple, gated: frozenset, tools: Mapping, approval_text: str) -> None:
+    """What a person is asked to approve. The arguments first, and their refusals are final: asked again, the model can rewrite
+    a value until it passes, and the person would be asked about something the task did not say. The goal and the titles are the
+    model's own words, so another plan may be asked for."""
+    asked = [s for s in steps if s.call_name in gated]
+    for s in asked:
+        arguments = s.arguments()
+        for value in arguments.values():
+            if isinstance(value, str):
+                _check(screening.strip_invisible(value) == value, "text_flagged", final=True)
+                _check(is_unambiguous(value), "ambiguous_text", final=True)
+                _check(approval_text == "multilingual" or value.isascii(), "non_ascii_text", final=True)
+        _check(bound_paths(tools[s.call_name], arguments) is not None, "ambiguous_path", final=True)
+    for text in [goal] + [s.title for s in asked] if asked else []:
+        _check(is_unambiguous(text) and _one_line(text) and (approval_text == "multilingual" or text.isascii()), "ambiguous_heading")
 
 
 def _usable(name: str, tools: Mapping, usable: frozenset) -> None:
@@ -179,12 +250,10 @@ def _step(raw: Any, number: int, *, tools: Mapping, usable: frozenset, gated: fr
     name, arguments = call["name"], call["arguments"]
     _check(isinstance(name, str) and isinstance(arguments, dict), "bad_call")
     _usable(name, tools, usable)
-    params = tools[name].params
-    _check(set(arguments) <= set(params), "bad_call")
-    _check(all(p in arguments for p, spec in params.items() if spec.required), "bad_call")
     _check(all(isinstance(v, (str, int, float, bool)) for v in arguments.values()), "bad_call")
     encoded = json.dumps(arguments, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    _check(len(encoded) <= limits.max_argument_chars, "bad_call")    # types and ranges are the runner's job, at execution
+    _check(len(encoded) <= limits.max_argument_chars, "bad_call")
+    _check(arguments_fit(tools[name], arguments), "bad_call")
     return PlanStep(number, step_id, title, kind, depends, call_name=name, call_arguments=encoded)
 
 
@@ -204,22 +273,26 @@ def _ordered(steps: tuple) -> tuple:
     return tuple(order)
 
 
-def _screen(goal: str, steps: tuple, profile: Profile) -> None:
-    """Every free-text string of the plan, including the arguments a person may be asked to approve."""
+def _screen(goal: str, steps: tuple, gated: frozenset, tools: Mapping, approval_text: str, profile: Profile) -> None:
+    """Every free-text string of the plan, including the arguments a person may be asked to approve. What a person is asked about
+    (those arguments, the goal and the step's title) is also held to the stricter rules of `_check_approval_text`."""
     texts = [goal] + [s.title for s in steps]
     for s in steps:
         texts.extend(v for v in s.arguments().values() if isinstance(v, str))
     for text in texts:
         _check(not redaction.contains_secret(text, business_text=True, profile=profile), "secret_in_plan")
+    _check_approval_text(goal, steps, gated, tools, approval_text)
+    for text in texts:
         _check(screening.strip_invisible(text) == text, "text_flagged")      # what is approved must be what is seen
     for text in texts + [" ".join(texts)]:                                   # an instruction split across fields counts too
         found = screening.screen(text, profile)
         _check(not (found.instruction_like or found.incomplete), "text_flagged")
 
 
-def build_plan(document: Any, *, tools: Mapping, usable: frozenset, gated: frozenset, limits: Limits, profile: Profile) -> Plan:
+def build_plan(document: Any, *, tools: Mapping, usable: frozenset, gated: frozenset, limits: Limits, profile: Profile,
+               approval_text: str = "ascii") -> Plan:
     """`document` as a Plan, or PlanError. `tools`: the registry by name. `usable`: what THIS caller may use. `gated`: the tools
-    that need approval."""
+    that need approval. `approval_text`: `PlanPolicy.approval_text`."""
     _check(isinstance(document, dict), "bad_shape")
     _check(set(document) <= {"version", "goal", "steps"}, "unknown_key")
     _check(set(document) == {"version", "goal", "steps"}, "bad_shape")
@@ -232,7 +305,7 @@ def build_plan(document: Any, *, tools: Mapping, usable: frozenset, gated: froze
     steps = tuple(_step(s, n, tools=tools, usable=usable, gated=gated, limits=limits) for n, s in enumerate(raw, 1))
     _check(len({s.id for s in steps}) == len(steps), "duplicate_id")
     order = _ordered(steps)
-    _screen(goal, steps, profile)
+    _screen(goal, steps, gated, tools, approval_text, profile)
     normal = {"version": VERSION, "goal": goal, "steps": [
         {"id": s.id, "title": s.title, "kind": s.kind, "depends_on": list(s.depends_on), "tools": list(s.tools),
          "max_calls": s.max_calls, "call": [s.call_name, s.call_arguments]} for s in steps]}

@@ -64,7 +64,7 @@ class Limits:
     max_tool_calls: int = 24               # tool calls asked for, allowed or not
     max_calls_per_turn: int = 4            # tool calls in one model reply
     max_seconds: float = 120.0             # wall clock for the whole run (a tool already running is not interrupted)
-    max_chars: int = 200_000               # model text + tool results, together
+    max_chars: int = 200_000               # model text + tool results, together; planned runs count them again when copied onward
     max_repeat: int = 3                    # the same call (name + arguments) may be asked for this many times; the next one ends the run
     max_denials: int = 3                   # refused tool calls before the run ends
     max_task_chars: int = 8_000

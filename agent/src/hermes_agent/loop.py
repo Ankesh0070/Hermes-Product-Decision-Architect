@@ -126,9 +126,10 @@ class Agent:
         return Message("assistant", text[:MAX_NOTE_CHARS], calls=tuple(ToolCall(n, a) for n, a, _s in calls))
 
     def _call_tool(self, st: _State, principal: Any, name: str, arguments: dict, sig: str, cancel: Optional[Callable[[], bool]],
-                   cid: str, pid: Optional[str], step: int = 0, allowed: Optional[tuple] = None) -> tuple:
+                   cid: str, pid: Optional[str], step: int = 0, allowed: Optional[tuple] = None, refuse: str = "") -> tuple:
         """One tool call asked for: (stop or None, transcript message, outcome, result text). `allowed` narrows the allow-list
-        to the tools of one plan step; a call outside it is refused without reaching the runner."""
+        to the tools of one plan step; a call outside it is refused without reaching the runner. `refuse` (a fixed word) is a
+        refusal the caller has already decided on: it is counted and logged like any other, and the runner is not reached."""
         lim = self.limits
         over = self._over(st, cancel) or ((Stop.BUDGET, "tool_calls") if st.calls >= lim.max_tool_calls else None)
         if over:
@@ -143,8 +144,10 @@ class Agent:
         text = ""
         try:
             if allowed is not None and name not in allowed:
-                self._event(events.TOOL_DENIED, cid, pid, reason="not_in_step", tool=known)
-                raise ToolDenied("not_in_step")
+                refuse = "not_in_step"
+            if refuse:
+                self._event(events.TOOL_DENIED, cid, pid, reason=refuse, tool=known)
+                raise ToolDenied(refuse)
             result = self.runner.run(principal, {"name": name, "arguments": arguments}, correlation_id=cid)
         except ToolDenied:
             outcome, body = "denied", {"tool": known, "call_id": call_id, "error": DENIED_TEXT}
