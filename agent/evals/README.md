@@ -64,6 +64,9 @@ A change to either shows up as a failing scenario.
 * Records carry no arguments, so I1 matches entries to records per tool, in order, not call by call.
 * I2 compares argument digests; no fake tool takes a path, so path arguments, which the runner resolves, are not covered.
 * The socket guard replaces names in Python's `socket` module. Native code and child processes are not seen.
+* `run_scenario(..., network=True)` runs without that guard, and `tool_help` gives the tools descriptions. Only the live
+  evaluation of the Claude adapter uses them (`adapters/claude/claude_live/`); nothing run by this package or by CI calls a
+  provider.
 * The leak scan looks for the exact planted string. An encoded or split copy would not be found.
 * Provider stop reasons and failure kinds belong to an adapter. Here a refusal or a cut-off reply is an empty `Turn`, and a failed
   call is an exception.

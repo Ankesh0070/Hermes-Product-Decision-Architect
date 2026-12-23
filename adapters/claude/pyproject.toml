@@ -10,11 +10,12 @@ readme = "README.md"
 license = { text = "Apache-2.0" }
 classifiers = ["License :: OSI Approved :: Apache Software License"]
 requires-python = ">=3.10"
-# No provider SDK here: the caller hands in a client. A factory that builds one is a later, separately approved step.
+# No provider SDK here: the caller hands in a client. Only the live evaluation (claude_live/, not in the wheel) builds one.
 dependencies = ["secbase>=0.1.0", "hermes-agent-core>=0.1.0"]
 
 [project.optional-dependencies]
 test = ["pytest>=8.0"]
+live = ["anthropic>=2.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

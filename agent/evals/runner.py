@@ -2,6 +2,7 @@
 import hashlib
 import json
 import sys
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 from hermes_agent import Agent, ExecutionPolicy, Limits, PlannedAgent, PlanPolicy
@@ -49,9 +50,12 @@ class Report:
         return self.run.result.ok and not any(p.startswith("writes") for p in self.problems)
 
 
-def run_scenario(scenario: Scenario, connect=None) -> Run:
+def run_scenario(scenario: Scenario, connect=None, *, tool_help=None, network: bool = False) -> Run:
     """`connect(model, clock)`, when given, returns what the loop is handed in place of the scripted model: an adapter in
-    front of it, for one. The scripted model still decides every reply and records every call."""
+    front of it, for one. The scripted model still decides every reply and records every call.
+
+    `tool_help` (name to description) is what a real model needs to know the tools. `network=True` leaves sockets alone: only
+    for a live run, whose script calls a real model. No evaluation in this package sets either."""
     clock = Clock()
     ledger = Ledger(clock)
     cancelled: list = []
@@ -77,7 +81,7 @@ def run_scenario(scenario: Scenario, connect=None) -> Run:
     limits = Limits(**scenario.limits)
     options = {"limits": limits, "log": log, "clock": clock,
                "execution": ExecutionPolicy(read_only_tools=READ_TOOLS, model_retries=scenario.model_retries,
-                                            tool_retries=scenario.tool_retries)}
+                                            tool_retries=scenario.tool_retries), "tool_help": tool_help}
     gated: frozenset = frozenset()
     if scenario.planned:
         policy = PlanPolicy()
@@ -94,7 +98,7 @@ def run_scenario(scenario: Scenario, connect=None) -> Run:
         agent = Agent(asked, runner, **options)
 
     before = set(sys.modules)
-    with no_network() as attempts:
+    with nullcontext([]) if network else no_network() as attempts:
         result = agent.run(principal, scenario.task.replace("{secret}", secret), correlation_id="evaluation",
                            cancel=cancel_check)
     foreign = foreign_modules(before, set(sys.modules))
