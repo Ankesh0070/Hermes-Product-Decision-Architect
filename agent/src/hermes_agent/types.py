@@ -47,12 +47,14 @@ class Stop:
     WITHHELD = "output_withheld"           # the final answer was refused by the output guard
     CANCELLED = "cancelled"                # the caller asked it to stop
     REFUSED = "input_refused"              # the task itself was refused before any model call
-    ALL = (DONE, BUDGET, DENIED, LOOP, ERROR, WITHHELD, CANCELLED, REFUSED)
+    PLAN_REJECTED = "plan_rejected"        # planned runs: the model never produced a plan the server accepts
+    ALL = (DONE, BUDGET, DENIED, LOOP, ERROR, WITHHELD, CANCELLED, REFUSED, PLAN_REJECTED)
 
 
 # The ceilings no configuration may exceed: a limit that is "unlimited" in practice is not a limit.
 HARD = {"max_steps": 100, "max_tool_calls": 500, "max_calls_per_turn": 16, "max_seconds": 3600.0, "max_chars": 5_000_000,
-        "max_repeat": 20, "max_denials": 50, "max_task_chars": 100_000, "max_argument_chars": 100_000, "max_answer_chars": 1_000_000}
+        "max_repeat": 20, "max_denials": 50, "max_task_chars": 100_000, "max_argument_chars": 100_000, "max_answer_chars": 1_000_000,
+        "max_plan_steps": 20, "max_plan_retries": 5, "max_plan_chars": 50_000, "max_step_calls": 16, "max_step_result_chars": 50_000}
 
 
 @dataclass(frozen=True)
@@ -62,12 +64,18 @@ class Limits:
     max_tool_calls: int = 24               # tool calls asked for, allowed or not
     max_calls_per_turn: int = 4            # tool calls in one model reply
     max_seconds: float = 120.0             # wall clock for the whole run (a tool already running is not interrupted)
-    max_chars: int = 200_000               # model text + tool results, together
+    max_chars: int = 200_000               # model text + tool results, together; planned runs count them again when copied onward
     max_repeat: int = 3                    # the same call (name + arguments) may be asked for this many times; the next one ends the run
     max_denials: int = 3                   # refused tool calls before the run ends
     max_task_chars: int = 8_000
     max_argument_chars: int = 4_000        # one call's arguments, as JSON
     max_answer_chars: int = 20_000         # the final answer (the output guard refuses a longer one)
+    # planned runs (planner.py). A plan can only ask for less than these: what it declares is clamped, never added to.
+    max_plan_steps: int = 8
+    max_plan_retries: int = 2              # further planning calls after a plan the server does not accept
+    max_plan_chars: int = 8_000
+    max_step_calls: int = 6                # tool calls inside one step
+    max_step_result_chars: int = 4_000     # what one step hands to the steps that depend on it
 
     def __post_init__(self):
         for name, ceiling in HARD.items():
@@ -90,6 +98,7 @@ class TraceStep:
     outcome: str                           # a fixed word: ok, denied, withheld, flagged, failed, bad_turn, ...
     chars: int
     seconds: float
+    step: int = 0                          # planned runs: the plan step's position (1-based, a number and not the model's id); else 0
 
 
 @dataclass(frozen=True)
@@ -100,7 +109,10 @@ class RunResult:
     steps: int = 0                         # model calls made
     tool_calls: int = 0                    # tool calls asked for
     trace: tuple = ()                      # TraceStep, in order
+    outcomes: tuple = ()                   # planned runs: (step id, status) in the order the steps were taken
+    plan_hash: str = ""                    # planned runs: the fingerprint of the accepted plan
 
     @property
     def ok(self) -> bool:
-        return self.stop == Stop.DONE
+        """A final answer, and - for a planned run - every step of the plan carried out."""
+        return self.stop == Stop.DONE and all(status == "ok" for _step, status in self.outcomes)

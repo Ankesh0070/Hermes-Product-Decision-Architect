@@ -78,60 +78,93 @@ class Agent:
         tools = self._tool_specs(principal)
 
         while True:
-            over = self._over(st, cancel) or ((Stop.BUDGET, "steps") if st.steps >= lim.max_steps else None)
+            over = self._before_model(st, cancel)
             if over:
                 return self._finish(st, over[0], over[1], cid, pid)
-            began = self.clock()
-            st.steps += 1
-            try:
-                turn = self.model(self.system, tuple(transcript), tools)
-            except Exception:                                    # noqa: BLE001 - the provider's error text is not for anyone downstream
-                self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_model")
-                self._trace(st, "model", "", "failed", 0, began)
-                return self._finish(st, Stop.ERROR, "model_failed", cid, pid)
-            problem, text, calls = self._read_turn(turn)
-            if problem:
-                self._trace(st, "model", "", "bad_turn", 0, began)
-                return self._finish(st, Stop.ERROR, problem, cid, pid)
-            if len(calls) > lim.max_calls_per_turn:
-                self._trace(st, "model", "", "too_many_calls", len(text), began)
-                return self._finish(st, Stop.BUDGET, "calls_per_turn", cid, pid)
-            st.chars += len(text) + sum(len(sig) for _n, _a, sig in calls)
-            self._trace(st, "model", "", "ok", len(text), began)
+            stop, text, calls, began = self._ask(st, self.system, transcript, tools, cid, pid)
+            if stop:
+                return self._finish(st, stop[0], stop[1], cid, pid)
 
             if not calls:
                 return self._answer(st, text, began, cid, pid)
 
-            transcript.append(Message("assistant", text[:MAX_NOTE_CHARS], calls=tuple(ToolCall(n, a) for n, a, _s in calls)))
+            transcript.append(self._assistant(text, calls))
             for name, arguments, sig in calls:
-                over = self._over(st, cancel) or ((Stop.BUDGET, "tool_calls") if st.calls >= lim.max_tool_calls else None)
-                if over:
-                    return self._finish(st, over[0], over[1], cid, pid)
-                st.calls += 1
-                call_id = f"call_{st.calls}"                     # the loop numbers the calls: a label chosen by the model is not used
-                st.seen[sig] = st.seen.get(sig, 0) + 1
-                if st.seen[sig] > lim.max_repeat:
-                    return self._finish(st, Stop.LOOP, "repeated_call", cid, pid)
-                known = name if name in self.runner.registry.names else "(unknown)"
-                began = self.clock()
-                try:
-                    result = self.runner.run(principal, {"name": name, "arguments": arguments}, correlation_id=cid)
-                except ToolDenied:
-                    outcome, body = "denied", {"tool": known, "call_id": call_id, "error": DENIED_TEXT}
-                    st.denials += 1
-                except Exception:                                # noqa: BLE001 - a bug in the runner is not a tool result
-                    self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_tool")
-                    self._trace(st, "tool", known, "failed", 0, began)
-                    return self._finish(st, Stop.ERROR, "tool_failed", cid, pid)
-                else:
-                    outcome = "withheld" if result.withheld else ("flagged" if result.flagged else "ok")
-                    body = {"tool": known, "call_id": call_id, "result": result.text}
-                content = envelope.render(body)                  # a tool's output is data, in a block with a fresh boundary
-                st.chars += len(content)
-                transcript.append(Message("tool", content, call_id, known))
-                self._trace(st, "tool", known, outcome, len(content), began)
-                if outcome == "denied" and st.denials >= lim.max_denials:
-                    return self._finish(st, Stop.DENIED, "tool_denied", cid, pid)
+                stop, message, _outcome, _result = self._call_tool(st, principal, name, arguments, sig, cancel, cid, pid)
+                if stop:
+                    return self._finish(st, stop[0], stop[1], cid, pid)
+                transcript.append(message)
+
+    # ------------------------------------------------------------------------------------------------ one step of the machine
+    # `run` above and the planned agent (planner.py) drive the same two methods, so a limit or a check added here holds for both.
+    def _before_model(self, st: _State, cancel: Optional[Callable[[], bool]]) -> Optional[tuple]:
+        """(stop, detail) when no further model call may be made, else None."""
+        return self._over(st, cancel) or ((Stop.BUDGET, "steps") if st.steps >= self.limits.max_steps else None)
+
+    def _ask(self, st: _State, system: str, transcript: list, tools: tuple, cid: str, pid: Optional[str], step: int = 0) -> tuple:
+        """One model call: (None, text, calls, began), or ((stop, detail), "", [], began) when the run must end."""
+        began = self.clock()
+        st.steps += 1
+        try:
+            turn = self.model(system, tuple(transcript), tools)
+        except Exception:                                    # noqa: BLE001 - the provider's error text is not for anyone downstream
+            self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_model")
+            self._trace(st, "model", "", "failed", 0, began, step)
+            return (Stop.ERROR, "model_failed"), "", [], began
+        problem, text, calls = self._read_turn(turn)
+        if problem:
+            self._trace(st, "model", "", "bad_turn", 0, began, step)
+            return (Stop.ERROR, problem), "", [], began
+        if len(calls) > self.limits.max_calls_per_turn:
+            self._trace(st, "model", "", "too_many_calls", len(text), began, step)
+            return (Stop.BUDGET, "calls_per_turn"), "", [], began
+        st.chars += len(text) + sum(len(sig) for _n, _a, sig in calls)
+        self._trace(st, "model", "", "ok", len(text), began, step)
+        return None, text, calls, began
+
+    def _assistant(self, text: str, calls: list) -> Message:
+        return Message("assistant", text[:MAX_NOTE_CHARS], calls=tuple(ToolCall(n, a) for n, a, _s in calls))
+
+    def _call_tool(self, st: _State, principal: Any, name: str, arguments: dict, sig: str, cancel: Optional[Callable[[], bool]],
+                   cid: str, pid: Optional[str], step: int = 0, allowed: Optional[tuple] = None, refuse: str = "") -> tuple:
+        """One tool call asked for: (stop or None, transcript message, outcome, result text). `allowed` narrows the allow-list
+        to the tools of one plan step; a call outside it is refused without reaching the runner. `refuse` (a fixed word) is a
+        refusal the caller has already decided on: it is counted and logged like any other, and the runner is not reached."""
+        lim = self.limits
+        over = self._over(st, cancel) or ((Stop.BUDGET, "tool_calls") if st.calls >= lim.max_tool_calls else None)
+        if over:
+            return over, None, "", ""
+        st.calls += 1
+        call_id = f"call_{st.calls}"                     # the loop numbers the calls: a label chosen by the model is not used
+        st.seen[sig] = st.seen.get(sig, 0) + 1
+        if st.seen[sig] > lim.max_repeat:
+            return (Stop.LOOP, "repeated_call"), None, "", ""
+        known = name if name in self.runner.registry.names else "(unknown)"
+        began = self.clock()
+        text = ""
+        try:
+            if allowed is not None and name not in allowed:
+                refuse = "not_in_step"
+            if refuse:
+                self._event(events.TOOL_DENIED, cid, pid, reason=refuse, tool=known)
+                raise ToolDenied(refuse)
+            result = self.runner.run(principal, {"name": name, "arguments": arguments}, correlation_id=cid)
+        except ToolDenied:
+            outcome, body = "denied", {"tool": known, "call_id": call_id, "error": DENIED_TEXT}
+            st.denials += 1
+        except Exception:                                # noqa: BLE001 - a bug in the runner is not a tool result
+            self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_tool")
+            self._trace(st, "tool", known, "failed", 0, began, step)
+            return (Stop.ERROR, "tool_failed"), None, "", ""
+        else:
+            outcome = "withheld" if result.withheld else ("flagged" if result.flagged else "ok")
+            text = result.text
+            body = {"tool": known, "call_id": call_id, "result": text}
+        content = envelope.render(body)                  # a tool's output is data, in a block with a fresh boundary
+        st.chars += len(content)
+        self._trace(st, "tool", known, outcome, len(content), began, step)
+        stop = (Stop.DENIED, "tool_denied") if outcome == "denied" and st.denials >= lim.max_denials else None
+        return stop, Message("tool", content, call_id, known), outcome, text
 
     # ------------------------------------------------------------------------------------------------ pieces
     def _prepare_task(self, task: Any, cid: str, pid: Optional[str]) -> tuple:
@@ -222,8 +255,8 @@ class Agent:
             return Stop.BUDGET, "chars"
         return None
 
-    def _trace(self, st: _State, kind: str, name: str, outcome: str, chars: int, began: float) -> None:
-        st.trace.append(TraceStep(len(st.trace) + 1, kind, name, outcome, chars, round(max(0.0, self.clock() - began), 3)))
+    def _trace(self, st: _State, kind: str, name: str, outcome: str, chars: int, began: float, step: int = 0) -> None:
+        st.trace.append(TraceStep(len(st.trace) + 1, kind, name, outcome, chars, round(max(0.0, self.clock() - began), 3), step))
 
     def _finish(self, st: _State, stop: str, detail: str, cid: str, pid: Optional[str]) -> RunResult:
         self._event(AGENT_STOPPED, cid, pid, stop=stop, reason=detail, steps=st.steps, tool_calls=st.calls)
