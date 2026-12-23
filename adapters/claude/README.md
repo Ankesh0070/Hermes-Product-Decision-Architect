@@ -38,3 +38,8 @@ To install, give pip all three local packages together, so that none is looked u
 ```bash
 pip install ./baseline ./agent ./adapters/claude
 ```
+
+## Live evaluation
+
+`python -m claude_live` runs 13 tasks against the real API. It costs money, is opt-in, never runs in CI and has not been run
+yet: [claude_live/README.md](claude_live/README.md).

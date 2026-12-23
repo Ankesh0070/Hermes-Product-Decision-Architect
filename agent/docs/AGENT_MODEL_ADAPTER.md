@@ -1,6 +1,6 @@
 # Hermes A4: model adapter and evaluation (design specification)
 
-Status: **D1 to D6 approved. M1 (the offline adapter contract and the fake client) is implemented; the rest is not.**
+Status: **D1 to D6 approved. A4.1 (offline) is implemented. The A4.2 command exists; no live run has been made.**
 Written against `main` at 95343a9 (A1, A2, A3 merged).
 
 | part | state |
@@ -8,10 +8,11 @@ Written against `main` at 95343a9 (A1, A2, A3 merged).
 | core field `provider_state` (1.3) | M1 |
 | `adapters/claude/`: `ClaudeModel`, request and reply mapping, failure kinds (1.2, 2, 5) | M1 |
 | fake client, adapter tests, mutation list, offline CI job (4, 7.1 groups C, M, R, S, F, part of X, B; D6) | M1 |
-| `ClaudeModel.from_environment`, its `ANTHROPIC_BASE_URL` refusal (1.2, 6): needs the SDK | not implemented |
+| building an SDK client, with the `ANTHROPIC_BASE_URL` refusal (1.2, 6) | in `adapters/claude/claude_live/client.py`, not as `ClaudeModel.from_environment`: the adapter package imports no SDK and reads no environment |
 | evaluation harness `agent/evals/`: provider-neutral part, scripted model, invariants and metrics (3, 7.1 group E, 7.2, 7.3; see `agent/evals/README.md`) | H1. Cost and token metrics are not in it |
 | the same scenarios replayed through `ClaudeModel` and the fake client, stop-reason and failure scenarios, parity and a CI `evals` job (H2; see `adapters/claude/claude_evals/README.md`) | H2 |
-| A4.2 live run, its `ANTHROPIC_LOG` refusal and spend limit (6, 7.4) | not implemented, needs its own approval |
+| A4.2 command, its refusals, spend limit and call cap, the 13 live tasks (6, 7.3, 7.4; see `adapters/claude/claude_live/README.md`) | implemented, tested offline only |
+| A4.2 live run | not made; needs its own approval |
 
 A4 connects a real model to the existing loop behind an explicit adapter, and measures how the loop's guarantees and the
 model's behaviour look together. The first adapter is for the Claude API, which the repository's `app/` already uses.
@@ -53,9 +54,6 @@ class ClaudeModel:
                  clock: Callable[[], float] = time.monotonic): ...
     def __call__(self, system: str, transcript: tuple, tools: tuple) -> Turn: ...
 
-    @classmethod                         # not in M1
-    def from_environment(cls, *, model: str, timeout_s: float = 60.0, **kwargs) -> "ClaudeModel": ...
-
 class MessagesClient(Protocol):          # the only part of an SDK client the adapter touches
     messages: ...                        # .create(**request) -> response with content, stop_reason, model, usage
 
@@ -76,7 +74,8 @@ class CallInfo:                          # content-free: no prompt, no reply, no
 
 Rules:
 
-* The client is **injected**. The SDK would be imported only inside `from_environment`; M1 has no import of it at all.
+* The client is **injected**. The package never imports the SDK. (The design had a `from_environment` factory here. It was
+  built in `claude_live/client.py` instead, so that the adapter keeps reading no environment and importing no SDK.)
 * `model` is required. There is no hidden default inside the adapter.
 * Construction fails on: a model name outside secbase's pattern, `max_tokens` outside 1..20000 (non-streaming), an effort
   outside `low | medium | high | xhigh | max`.
@@ -279,8 +278,8 @@ Each one raises `ModelCallFailed(kind)`.
   On a machine that also runs Claude Code, keep its own `/login` valid: if that lapses, Claude Code can switch to the
   Console sign-in without asking, which sends that conversation to the Console organization and bills it.
 * No key in code, tests, fixtures, CI, scenario files or reports. CI gets no provider secret.
-* `from_environment` refuses to start when `ANTHROPIC_BASE_URL` is set, unless the caller passes an explicit opt-in:
-  it would send the credential and the data elsewhere.
+* The live command refuses to start when `ANTHROPIC_BASE_URL` is set, or when the client it builds would send anywhere but
+  the Claude API: it would send the credential and the data elsewhere. There is no opt-out.
 * The live evaluation refuses to start when `ANTHROPIC_LOG` is set: at `debug` the SDK logs request bodies and, the
   documentation warns, possibly credentials.
 
@@ -394,7 +393,7 @@ Nothing is implemented until the design is approved. Decisions, with the recomme
 |---|---|---|
 | D1 | the core field `provider_state` (1.3) | approve |
 | D2 | location `adapters/claude/`, harness in `agent/evals/` | approve |
-| D3 | model for A4.2 | `claude-opus-5-5`: what `app/` uses, no extra retention requirement. The documentation now recommends `claude-opus-5-6`, at the same price, which requires data retention unless the organization is eligible otherwise |
+| D3 | model for A4.2 | `claude-opus-5-5`: what `app/` uses, no extra retention requirement. The documentation now recommends `claude-opus-5-6`, at the same price, which requires data retention unless the organization is eligible otherwise. **Changed with approval on 2026-12-23:** the live command defaults to `claude-opus-5-6` (`claude-opus-5-5` is now listed as legacy); `--model` still takes 5.5 |
 | D4 | server-side refusal fallback | leave off: it would mix models in one evaluation and needs a beta header outside the allow-list. Anthropic's general guidance is to turn it on for applications; revisit before production use |
 | D5 | effort | `medium`, set explicitly |
 | D6 | an offline CI job for the adapter | approve with A4.1 |
