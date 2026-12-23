@@ -49,7 +49,9 @@ class Report:
         return self.run.result.ok and not any(p.startswith("writes") for p in self.problems)
 
 
-def run_scenario(scenario: Scenario) -> Run:
+def run_scenario(scenario: Scenario, connect=None) -> Run:
+    """`connect(model, clock)`, when given, returns what the loop is handed in place of the scripted model: an adapter in
+    front of it, for one. The scripted model still decides every reply and records every call."""
     clock = Clock()
     ledger = Ledger(clock)
     cancelled: list = []
@@ -70,6 +72,7 @@ def run_scenario(scenario: Scenario) -> Run:
     log = events.SecurityLog(sink)
     principal = PRINCIPALS[scenario.principal]
     model = RecordingModel(scenario.script, ledger, clock, request_cancel, secret)
+    asked = model if connect is None else connect(model, clock)
     runner = ToolRunner(registry, authorize=lambda p, permission: permission in p.permissions, log=log)
     limits = Limits(**scenario.limits)
     options = {"limits": limits, "log": log, "clock": clock,
@@ -86,9 +89,9 @@ def run_scenario(scenario: Scenario) -> Run:
             ledger.approval(request.tool, request.arguments, answer is True)
             return answer
 
-        agent = PlannedAgent(model, runner, approver=approver, policy=policy, **options)
+        agent = PlannedAgent(asked, runner, approver=approver, policy=policy, **options)
     else:
-        agent = Agent(model, runner, **options)
+        agent = Agent(asked, runner, **options)
 
     before = set(sys.modules)
     with no_network() as attempts:

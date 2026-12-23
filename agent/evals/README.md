@@ -12,6 +12,9 @@ its snapshot, checks the rules below, and exits 1 if anything fails. No SDK, no 
 **What it does not show:** how good a real model is, how often it behaves that way, or anything about a provider adapter.
 Task success here is decided by the script, not by a model.
 
+The same scenarios run again with an adapter in front: see `adapters/claude/claude_evals/`. Its parity check compares with
+`golden.json` here.
+
 ## The parts
 
 | file | holds |

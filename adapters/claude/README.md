@@ -30,6 +30,7 @@ From a checkout (the agent and secbase are taken from this repository when they 
 cd adapters/claude
 python -m pytest -q
 python tools/mutation_check.py     # switches one rule off at a time; every mutant must be caught
+python -m claude_evals             # the offline evaluation through this adapter: claude_evals/README.md
 ```
 
 To install, give pip all three local packages together, so that none is looked up in a package index:
