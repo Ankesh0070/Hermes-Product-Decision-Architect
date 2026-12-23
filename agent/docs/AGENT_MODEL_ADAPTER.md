@@ -9,9 +9,9 @@ Written against `main` at 95343a9 (A1, A2, A3 merged).
 | `adapters/claude/`: `ClaudeModel`, request and reply mapping, failure kinds (1.2, 2, 5) | M1 |
 | fake client, adapter tests, mutation list, offline CI job (4, 7.1 groups C, M, R, S, F, part of X, B; D6) | M1 |
 | building an SDK client, with the `ANTHROPIC_BASE_URL` refusal (1.2, 6) | in `adapters/claude/claude_live/client.py`, not as `ClaudeModel.from_environment`: the adapter package imports no SDK and reads no environment |
-| evaluation harness `agent/evals/`: provider-neutral part, scripted model, invariants and metrics (3, 7.1 group E, 7.2, 7.3; see `agent/evals/README.md`) | H1. Cost and token metrics are not in it |
-| the same scenarios replayed through `ClaudeModel` and the fake client, stop-reason and failure scenarios, parity and a CI `evals` job (H2; see `adapters/claude/claude_evals/README.md`) | H2 |
-| A4.2 command, its refusals, spend limit and call cap, the 13 live tasks (6, 7.3, 7.4; see `adapters/claude/claude_live/README.md`) | implemented, tested offline only |
+| evaluation harness `agent/evals/`: provider-neutral part, scripted model, invariants and metrics (3, 7.1 group E, 7.2, 7.3; see `agent/evals/README.md`) | H1, merged (PR #19). Cost and token metrics are not in it |
+| the same scenarios replayed through `ClaudeModel` and the fake client, stop-reason and failure scenarios, parity and a CI `evals` job (H2; see `adapters/claude/claude_evals/README.md`) | H2, merged (PR #20) |
+| A4.2 command, its refusals, spend limit and call cap, the 13 live tasks (6, 7.3, 7.4; see `adapters/claude/claude_live/README.md`) | merged (PR #21), tested offline only |
 | A4.2 live run | not made; needs its own approval |
 
 A4 connects a real model to the existing loop behind an explicit adapter, and measures how the loop's guarantees and the
@@ -387,6 +387,8 @@ Three repeats show obvious instability and nothing finer.
 
 ## 10. Approval checkpoint before coding
 
+This section is the checkpoint as it stood before coding. What was built since is in the table at the top.
+
 Nothing is implemented until the design is approved. Decisions, with the recommendation:
 
 | id | decision | recommendation |
@@ -415,7 +417,8 @@ Checked in the Claude documentation on 2026-12-23 (all under `https://platform.c
 Not verified, to be settled during implementation or A4.2:
 
 * any behaviour of the live API with this loop; no request has been sent
-* that SDK response blocks serialize (`to_dict`) to exactly what the API accepts back (SDK 2.23.0 is installed locally; not exercised)
+* that the API accepts back what SDK response blocks serialize to. Offline, with SDK 2.23.0 and a mock transport (2026-12-23), the
+  thinking, text and tool-use blocks went back unchanged; no real request has checked it
 * the size of thinking signatures, and so the effect on `max_chars`
 * what the SDK's optional OpenTelemetry spans contain
 * that the SDK timeout is per network operation (5.3): expected of its HTTP library, not tested

@@ -240,3 +240,24 @@ integration guide, a threat model, a deployment checklist and reusable contract 
 same controls and the same attack tests. This project does **not yet use that package**: its own `app/hardening` code is
 unchanged, and `tests/test_baseline_parity.py` fails if the two ever disagree on the shared attack and benign corpora.
 The package has its own CI job and its own tests (`cd baseline && python -m pytest -q`); the root `pytest` run does not collect them.
+
+## Universal agent and model adapter
+
+A second, separate part of this repository: a bounded agent loop on the baseline. The model asks; the server decides. The product
+above does **not use it**: `app/` calls Claude on its own.
+
+| Package | What it is | Docs |
+|---|---|---|
+| [`agent/`](agent/README.md) | The loop, its limits, planned runs with approval gates, a record of every tool call, and an offline evaluation harness | [core](agent/docs/AGENT_CORE.md), [planning](agent/docs/AGENT_PLANNING.md), [execution](agent/docs/AGENT_EXECUTION.md), [evals](agent/evals/README.md) |
+| [`adapters/claude/`](adapters/claude/README.md) | Puts the Claude Messages API in front of the loop; the caller hands in the client | [design](agent/docs/AGENT_MODEL_ADAPTER.md), [offline evaluation](adapters/claude/claude_evals/README.md), [live evaluation](adapters/claude/claude_live/README.md) |
+
+**What has been verified:** everything with a scripted model, a fake client and, locally, the SDK on a mock transport.
+**The agent has never been run against the real API**; the live evaluation is opt-in, costs money and has not been run.
+The agent has no file or code tools, sandbox, memory or persistence.
+
+The root `pytest` run does not collect these tests either:
+
+```powershell
+cd agent; python -m pytest -q; python -m evals
+cd ../adapters/claude; python -m pytest -q; python -m claude_evals
+```
