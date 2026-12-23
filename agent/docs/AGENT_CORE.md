@@ -43,15 +43,18 @@ result = agent.run(principal, "Find record 7 and summarise it.", correlation_id=
 result.text, result.stop, result.trace
 ```
 
-`model` is any callable `model(system, transcript, tools) -> Turn`. A provider adapter (a later slice) wraps an SDK in it; the loop
-never imports one.
+`model` is any callable `model(system, transcript, tools) -> Turn`. A provider adapter wraps a provider's client in it; the loop
+never imports one. The first is [adapters/claude](../../adapters/claude/README.md), so far tested only against a fake client.
+
+An adapter may need its own reply back on the next call. It returns it as `Turn.provider_state`, a string the loop never reads:
+it counts against `Limits.max_chars`, is copied to that reply's `Message`, and goes nowhere else.
 
 ## What this slice does not do
 
 - **No planning of its own.** In `Agent` the model decides each step; the loop only bounds it. A plan as validated data, with
   approval gates, is `PlannedAgent` (slice A2): [AGENT_PLANNING.md](AGENT_PLANNING.md).
 - **No files, no code execution, no memory.** Later slices. Until then the only tools are the ones an application registers.
-- **No real provider.** Tests use a scripted model. A model that is persuaded to misbehave is the case the loop is tested against;
+- **No live provider call.** Tests use a scripted model. A model that is persuaded to misbehave is the case the loop is tested against;
   how often a real model misbehaves is not measured here.
 - **A running tool is not interrupted.** The wall clock is checked between calls. A handler that hangs holds the run; per-tool
   timeouts belong with a later executor slice.

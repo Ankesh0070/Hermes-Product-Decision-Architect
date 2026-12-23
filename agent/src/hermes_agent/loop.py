@@ -89,14 +89,14 @@ class Agent:
             over = self._before_model(st, cancel)
             if over:
                 return self._finish(st, over[0], over[1], cid, pid)
-            stop, text, calls, began = self._ask(st, self.system, transcript, tools, cid, pid, cancel=cancel)
+            stop, text, calls, began, state = self._ask(st, self.system, transcript, tools, cid, pid, cancel=cancel)
             if stop:
                 return self._finish(st, stop[0], stop[1], cid, pid)
 
             if not calls:
                 return self._answer(st, text, began, cid, pid)
 
-            transcript.append(self._assistant(text, calls))
+            transcript.append(self._assistant(text, calls, state))
             for name, arguments, sig in calls:
                 stop, message, _outcome, _result = self._call_tool(st, principal, name, arguments, sig, cancel, cid, pid)
                 if stop:
@@ -111,7 +111,8 @@ class Agent:
 
     def _ask(self, st: _State, system: str, transcript: list, tools: tuple, cid: str, pid: Optional[str], step: int = 0,
              cancel: Optional[Callable[[], bool]] = None) -> tuple:
-        """One reply from the model: (None, text, calls, began), or ((stop, detail), "", [], began) when the run must end.
+        """One reply from the model: (None, text, calls, began, provider_state), or ((stop, detail), "", [], began, "") when the
+        run must end.
         Only a call that raised is made again: nothing was run from it. Every attempt is one of the run's model calls."""
         retried = 0
         while True:
@@ -124,24 +125,25 @@ class Agent:
                 self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_model")
                 self._trace(st, "model", "", "failed", 0, began, step)
                 if retried >= self.execution.model_retries:
-                    return (Stop.ERROR, "model_failed"), "", [], began
+                    return (Stop.ERROR, "model_failed"), "", [], began, ""
                 over = self._before_model(st, cancel)
                 if over:
-                    return over, "", [], began
+                    return over, "", [], began, ""
                 retried += 1
         problem, text, calls = self._read_turn(turn)
         if problem:
             self._trace(st, "model", "", "bad_turn", 0, began, step)
-            return (Stop.ERROR, problem), "", [], began
+            return (Stop.ERROR, problem), "", [], began, ""
         if len(calls) > self.limits.max_calls_per_turn:
             self._trace(st, "model", "", "too_many_calls", len(text), began, step)
-            return (Stop.BUDGET, "calls_per_turn"), "", [], began
-        st.chars += len(text) + sum(len(sig) for _n, _a, sig in calls)
+            return (Stop.BUDGET, "calls_per_turn"), "", [], began, ""
+        state = turn.provider_state
+        st.chars += len(text) + sum(len(sig) for _n, _a, sig in calls) + len(state)
         self._trace(st, "model", "", "ok", len(text), began, step)
-        return None, text, calls, began
+        return None, text, calls, began, state
 
-    def _assistant(self, text: str, calls: list) -> Message:
-        return Message("assistant", text[:MAX_NOTE_CHARS], calls=tuple(ToolCall(n, a) for n, a, _s in calls))
+    def _assistant(self, text: str, calls: list, state: str = "") -> Message:
+        return Message("assistant", text[:MAX_NOTE_CHARS], calls=tuple(ToolCall(n, a) for n, a, _s in calls), provider_state=state)
 
     def _call_tool(self, st: _State, principal: Any, name: str, arguments: dict, sig: str, cancel: Optional[Callable[[], bool]],
                    cid: str, pid: Optional[str], step: int = 0, allowed: Optional[tuple] = None, refuse: str = "",
@@ -278,6 +280,8 @@ class Agent:
     def _read_turn(self, turn: Any) -> tuple:
         """(problem, text, [(name, arguments, signature)]). A problem is a fixed word; anything the loop does not recognise is one."""
         if not isinstance(turn, Turn) or not isinstance(turn.text, str) or not isinstance(turn.tool_calls, tuple):
+            return "bad_turn", "", []
+        if not isinstance(turn.provider_state, str):
             return "bad_turn", "", []
         calls = []
         for call in turn.tool_calls:

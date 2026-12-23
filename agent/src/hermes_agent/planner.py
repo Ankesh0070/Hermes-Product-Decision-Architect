@@ -113,7 +113,7 @@ class PlannedAgent(Agent):
         if over:
             return ended(self._finish(st, over[0], over[1], cid, pid))
         data = envelope.render({"task": safe, "goal": plan.goal, "steps": report})
-        stop, text, calls, began = self._ask(st, self.final_system, [Message("user", data)], (), cid, pid, cancel=cancel)
+        stop, text, calls, began, _state = self._ask(st, self.final_system, [Message("user", data)], (), cid, pid, cancel=cancel)
         if stop:
             return ended(self._finish(st, stop[0], stop[1], cid, pid))
         if calls:
@@ -137,7 +137,7 @@ class PlannedAgent(Agent):
             over = self._before_model(st, cancel)
             if over:
                 return None, over
-            stop, text, calls, began = self._ask(st, self.plan_system, transcript, (), cid, pid, cancel=cancel)
+            stop, text, calls, began, _state = self._ask(st, self.plan_system, transcript, (), cid, pid, cancel=cancel)
             if stop:
                 return None, stop
             try:
@@ -187,7 +187,7 @@ class PlannedAgent(Agent):
             over = self._before_model(st, cancel)
             if over:
                 return "stopped", "", over
-            stop, text, calls, _began = self._ask(st, self.step_system, transcript, tools, cid, pid, step.number, cancel)
+            stop, text, calls, _began, state = self._ask(st, self.step_system, transcript, tools, cid, pid, step.number, cancel)
             if stop:
                 return "stopped", "", stop
             if not calls:
@@ -201,7 +201,7 @@ class PlannedAgent(Agent):
                 if withheld or result is None:                         # it ran, but what came of it can not be relied on
                     return not_done("withheld")
                 return "ok", result, None
-            transcript.append(self._assistant(text, calls))
+            transcript.append(self._assistant(text, calls, state))
             for name, arguments, sig in calls:
                 if name in step.tools:
                     if used >= step.max_calls:

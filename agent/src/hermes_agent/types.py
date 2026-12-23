@@ -7,6 +7,9 @@ A model is any callable `model(system, transcript, tools) -> Turn`. It never tou
     transcript  a tuple of `Message`: the task, the model's own earlier turns and the tool results, each of the first and last
                 kind already wrapped as untrusted data
     tools       a tuple of plain dicts describing only the tools THIS caller is allowed to use
+
+An adapter for a provider may need its own reply back, whole, on the next call. It puts that in `Turn.provider_state`, a string
+the loop never reads: it counts it against the text budget and copies it to that reply's `Message`, nowhere else.
 """
 from dataclasses import dataclass, field
 from typing import Any, Mapping
@@ -25,6 +28,7 @@ class Turn:
     """One model reply: either a final answer (`text`, no calls) or a request for tools (`tool_calls`, `text` is a note)."""
     text: str = ""
     tool_calls: tuple = ()
+    provider_state: str = ""               # the adapter's own, opaque: never parsed, never an instruction, never logged
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,7 @@ class Message:
     call_id: str = ""                      # tool: which numbered call this answers
     name: str = ""                         # tool: the registered tool name, or "(unknown)"
     calls: tuple = ()                      # assistant: the calls it made, as ToolCall
+    provider_state: str = ""               # assistant: what the adapter returned with that turn, unchanged
 
 
 class Stop:
