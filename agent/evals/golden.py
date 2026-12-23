@@ -5,8 +5,8 @@ from pathlib import Path
 PATH = Path(__file__).with_name("golden.json")
 
 
-def load() -> dict:
-    return json.loads(PATH.read_text(encoding="utf-8"))
+def load(path=None) -> dict:
+    return json.loads((path or PATH).read_text(encoding="utf-8"))
 
 
 def differences(reports: list, stored: dict) -> None:
@@ -25,6 +25,6 @@ def stale(reports: list, stored: dict) -> list:
     return sorted(set(stored) - {report.scenario.id for report in reports})
 
 
-def save(reports: list) -> None:
+def save(reports: list, path=None) -> None:
     lines = [f" {json.dumps(r.scenario.id)}: {json.dumps(r.summary, sort_keys=True)}" for r in reports]
-    PATH.write_text("{\n" + ",\n".join(sorted(lines)) + "\n}\n", encoding="utf-8", newline="\n")
+    (path or PATH).write_text("{\n" + ",\n".join(sorted(lines)) + "\n}\n", encoding="utf-8", newline="\n")
