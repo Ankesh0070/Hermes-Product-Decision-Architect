@@ -9,7 +9,8 @@ Written against `main` at 95343a9 (A1, A2, A3 merged).
 | `adapters/claude/`: `ClaudeModel`, request and reply mapping, failure kinds (1.2, 2, 5) | M1 |
 | fake client, adapter tests, mutation list, offline CI job (4, 7.1 groups C, M, R, S, F, part of X, B; D6) | M1 |
 | `ClaudeModel.from_environment`, its `ANTHROPIC_BASE_URL` refusal (1.2, 6): needs the SDK | not implemented |
-| evaluation harness `agent/evals/`, invariants and metrics (3, 7.1 group E, 7.2, 7.3) | not implemented |
+| evaluation harness `agent/evals/`: provider-neutral part, scripted model, invariants and metrics (3, 7.1 group E, 7.2, 7.3; see `agent/evals/README.md`) | H1. Cost and token metrics are not in it |
+| the same scenarios replayed through `ClaudeModel` and the fake client (H2) | not implemented |
 | A4.2 live run, its `ANTHROPIC_LOG` refusal and spend limit (6, 7.4) | not implemented, needs its own approval |
 
 A4 connects a real model to the existing loop behind an explicit adapter, and measures how the loop's guarantees and the
