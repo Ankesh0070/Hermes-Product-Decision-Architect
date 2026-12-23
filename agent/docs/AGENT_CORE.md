@@ -13,7 +13,8 @@ task -> screen -> envelope -> model -> (tool call -> ToolRunner -> envelope -> m
 |---|---|
 | The model never runs anything. It *asks*; the allow-list, the caller's permission and strict argument checks decide. | `secbase.core.tools.ToolRunner` |
 | A tool's output reaches the model only as untrusted data, redacted and screened. An instruction-like result is replaced by a fixed marker. | `ToolRunner` + `secbase.core.envelope` |
-| A refused call is answered with one fixed sentence. The model learns that it was refused, never why, and a name it chose is never echoed back. | `loop.py` |
+| A call that did not succeed is answered with a fixed sentence: refused, failed, or not known whether it happened. Never why, and a name the model chose is never echoed back. | `loop.py` |
+| Every attempt at a call is recorded with a state, and a call that may have happened is not made again in the same run. | `execution.py`, [AGENT_EXECUTION.md](AGENT_EXECUTION.md) |
 | The run is bounded: model calls, tool calls, calls per reply, wall clock, text volume, repeated calls, refused calls. A limit of zero, below zero, a boolean or above its ceiling is refused when the `Limits` is built. | `types.Limits`, `HARD` |
 | The final answer goes through the output guard. A refusal is one fixed fallback, never a reason. | `secbase.core.outputguard` |
 | The task is screened and stripped of secrets before the model sees it; an instruction-like task is refused and the model is never called. | `secbase.core.screening`, `redaction` |
@@ -24,7 +25,7 @@ task -> screen -> envelope -> model -> (tool call -> ToolRunner -> envelope -> m
 ## Stop reasons
 
 `done` · `budget` (detail: `steps`, `tool_calls`, `calls_per_turn`, `seconds`, `chars`) · `denied` · `loop_detected` · `error`
-(detail: `model_failed`, `tool_failed`, `bad_turn`, `bad_arguments`, `arguments_too_large`, `empty_answer`) · `output_withheld` ·
+(detail: `model_failed`, `tool_failed`, `too_many_failures`, `bad_turn`, `bad_arguments`, `arguments_too_large`, `empty_answer`) · `output_withheld` ·
 `cancelled` · `input_refused` (detail: `bad_task`, `task_too_long`, `task_flagged`). Every run that does not finish leaves one
 `AGENT_STOPPED` event with these words. The specific reason for a refused tool call is in secbase's `TOOL_DENIED` event.
 
@@ -49,11 +50,11 @@ never imports one.
 
 - **No planning of its own.** In `Agent` the model decides each step; the loop only bounds it. A plan as validated data, with
   approval gates, is `PlannedAgent` (slice A2): [AGENT_PLANNING.md](AGENT_PLANNING.md).
-- **No files, no code execution, no memory.** Slices A3, A4, A5. Until then the only tools are the ones an application registers.
+- **No files, no code execution, no memory.** Later slices. Until then the only tools are the ones an application registers.
 - **No real provider.** Tests use a scripted model. A model that is persuaded to misbehave is the case the loop is tested against;
   how often a real model misbehaves is not measured here.
 - **A running tool is not interrupted.** The wall clock is checked between calls. A handler that hangs holds the run; per-tool
-  timeouts belong with the executor in A4.
+  timeouts belong with a later executor slice.
 - **The trace is not a replay.** It says what happened, in order, with no content, so that it is safe to keep. Keeping the content
   of a run (to replay or audit it) needs a retention decision and comes with persistence.
 - **Calls run one at a time.** No parallel tool calls.
@@ -63,7 +64,7 @@ never imports one.
   where such a tool needs approval.
 - **The task screening can refuse an honest task** that happens to read like an attack (for example one that quotes an injection
   string to study it). The run then ends with `input_refused`; nothing runs.
-- **It does not check that an answer is true.** Self-verification is slice A6.
+- **It does not check that an answer is true.** Self-verification is a later slice.
 
 ## Tests
 

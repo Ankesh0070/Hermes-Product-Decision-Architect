@@ -178,6 +178,7 @@ untrusted envelope. A step's result is cleaned, stripped of secrets, screened an
 | `not_approved` | the approver did not answer `True` |
 | `not_authorised` | the caller no longer has the permission |
 | `call_refused` | the call was refused, every call the step asked for was, or one of the step's tools was refused and never then succeeded |
+| `call_failed` | a call raised and was not made good, or may or may not have happened; see [AGENT_EXECUTION.md](AGENT_EXECUTION.md) |
 | `step_budget` | it asked for more calls than its slice |
 | `stopped` | the run ended during this step |
 
@@ -190,7 +191,7 @@ False**. Check `ok`, not only `stop`. Trace entries and events carry the step's 
 - **No parallel steps, and no wiring of one step's output into another step's arguments.** A `fixed_call` is fixed when the plan
   is written.
 - **A plan is not judged for quality.** A valid plan can be a poor one, and a `tool` step that answers without calling anything is
-  `ok`. `ok` means nothing was refused or withheld, not that the result was verified: that is slice A6.
+  `ok`. `ok` means nothing was refused, failed or withheld, not that the result was verified: that is a later slice.
 - **The checks on approval text have gaps**; see [What is still not guaranteed](#what-is-still-not-guaranteed).
 - **An approved call may still not run.** The repeat limit, the tool's rate limit and the handler's own rules are applied after
   the approval.

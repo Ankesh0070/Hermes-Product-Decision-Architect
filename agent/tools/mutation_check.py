@@ -26,6 +26,7 @@ P = "plan.py"
 G = "planner.py"
 A = "approval.py"
 U = "unambiguous.py"
+E = "execution.py"
 M = [
     ("M1 refused calls are not counted", L, '            st.denials += 1\n', '            pass\n', ALL),
     ("M2 the repeat limit is off by one", L, "if st.seen[sig] > lim.max_repeat:", "if st.seen[sig] >= lim.max_repeat:", ALL),
@@ -54,7 +55,7 @@ M = [
     ("M24 the answer limit of the agent is not applied", L, "dataclasses.replace(self.profile, default_field_limit=limits.max_answer_chars)", "dataclasses.replace(self.profile)", ALL),
     ("M25 tool results do not count towards the volume", L, "        st.chars += len(content)\n", "        pass\n", ALL),
     ("M26 the model's note beside a call is not capped", L, "text[:MAX_NOTE_CHARS]", "text", ALL),
-    ("M27 the run's correlation id is not passed to the tool runner", L, "correlation_id=cid)\n        except ToolDenied:", "correlation_id=\"\")\n        except ToolDenied:", ALL),
+    ("M27 the run's correlation id is not passed to the tool runner", L, "correlation_id=cid)\n        except ToolDenied as err:", "correlation_id=\"\")\n        except ToolDenied as err:", ALL),
     ("M28 a withheld tool result is traced as ok", L, 'outcome = "withheld" if result.withheld else ("flagged" if result.flagged else "ok")', 'outcome = "ok"', ALL),
     ("M29 limits are not range-checked", "types.py", "if not (0 < value <= ceiling):", "if False:", ALL),
     ("M30 a boolean is accepted as a limit", "types.py", "if isinstance(value, bool) or not isinstance(value, int if whole else (int, float)):", "if not isinstance(value, int if whole else (int, float)):", ALL),
@@ -171,6 +172,37 @@ M = [
     ("M128 ordinal signs are refused like imitations", U, " or ch in _ORDINALS", "", ALL),
     ("M129 two digit systems in a number pass", U, " or _mixed_digits(text)", "", ALL),
     ("M130 mixed direction passes", U, " or _mixed_direction(text)", "", ALL),
+    # ------------------------------------------------------------------------------------------------ outcomes and recovery
+    ("M131 a call that may have happened is called refused", E, "    return CallState.UNKNOWN\n", "    return CallState.REFUSED\n", ALL),
+    ("M132 every tool is taken to be read-only", L, "return tool is not None and tool.name in self.execution.read_only_tools",
+     "return tool is not None", ALL),
+    ("M133 a call that may have happened is made again", L, "if not refuse and sig in st.unknown:", "if False:", ALL),
+    ("M134 the approver is asked about a call that will not be made", G, "if not refuse and sig in st.unknown:", "if False:", ALL),
+    ("M135 a gated tool is taken to be read-only", G, "return super()._read_only(tool) and not self.policy.needs_approval(tool.permission)",
+     "return super()._read_only(tool)", ALL),
+    ("M136 a gated tool may be listed as read-only", G, "        if gated:\n", "        if False:\n", ALL),
+    ("M137 a refusal is retried", L, "if not (state == CallState.FAILED and", "if not (state != CallState.DONE and", ALL),
+    ("M138 the retry limit is ignored", L, "return (attempt <= self.execution.tool_retries", "return (attempt <= 3", ALL),
+    ("M139 a retry goes past the tool-call limit", L, "and st.calls < self.limits.max_tool_calls", "and True", ALL),
+    ("M140 a retry goes past the step's slice", L, "and (room is None or attempt <= room)", "and True", ALL),
+    ("M141 a replaced tool is retried", L, "and self.runner.registry.get(name) is tool", "and True", ALL),
+    ("M142 a retry ignores cancel and the budgets", L, "and self._over(st, cancel) is None)", "and True)", ALL),
+    ("M143 no record is kept", L, "        st.records.append(CallRecord(st.calls, step, known, attempt, state, withheld))\n",
+     "        pass\n", ALL),
+    ("M144 an unknown call does not mark its step", G, "                    unknown = True\n", "                    pass\n", ALL),
+    ("M145 a failed call does not mark its step", G, "                    broken.add(name)\n", "                    pass\n", ALL),
+    ("M146 a step with a failed call is a success", G, "if unknown or broken:", "if False:", ALL),
+    ("M147 a failed literal call is a success", G, '"failed": "call_failed", "unknown": "call_failed", ', "", ALL),
+    ("M148 model retries are not bounded by the policy", L, "if retried >= self.execution.model_retries:", "if retried >= 3:", ALL),
+    ("M149 a model retry ignores the budgets", L, "                over = self._before_model(st, cancel)\n",
+     "                over = None\n", ALL),
+    ("M150 failures are reported as refusals", L, '(Stop.ERROR, "too_many_failures")', '(Stop.DENIED, "tool_denied")', ALL),
+    ("M151 retries do not come out of the step's slice", G, "used += st.calls - before - 1", "used += 0", ALL),
+    ("M152 a broken runner is recorded as harmless", L, "CallState.FAILED if read_only else CallState.UNKNOWN", "CallState.REFUSED", ALL),
+    ("M153 a crash is told to the model as a refusal", L, '"error": FAILED_TEXT if state == CallState.FAILED else UNKNOWN_TEXT}',
+     '"error": DENIED_TEXT}', ALL),
+    ("M154 a handler that ran is taken not to have", L, 'handler_ran=getattr(err, "handler_ran", True)', "handler_ran=False", ALL),
+    ("M155 an unbounded retry count is accepted", E, "or not 0 <= value <= MAX_RETRIES:", "or value < 0:", ALL),
 ]
 
 

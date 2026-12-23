@@ -30,10 +30,12 @@ from .ratelimit import RateLimiter
 
 
 class ToolDenied(Exception):
-    """A tool call was refused. `reason` is a fixed word for the security event; the caller of the model never sees it."""
+    """A tool call was refused. `reason` is a fixed word for the security event; the caller of the model never sees it.
+    `handler_ran`: True when the handler had been called before the refusal, so it may already have done something."""
 
     def __init__(self, reason: str):
         self.reason = reason
+        self.handler_ran = False
         super().__init__("tool call refused")
 
 
@@ -234,10 +236,15 @@ class ToolRunner:
         try:
             raw = tool.handler(principal, **clean) if tool.with_principal else tool.handler(**clean)
         except ToolDenied as err:
-            raise self._deny(err.reason, principal, correlation_id, name) from None
+            raise self._after_handler(err.reason, principal, correlation_id, name) from None
         except Exception:                                  # noqa: BLE001 - the handler's error text is not for the model
-            raise self._deny("handler_failed", principal, correlation_id, name) from None
+            raise self._after_handler("handler_failed", principal, correlation_id, name) from None
         return self._result(tool, raw, principal, correlation_id)
+
+    def _after_handler(self, reason: str, principal, correlation_id: str, tool: str) -> ToolDenied:
+        denied = self._deny(reason, principal, correlation_id, tool)
+        denied.handler_ran = True
+        return denied
 
     def _result(self, tool: Tool, raw: Any, principal, correlation_id: str) -> ToolResult:
         text = raw if isinstance(raw, str) else repr(raw)
