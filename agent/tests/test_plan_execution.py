@@ -66,7 +66,7 @@ def test_a_failed_step_skips_what_depends_on_it_and_the_run_says_so():
     plan = plan_json(step_fixed("bad", "boom"), step_reason("after", after=("bad",)), step_fixed("alone", "echo", text="still"))
     app = PlannedApp(plan, say("Part was done."))
     result = app.run()
-    assert result.outcomes == (("bad", "call_refused"), ("after", "skipped"), ("alone", "ok"))
+    assert result.outcomes == (("bad", "call_failed"), ("after", "skipped"), ("alone", "ok"))
     assert (result.stop, result.detail, result.ok, result.text) == (Stop.DONE, "incomplete", False, "Part was done.")
     assert app.calls == [("boom",), ("echo", "still")]
     assert '"status": "skipped"' in app.shown(1) and "database exploded" not in app.seen_text()

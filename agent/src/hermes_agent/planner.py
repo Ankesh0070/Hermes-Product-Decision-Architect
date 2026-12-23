@@ -50,7 +50,8 @@ STEP_INSTRUCTIONS = (
 FINAL_INSTRUCTIONS = (
     "FINAL ANSWER. The steps have been carried out; `steps` in the data lists each one with its status and result. Reply to the "
     "task with plain text and no tool call. A step whose status is withheld ran, but its result can not be used: do not say "
-    "what it returned or that it was checked. For any other status that is not ok, say that this part was not completed.")
+    "what it returned or that it was checked. A step whose status is call_failed returned nothing; its effect is unknown, so "
+    "claim neither success nor that nothing changed. For any other status that is not ok, say that this part was not completed.")
 PLAN_RETRY_TEXT = "That plan was not accepted. Reply with one simpler plan: a single JSON object in the described format."
 
 
@@ -61,6 +62,10 @@ class PlannedAgent(Agent):
                  policy: PlanPolicy = PlanPolicy(), system_prompt: str = BASE_PROMPT, **kwargs):
         super().__init__(model, runner, system_prompt=system_prompt, **kwargs)
         self.approver, self.policy = approver, policy
+        gated = [n for n in sorted(self.execution.read_only_tools)
+                 if (tool := runner.registry.get(n)) is not None and policy.needs_approval(tool.permission)]
+        if gated:
+            raise ValueError("a tool that needs approval can not be listed as read-only: " + ", ".join(gated))
         section = envelope.untrusted_section(self.marker, "untrusted_data")
         head = system_prompt.rstrip() + "\n\n"
         asked = APPROVAL_TEXT_INSTRUCTIONS + (ASCII_INSTRUCTIONS if policy.approval_text == "ascii" else "")
@@ -108,7 +113,7 @@ class PlannedAgent(Agent):
         if over:
             return ended(self._finish(st, over[0], over[1], cid, pid))
         data = envelope.render({"task": safe, "goal": plan.goal, "steps": report})
-        stop, text, calls, began = self._ask(st, self.final_system, [Message("user", data)], (), cid, pid)
+        stop, text, calls, began = self._ask(st, self.final_system, [Message("user", data)], (), cid, pid, cancel=cancel)
         if stop:
             return ended(self._finish(st, stop[0], stop[1], cid, pid))
         if calls:
@@ -132,7 +137,7 @@ class PlannedAgent(Agent):
             over = self._before_model(st, cancel)
             if over:
                 return None, over
-            stop, text, calls, began = self._ask(st, self.plan_system, transcript, (), cid, pid)
+            stop, text, calls, began = self._ask(st, self.plan_system, transcript, (), cid, pid, cancel=cancel)
             if stop:
                 return None, stop
             try:
@@ -176,14 +181,18 @@ class PlannedAgent(Agent):
         transcript = [Message("user", envelope.render(data))]
         used = succeeded = refused = withheld = 0
         unmet: set = set()                                  # tools of this step whose last call was refused
+        broken: set = set()                                 # read-only tools of this step whose last call failed
+        unknown = False                                     # a call may or may not have happened: never a success after it
         while True:
             over = self._before_model(st, cancel)
             if over:
                 return "stopped", "", over
-            stop, text, calls, _began = self._ask(st, self.step_system, transcript, tools, cid, pid, step.number)
+            stop, text, calls, _began = self._ask(st, self.step_system, transcript, tools, cid, pid, step.number, cancel)
             if stop:
                 return "stopped", "", stop
             if not calls:
+                if unknown or broken:                                  # something failed and was not made good
+                    return not_done("call_failed")
                 if refused and not succeeded:                          # nothing it asked for happened: its words are not a result
                     return not_done("call_refused")
                 if unmet:                                              # part of what it needed was refused and never made good
@@ -196,21 +205,28 @@ class PlannedAgent(Agent):
             for name, arguments, sig in calls:
                 if name in step.tools:
                     if used >= step.max_calls:
-                        return not_done("step_budget")
+                        return not_done("call_failed" if unknown else "step_budget")
                     used += 1
+                before = st.calls
                 stop, message, outcome, _result = self._call_tool(st, principal, name, arguments, sig, cancel, cid, pid,
-                                                                  step.number, step.tools)
+                                                                  step.number, step.tools, room=step.max_calls - used)
                 if stop:
                     return "stopped", "", stop
+                used += st.calls - before - 1                  # retries come out of the step's slice too
                 transcript.append(message)
                 if outcome == "denied":
                     refused += 1
                     if name in step.tools:
                         unmet.add(name)
+                elif outcome == "failed":
+                    broken.add(name)
+                elif outcome == "unknown":
+                    unknown = True
                 else:
                     succeeded += 1
                     withheld += outcome == "withheld"
                     unmet.discard(name)
+                    broken.discard(name)
 
     def _run_fixed(self, st: _State, principal: Any, plan: Plan, step: PlanStep, cancel, cid: str, pid: Optional[str],
                    run_id: str) -> tuple:
@@ -220,16 +236,19 @@ class PlannedAgent(Agent):
         tool = self.runner.registry.get(step.call_name)
         # checked again now: a path, or the tool itself, may have changed since the plan was accepted
         refuse = "" if arguments_fit(tool, step.arguments()) else "bad_arguments"
+        sig = step.call_name + "\x00" + step.call_arguments
+        if not refuse and sig in st.unknown:                  # before anyone is asked: it would not be run again
+            refuse = "unknown_outcome"
         if not refuse and self.policy.needs_approval(tool.permission):
             if bound_paths(tool, step.arguments()) is None:           # a link may have appeared since the plan was accepted
                 refuse = "ambiguous_path"
             elif not self._approved(st, principal, plan, step, tool, cid, pid, run_id):
                 return "not_approved", "", None
         # deciding takes time and the caller may have given up: _call_tool looks at cancel and the clock again before it runs
-        sig = step.call_name + "\x00" + step.call_arguments
         stop, _message, outcome, result = self._call_tool(st, principal, step.call_name, step.arguments(), sig, cancel, cid, pid,
                                                           step.number, (step.call_name,), refuse)
-        status = {"denied": "call_refused", "withheld": "withheld", "": "stopped"}.get(outcome, "ok")
+        not_done = {"failed": "call_failed", "unknown": "call_failed", "denied": "call_refused"}
+        status = {**not_done, "withheld": "withheld", "": "stopped"}.get(outcome, "ok")
         return status, result[: self.limits.max_step_result_chars], stop
 
     def _asked_about(self, principal: Any, plan: Plan, step: PlanStep, tool: Any, run_id: str) -> str:
@@ -271,6 +290,10 @@ class PlannedAgent(Agent):
         outcome = "stale" if stale else "granted" if answer else "denied"
         self._trace(st, "approval", step.call_name, outcome, 0, began, step.number)
         return answer
+
+    def _read_only(self, tool: Any) -> bool:
+        """A tool a person has to approve is never taken to be read-only, whatever it was listed as."""
+        return super()._read_only(tool) and not self.policy.needs_approval(tool.permission)
 
     def _may_use(self, principal: Any, name: str) -> bool:
         tool = self.runner.registry.get(name)

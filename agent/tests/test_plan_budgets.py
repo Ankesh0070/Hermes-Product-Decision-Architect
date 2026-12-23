@@ -92,7 +92,7 @@ def test_refused_calls_are_counted_across_steps():
     app = PlannedApp(plan, use(call("add", a=-1, b=0)), say("no"), use(call("add", a=-2, b=0)), say("no"), say("done"))
     result = app.run()
     assert (result.stop, result.detail) == (Stop.DENIED, "tool_denied")
-    assert result.outcomes == (("a", "call_refused"), ("b", "call_refused"), ("c", "stopped"))
+    assert result.outcomes == (("a", "call_failed"), ("b", "call_refused"), ("c", "stopped"))
 
 
 def test_too_many_calls_in_one_reply_ends_the_run_with_none_of_them_run():

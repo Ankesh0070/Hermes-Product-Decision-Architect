@@ -43,7 +43,7 @@ class Stop:
     BUDGET = "budget"                      # a limit was reached (detail says which)
     DENIED = "denied"                      # too many refused tool calls
     LOOP = "loop_detected"                 # the same call was asked for again and again
-    ERROR = "error"                        # the model failed or answered in a shape the loop does not accept
+    ERROR = "error"                        # the model failed, answered in a shape not accepted, or too many calls failed
     WITHHELD = "output_withheld"           # the final answer was refused by the output guard
     CANCELLED = "cancelled"                # the caller asked it to stop
     REFUSED = "input_refused"              # the task itself was refused before any model call
@@ -61,12 +61,12 @@ HARD = {"max_steps": 100, "max_tool_calls": 500, "max_calls_per_turn": 16, "max_
 class Limits:
     """Every run is bounded. A zero, a negative number, a boolean or a value above its ceiling is refused when the Limits is built."""
     max_steps: int = 12                    # model calls
-    max_tool_calls: int = 24               # tool calls asked for, allowed or not
+    max_tool_calls: int = 24               # tool calls asked for, allowed or not, and every retry
     max_calls_per_turn: int = 4            # tool calls in one model reply
     max_seconds: float = 120.0             # wall clock for the whole run (a tool already running is not interrupted)
     max_chars: int = 200_000               # model text + tool results, together; planned runs count them again when copied onward
     max_repeat: int = 3                    # the same call (name + arguments) may be asked for this many times; the next one ends the run
-    max_denials: int = 3                   # refused tool calls before the run ends
+    max_denials: int = 3                   # calls that did not succeed (refused, failed, unknown) before the run ends
     max_task_chars: int = 8_000
     max_argument_chars: int = 4_000        # one call's arguments, as JSON
     max_answer_chars: int = 20_000         # the final answer (the output guard refuses a longer one)
@@ -107,10 +107,11 @@ class RunResult:
     stop: str                              # one of Stop.ALL
     detail: str = ""                       # a fixed word that narrows `stop` (steps, seconds, tool_calls, unknown_tool, ...)
     steps: int = 0                         # model calls made
-    tool_calls: int = 0                    # tool calls asked for
+    tool_calls: int = 0                    # tool calls asked for, and every retry
     trace: tuple = ()                      # TraceStep, in order
     outcomes: tuple = ()                   # planned runs: (step id, status) in the order the steps were taken
     plan_hash: str = ""                    # planned runs: the fingerprint of the accepted plan
+    call_records: tuple = ()               # execution.CallRecord, one per attempt, in order
 
     @property
     def ok(self) -> bool:
