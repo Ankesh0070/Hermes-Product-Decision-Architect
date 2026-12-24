@@ -98,7 +98,7 @@ class Limits:
 class TraceStep:
     """What happened at one step, with no content: no task, no arguments, no result, no model text."""
     n: int
-    kind: str                              # model | tool | final
+    kind: str                              # model | tool | final; planned runs: plan, step, approval; verify
     name: str                              # the registered tool name for kind=tool, else ""
     outcome: str                           # a fixed word: ok, denied, withheld, flagged, failed, bad_turn, ...
     chars: int
@@ -117,6 +117,7 @@ class RunResult:
     outcomes: tuple = ()                   # planned runs: (step id, status) in the order the steps were taken
     plan_hash: str = ""                    # planned runs: the fingerprint of the accepted plan
     call_records: tuple = ()               # execution.CallRecord, one per attempt, in order
+    verification: Any = None               # verify.Verification, when the agent was given a VerificationPolicy
 
     @property
     def ok(self) -> bool:

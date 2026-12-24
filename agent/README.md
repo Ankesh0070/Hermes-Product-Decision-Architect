@@ -21,6 +21,14 @@ cd agent && python -m pytest -q
 cd agent && python -m evals          # offline evaluation with a scripted model: see evals/README.md
 ```
 
+## Checking what a run did
+
+`Agent(..., verification=VerificationPolicy())`, and the same for `PlannedAgent`, adds `RunResult.verification`: whether every
+action the run tried worked (`actions`), which calls had or may have had an effect (`effects`), and the checks behind it. It is
+off by default and changes nothing about the run. It does not read the answer, so it never says `verified`. An application
+should tell its user about `effects` from these records, not from the model's words. Design and limits:
+[docs/SELF_VERIFICATION_DESIGN.md](docs/SELF_VERIFICATION_DESIGN.md).
+
 ## Delegating to a child run
 
 A run can hand a self-contained part of its task to a child run. The child is the same loop with fewer tools, and the parent and

@@ -82,18 +82,19 @@ class PlannedAgent(Agent):
         st = _State(self.clock())
         safe, why = self._prepare_task(task, cid, pid)
         if safe is None:
-            return self._finish(st, Stop.REFUSED, why, cid, pid)
+            return self._verified(st, self._finish(st, Stop.REFUSED, why, cid, pid), cid, pid)
         specs = self._tool_specs(principal)
         plan, stop = self._make_plan(st, safe, specs, cancel, cid, pid)
         if stop:
-            return self._finish(st, stop[0], stop[1], cid, pid)
+            return self._verified(st, self._finish(st, stop[0], stop[1], cid, pid), cid, pid)
 
         outcomes: list = []
         results: dict = {}
         run_id = secrets.token_hex(16)                  # ours, not the caller's correlation id: that one may repeat
 
         def ended(result: RunResult) -> RunResult:
-            return dataclasses.replace(result, outcomes=tuple(outcomes), plan_hash=plan.hash)
+            result = dataclasses.replace(result, outcomes=tuple(outcomes), plan_hash=plan.hash)
+            return self._verified(st, result, cid, pid, plan.order)
 
         for step in plan.order:
             over = self._over(st, cancel)

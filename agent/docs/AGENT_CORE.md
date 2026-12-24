@@ -67,7 +67,8 @@ it counts against `Limits.max_chars`, is copied to that reply's `Message`, and g
   where such a tool needs approval.
 - **The task screening can refuse an honest task** that happens to read like an attack (for example one that quotes an injection
   string to study it). The run then ends with `input_refused`; nothing runs.
-- **It does not check that an answer is true.** Self-verification is a later slice.
+- **It does not check that an answer is true.** A `VerificationPolicy` reports whether the actions of a run worked, not whether
+  what the answer says is right: [SELF_VERIFICATION_DESIGN.md](SELF_VERIFICATION_DESIGN.md).
 
 ## Tests
 

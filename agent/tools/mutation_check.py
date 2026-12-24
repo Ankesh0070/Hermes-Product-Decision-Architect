@@ -27,6 +27,7 @@ G = "planner.py"
 A = "approval.py"
 U = "unambiguous.py"
 E = "execution.py"
+V = "verify.py"
 M = [
     ("M1 refused calls are not counted", L, '            st.denials += 1\n', '            pass\n', ALL),
     ("M2 the repeat limit is off by one", L, "if st.seen[sig] > lim.max_repeat:", "if st.seen[sig] >= lim.max_repeat:", ALL),
@@ -210,6 +211,27 @@ M = [
      "transcript.append(self._assistant(text, calls))", ALL),
     ("M160 a plain run drops its provider state", L, "transcript.append(self._assistant(text, calls, state))",
      "transcript.append(self._assistant(text, calls))", ALL),
+    # ------------------------------------------------------------------------------------------------ self-verification (V1)
+    ("M161 an unknown effect is not noticed by the checks", V, "unknown.setdefault(signature, record.n)", "pass", ALL),
+    ("M162 asking again hides an unknown effect", V, "if signature in unknown:", "if record.state == CallState.UNKNOWN:", ALL),
+    ("M163 a refused or failed call passes", V, "elif record.state != CallState.DONE:", "elif False:", ALL),
+    ("M164 a withheld result passes", V, "elif record.withheld:", "elif False:", ALL),
+    ("M165 a call is made good by any call of the tool", V, "last[signature] = record", "last[record.tool] = record", ALL),
+    ("M166 a tool step needs no call", V, 'elif step.kind == "tool" and not any(', "elif False and not any(", ALL),
+    ("M167 a step that was not ok passes", V, 'elif status != "ok":', "elif False:", ALL),
+    ("M168 a step with an unknown call is judged by its status", V, "if any(r.state == CallState.UNKNOWN for r in mine):", "if False:", ALL),
+    ("M169 a step never reached passes", V, 'status_of.get(step.id, "stopped")', 'status_of.get(step.id, "ok")', ALL),
+    ("M170 a run that did not finish passes", V, "finished = stop == Stop.DONE", "finished = True", ALL),
+    ("M171 verified without claim checks", V, "else VerificationStatus.UNVERIFIED\n", "else VerificationStatus.VERIFIED\n", ALL),
+    ("M172 nothing to do is called clean", V, "elif records or any(", "elif True or any(", ALL),
+    ("M173 reads are listed as effects", V, "and effectful(r.tool))", ")", ALL),
+    ("M174 any verification mode is accepted", V, 'if self.mode != "report":', "if False:", ALL),
+    ("M175 anything is accepted as a policy", L, "if verification is not None and not isinstance(verification, VerificationPolicy):", "if False:", ALL),
+    ("M176 the checks run without being asked for", L, "        if self.verification is None:\n", "        if False:\n", ALL),
+    ("M177 what a record asked for is not kept apart", L, "st.signatures.append(sig)", 'st.signatures.append("")', ALL),
+    ("M178 a broken check breaks the run", L, "            report = not_checked()\n", "            raise\n", ALL),
+    ("M179 a failed verification is not recorded", L, "if report.actions in (ActionsState.FAILED, ActionsState.UNRESOLVED):", "if False:", ALL),
+    ("M180 the plan's steps are not checked", G, "return self._verified(st, result, cid, pid, plan.order)", "return self._verified(st, result, cid, pid)", ALL),
 ]
 
 
