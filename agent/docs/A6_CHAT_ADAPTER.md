@@ -1,6 +1,7 @@
 # Hermes A6: Groq and Gemini model adapter (design specification)
 
-**Status: design approved; not implemented.** No code exists and no call to Groq or Gemini has been made. Provider facts below come from their
+**Status: design approved; M1 (adapter and offline tests) written.** There is no networking code yet and no call to Groq or
+Gemini has been made. Provider facts below come from their
 documentation as read on 2026-12-24; section 11 lists what that documentation did not settle.
 
 ## 0. Goal and boundaries

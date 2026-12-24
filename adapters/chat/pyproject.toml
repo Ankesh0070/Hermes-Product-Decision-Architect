@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-chat-adapter"
+version = "0.1.0"
+description = "Groq and Gemini (chat completions) adapter for the hermes agent loop. The client is injected; no key, file or socket of its own."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+classifiers = ["License :: OSI Approved :: Apache Software License"]
+requires-python = ">=3.10"
+# No provider SDK: the caller hands in a client that takes one request as a dict and returns the reply as a dict.
+dependencies = ["secbase>=0.1.0", "hermes-agent-core>=0.1.0"]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+hermes_chat_adapter = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-p no:cacheprovider"
