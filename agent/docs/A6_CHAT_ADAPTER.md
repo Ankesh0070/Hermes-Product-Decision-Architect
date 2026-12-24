@@ -1,6 +1,7 @@
 # Hermes A6: Groq and Gemini model adapter (design specification)
 
-**Status: design approved; M1 (adapter) and M2 (network client, CI job) written, tested offline only.** No call to Groq or
+**Status: design approved; M1 (adapter), M2 (network client, CI job) and M3 (smoke runner) written, tested offline
+only.** No call to Groq or
 Gemini has been made. Provider facts below come from their
 documentation as read on 2026-12-24; section 11 lists what that documentation did not settle.
 
@@ -162,7 +163,8 @@ An application must not send real user data on an unpaid key.
 ## 8. Live smoke run (`python -m chat_live`)
 
 Synthetic data and one read-only lookup tool. It refuses to start without `HERMES_LIVE_EVAL=1`, or in CI. It reads exactly
-one key variable for the chosen provider, from the environment or from `--env-file`; other lines of that file are not used.
+one key variable for the chosen provider, from the file named with `--env-file` or else from the environment; other lines of
+that file are not kept.
 
 | Task | What it shows |
 |---|---|
@@ -178,8 +180,11 @@ one key variable for the chosen provider, from the environment or from `--env-fi
 | Recursion | `max_depth` 1, `max_nodes` 2, `max_children` 1, `child_retries` 0, read tool only |
 | Network timeout | 30 s |
 
-It stops at once on `auth`, `billing` or `invalid_request`, on a second failed request, or if a reply reports more output
-tokens than were allowed. A model that does not delegate in S2 is reported as "child path not exercised", not run again.
+It stops at once on `auth`, `billing`, `invalid_request` or `timeout`, on a second failed request, or if a reply reports more
+output tokens (thinking included) than were allowed. A failed request that may be tried again and reports no usage is charged
+1,024 tokens against the tree, as the tree would otherwise stop before the retry. A model that does not delegate in S2 is
+reported as "child path not exercised", not run again. The two tasks use all 6 requests, so after a retry the last one may
+not be sent.
 
 Reported: provider, model, success per task, latency, tokens, retries, stop reason, estimated cost at the paid list price
 with the date the price was checked. At the limits above the estimate stays under USD 0.01 for Groq and USD 0.06 for Gemini;

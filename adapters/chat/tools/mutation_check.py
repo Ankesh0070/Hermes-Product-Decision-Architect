@@ -5,8 +5,8 @@
     python tools/mutation_check.py C3 C4      # some
 
 The same method as adapters/claude/tools/mutation_check.py. SAFETY: it edits files under src/hermes_chat_adapter in place and
-restores each one in a `finally` block, then compares hashes. Run it with nothing else running tests; if it is interrupted,
-restore `src` from git. It is a development tool: it is not run by CI and not shipped in the wheel.
+and chat_live, and restores each one in a `finally` block, then compares hashes. Run it with nothing else running tests; if it is interrupted,
+restore `src` and `chat_live` from git. It is a development tool: it is not run by CI and not shipped in the wheel.
 """
 import hashlib
 import os
@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "hermes_chat_adapter"
 
 A, C, E, P, N = "adapter.py", "convert.py", "errors.py", "profiles.py", "transport.py"
+R, X = "../../chat_live/runner.py", "../../chat_live/__main__.py"
 M = [
     ("Q1 a key outside the list may be sent", P, '"reasoning_effort"})', '"reasoning_effort", "temperature"})'),
     ("Q2 the request is not checked against the policy", C, "return check_model_request(request, policy(profile))",
@@ -114,6 +115,40 @@ M = [
     ("N19 NaN in a reply is accepted", N, "json.loads(data, parse_constant=_refuse_constant)", "json.loads(data)"),
     ("N20 the failure chains the error", N, "            kind, data = self._exchange(body)\n",
      "            kind, data = self._exchange(body)\n            if kind:\n                raise ModelCallFailed(kind) from ValueError(body)\n"),
+    ("L1 a live run is made in CI", X, 'if environ.get("CI") or environ.get("GITHUB_ACTIONS"):', "if False:"),
+    ("L2 GitHub Actions is not seen as CI", X, ' or environ.get("GITHUB_ACTIONS")', ""),
+    ("L3 nothing has to switch it on", X, 'if environ.get("HERMES_LIVE_EVAL") != "1":', "if False:"),
+    ("L4 the environment is used although a file is named", X, "if env_file is None:", "if True:"),
+    ("L5 quotes stay on the key", X, "value = value[1:-1]", "pass"),
+    ("L6 an empty key goes on", X, "if not value:\n", "if False:\n"),
+    ("L7 an early stop is not told", X, "if meter.stopped:\n", "if False:\n"),
+    ("L8 a failed task exits as success", X, "return 1 if failed else 0", "return 0"),
+    ("R1 there is no request cap", R, "if not self.stopped and self.sent >= MAX_REQUESTS:", "if False:"),
+    ("R2 seven requests may be sent", R, "MAX_REQUESTS = 6", "MAX_REQUESTS = 7"),
+    ("R3 a stop does not stop", R, "        if self.stopped:\n            raise", "        if False:\n            raise"),
+    ("R4 auth is tried again", R, 'FATAL = ("auth", ', "FATAL = ("),
+    ("R5 a timeout is tried again", R, '"invalid_request", "timeout")', '"invalid_request")'),
+    ("R6 billing is tried again", R, '"billing", ', ""),
+    ("R7 a bad request is tried again", R, '"invalid_request", ', ""),
+    ("R8 a second failure goes on", R, "MAX_FAILED = 2", "MAX_FAILED = 3"),
+    ("R9 a long reply goes unnoticed", R, "if produced > MAX_TOKENS:", "if False:"),
+    ("R10 thinking outside the completion count is free", R, "max(info.output_tokens, info.total_tokens - info.input_tokens)       # t",
+     "info.output_tokens       # t"),
+    ("R11 tokens are not reported to the tree", R, "            report_tokens(used)", "            pass"),
+    ("R12 a failed call is not charged", R, "report_tokens(MAX_TOKENS)", "pass"),
+    ("R13 a reply without usage is used", R, "elif info.error_kind and not self.stopped:", "else:"),
+    ("R14 a call that was not sent is counted", R, "if self.sent == self._noted:", "if False:"),
+    ("R15 a request may answer at twice the length", R, "MAX_TOKENS = 1024", "MAX_TOKENS = 2048"),
+    ("R16 the network waits longer", R, "TIMEOUT_S = 30.0", "TIMEOUT_S = 300.0"),
+    ("R17 the loop retries twice", R, "model_retries=1", "model_retries=2"),
+    ("R18 the parent's lookup counts for the child", R, "    if task.delegates:                                #",
+     "    if False:                                         #"),
+    ("R19 the first task may delegate", R, ' if task.delegates else {"read"}', ""),
+    ("R20 the answer is not checked", R, " and DATA[task.key] in tree.text", ""),
+    ("R21 the looked-up key is not checked", R, "task.key in looked and ", ""),
+    ("R22 the next task runs after a stop", R, "        if meter.stopped:\n            break", "        if False:\n            break"),
+    ("R23 retries are not counted", R, "self.retries += 1", "pass"),
+    ("R24 no delegation is not told apart", R, "if task.delegates and tree.ok and not children:", "if False:"),
 ]
 
 

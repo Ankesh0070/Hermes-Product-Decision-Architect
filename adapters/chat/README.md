@@ -3,7 +3,8 @@
 Turns a chat completions client for Groq or Gemini into the model callable of the [agent loop](../../agent/docs/AGENT_CORE.md).
 Design: [A6_CHAT_ADAPTER.md](../../agent/docs/A6_CHAT_ADAPTER.md).
 
-**Tested offline only.** No request has been sent to Groq or Gemini. The tests use a fake client, a stand-in connection and a
+**Tested offline only.** No request has been sent to Groq or Gemini. The opt-in smoke run that would send one is
+[chat_live](chat_live/README.md). The tests use a fake client, a stand-in connection and a
 server they start on 127.0.0.1, with replies written from the providers' documentation, so passing tests do not show that
 either provider accepts these requests.
 
@@ -18,7 +19,7 @@ model = ChatModel(client, profile=GROQ, model="openai/gpt-oss-20b", max_tokens=1
 agent = Agent(model, runner)
 ```
 
-* The package imports no provider SDK, reads no key and no environment variable, writes no file or log and keeps no
+* The package (`src/`) imports no provider SDK, reads no key and no environment variable, writes no file or log and keeps no
   conversation state between calls.
 * `transport.py` is the only module that opens a connection, and `import hermes_chat_adapter` does not load it. It posts to
   the provider's fixed address, follows no redirect, reads no proxy variable, reads at most 2 MB and never retries.
