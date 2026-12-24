@@ -1,9 +1,8 @@
 # Hermes A6: Groq and Gemini model adapter (design specification)
 
-**Status: design approved; M1 (adapter), M2 (network client, CI job) and M3 (smoke runner) written, tested offline
-only.** No call to Groq or
-Gemini has been made. Provider facts below come from their
-documentation as read on 2026-12-24; section 11 lists what that documentation did not settle.
+**Status: design approved; M1 (adapter), M2 (network client, CI job) and M3 (smoke runner) written and tested offline.
+The live smoke run was made once, on 2026-12-24, and passed on Groq and on Gemini** (section 8). Provider facts below come
+from their documentation as read on 2026-12-24; section 11 lists what that documentation did not settle.
 
 ## 0. Goal and boundaries
 
@@ -190,6 +189,25 @@ Reported: provider, model, success per task, latency, tokens, retries, stop reas
 with the date the price was checked. At the limits above the estimate stays under USD 0.01 for Groq and USD 0.06 for Gemini;
 the token limit is checked after each reply, so it can be passed by one reply.
 
+### First run, 2026-12-24
+
+One run on each provider, from commit `738f7f7`.
+
+| | Groq | Gemini |
+|---|---|---|
+| Model | `openai/gpt-oss-20b` | `gemini-3.5-flash-lite` |
+| S1 | ok, 1.4 s | ok, 4.0 s |
+| S2, the lookup made by the child | ok, 2.8 s | ok, 6.5 s |
+| Requests / failed / retried | 6 / 0 / 0 | 6 / 0 / 0 |
+| Finish reasons | `stop` 3, `tool_calls` 3 | `stop` 3, `tool_calls` 3 |
+| Tokens, input / output | 3,470 / 196 | 3,276 / 138 |
+| Reasoning tokens, as reported | 82 | 0 |
+| Estimated cost at list price (not a bill) | USD 0.00066 | USD 0.00133 |
+
+No stop rule fired and both used all 6 requests. No key was found in the output. This shows that these requests were
+accepted and the replies were read. It does not show how good either model is, and no failure happened, so the retry and
+stop rules have been exercised offline only.
+
 ## 9. Tests (all offline)
 
 * Request: allow-list per profile; transcript pairing; tool schemas.
@@ -211,23 +229,24 @@ CI gets one new job for this package on Python 3.10 to 3.13. No live call is eve
 1. **M1:** profiles, conversion, errors, `ChatModel`, offline tests. No networking code.
 2. **M2:** `transport.py`, its tests, the CI job.
 3. **M3:** `chat_live`, the two key names in `.env.example`, README.
-4. **Live smoke run**, one provider at a time, only when asked.
+4. **Live smoke run**, one provider at a time, only when asked. Run once, on 2026-12-24.
 
 ## 11. Not settled by the documentation
 
-The first live call may need a small fix for any of these. None is assumed to work.
+None of these was assumed to work. The first run (section 8) needed no fix; the last column says what it did and did not
+settle.
 
-| Question | What the design does meanwhile |
-|---|---|
-| Gemini: are auth keys accepted as a bearer token by the compatibility address (users report 401s) | sends it; a 401 stops the run as `auth` |
-| Gemini: `finish_reason` on a tool call | requires `tool_calls`; anything else runs no tool and is visible in `CallInfo` |
-| Gemini: `max_completion_tokens` or `max_tokens` | sends the former; the runner stops if the reply exceeds the limit |
-| Gemini: usage fields, and whether thinking tokens are in them | takes the larger of the total and the sum |
-| Gemini: shape of call ids | requires a non-empty unique string |
-| Gemini: which schema keywords the compatibility layer refuses | omits the two unlisted ones |
-| Gemini: signature path | taken from Google Cloud's page, not the Gemini API's |
-| Groq: `include_reasoning: false` with tools | sent; a 400 stops the run |
-| Groq: free-tier rate limits | pages disagree; the account's limits page is authoritative |
+| Question | What the design does meanwhile | First run |
+|---|---|---|
+| Gemini: are auth keys accepted as a bearer token by the compatibility address (users report 401s) | sends it; a 401 stops the run as `auth` | accepted, with one auth key |
+| Gemini: `finish_reason` on a tool call | requires `tool_calls`; anything else runs no tool and is visible in `CallInfo` | `tool_calls` |
+| Gemini: `max_completion_tokens` or `max_tokens` | sends the former; the runner stops if the reply exceeds the limit | accepted; no reply reached the limit, so it was not seen to be enforced |
+| Gemini: usage fields, and whether thinking tokens are in them | takes the larger of the total and the sum | reported on every reply; whether thinking is inside is still not known |
+| Gemini: shape of call ids | requires a non-empty unique string | passed that check |
+| Gemini: which schema keywords the compatibility layer refuses | omits the two unlisted ones | the schemas as sent were accepted; no refused keyword was tried |
+| Gemini: signature path | taken from Google Cloud's page, not the Gemini API's | the requests after tool calls were accepted; the run does not show whether a signature came back |
+| Groq: `include_reasoning: false` with tools | sent; a 400 stops the run | accepted |
+| Groq: free-tier rate limits | pages disagree; the account's limits page is authoritative | not reached |
 
 ## 12. Sources
 
