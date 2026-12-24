@@ -2,16 +2,97 @@
 
 A bounded agent loop. The model asks; the server decides. Every security decision (the tool allow-list, the caller's permission,
 argument validation, redaction, screening, the output guard, the events) comes from [`secbase`](../baseline); this package adds the
-loop, its limits, planned runs with approval gates, the trace, and a record of what happened to each tool call.
+loop, its limits, planned runs with approval gates, delegation to read-only child runs, the trace, and a record of what happened to
+each tool call.
 
-Status: slices A1 (the loop kernel, `Agent`), A2 (planned runs, `PlannedAgent`), A3 (execution outcomes and recovery) and the offline
-part of A4 (the [Claude adapter](../adapters/claude/README.md) and the [evaluation harness](evals/README.md)). A4's live run has not
-been made: see [docs/AGENT_MODEL_ADAPTER.md](docs/AGENT_MODEL_ADAPTER.md). Read
-[docs/AGENT_CORE.md](docs/AGENT_CORE.md), [docs/AGENT_PLANNING.md](docs/AGENT_PLANNING.md) and
-[docs/AGENT_EXECUTION.md](docs/AGENT_EXECUTION.md) for the guarantees and, as important, for what they do not do yet.
+Status: slices A1 (the loop kernel, `Agent`), A2 (planned runs, `PlannedAgent`), A3 (execution outcomes and recovery), the offline
+part of A4 (the [Claude adapter](../adapters/claude/README.md) and the [evaluation harness](evals/README.md)) and A5 (child runs,
+`Orchestrator`). A4's live run has not been made: see [docs/AGENT_MODEL_ADAPTER.md](docs/AGENT_MODEL_ADAPTER.md). A5 has not run
+against a real model. Read [docs/AGENT_CORE.md](docs/AGENT_CORE.md), [docs/AGENT_PLANNING.md](docs/AGENT_PLANNING.md),
+[docs/AGENT_EXECUTION.md](docs/AGENT_EXECUTION.md) and
+[docs/A5_RECURSIVE_ORCHESTRATION.md](docs/A5_RECURSIVE_ORCHESTRATION.md) for the guarantees and, as important, for what they do not
+do yet.
 
 ```
 pip install ./baseline ./agent[test]
 cd agent && python -m pytest -q
 cd agent && python -m evals          # offline evaluation with a scripted model: see evals/README.md
 ```
+
+## Delegating to a child run
+
+A run can hand a self-contained part of its task to a child run. The child is the same loop with fewer tools, and the parent and
+every child share one budget. It is off unless you build an `Orchestrator` **and** your `authorize` grants `agent.delegate`.
+
+```python
+from dataclasses import dataclass
+
+from hermes_agent import ExecutionPolicy, Orchestrator, RecursionPolicy, TreeBudget
+from hermes_agent.testing import ScriptedModel, call, say, use
+from secbase.core.tools import Param, Tool, ToolRegistry, ToolRunner
+
+
+@dataclass(frozen=True)
+class User:
+    id: str
+    permissions: frozenset
+
+
+registry = ToolRegistry()
+registry.register(Tool("lookup", "read", {"key": Param("str", max_len=100)}, lambda key: f"{key} is 7"))
+runner = ToolRunner(registry, authorize=lambda user, permission: permission in user.permissions)
+
+# A scripted stand-in for a model: the parent delegates, the child looks the value up, the parent answers.
+model = ScriptedModel([
+    use(call("delegate_task", task="Look up the value of a.")),
+    use(call("lookup", key="a")),
+    say("a is 7"),
+    say("The value of a is 7."),
+])
+
+orchestrator = Orchestrator(
+    model, runner,
+    budget=TreeBudget(max_steps=10),                                  # model calls, for parent and children together
+    policy=RecursionPolicy(child_tools=frozenset({"lookup"})),        # what a child may call: nothing unless listed
+    execution=ExecutionPolicy(read_only_tools=frozenset({"lookup"})),
+)
+result = orchestrator.run(User("u1", frozenset({"read", "agent.delegate"})), "What is the value of a?")
+
+assert result.ok and result.text == "The value of a is 7."
+assert [task.state for task in result.tasks] == ["succeeded", "succeeded"]
+```
+
+**Tools and permissions**
+
+- The parent gets the tools the runner holds when the `Orchestrator` is built, plus `delegate_task`. A tool registered later is not
+  seen.
+- A child gets only `child_tools`, each of which must also be listed in `read_only_tools`. It runs as the same caller.
+- No tool of the runner may need approval under the `PlanPolicy` (by default only the `read` permission runs without it). An
+  application that needs approvals stays on `PlannedAgent`, which has no child runs.
+
+**Limits** (defaults)
+
+- `TreeBudget`: 24 model calls, 48 tool calls, 180 seconds and 400,000 characters for the whole tree; no token limit.
+- `RecursionPolicy`: depth 1, 6 runs in all, 3 children per run, no retry, tasks of up to 600 characters.
+- One model call is kept back for every parent, so a child can not spend the call its parent needs to answer. A repeated task is
+  refused.
+
+**Reading the result**
+
+- Check `result.ok`, not only `result.stop`: a parent can answer (`done`) although a child failed or was refused, and `ok` is then
+  False.
+- `result.tasks` lists every run that was asked for, with its state and a fixed reason word. It holds no task text.
+
+**Optional**
+
+- Tokens: set `TreeBudget(max_tokens=...)` and call `report_tokens(count)` inside every model call. With a limit set, a reply that
+  reports nothing is discarded and the whole tree stops. With the Claude adapter:
+
+  ```python
+  on_call=lambda c: report_tokens(c.input_tokens + c.output_tokens + c.cache_read_tokens + c.cache_write_tokens)
+  ```
+
+- Retry: `RecursionPolicy(child_retries=1)` tries a child again after a failed model call, if it started no child of its own.
+- Stop: pass `cancel=` to `run`. It is checked between calls; a call already running is not interrupted.
+
+A child's answer is not checked for truth, screening is a heuristic, and children run one after another.
