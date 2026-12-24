@@ -1,18 +1,18 @@
 """An application for the orchestrator tests: tools that only read, a caller who may delegate, a fake clock and a scripted model.
 
 The model's turns are taken in the order the calls are made, across the whole tree: a child's turns sit between its parent's."""
-from hermes_agent import ExecutionPolicy, Orchestrator, RecursionPolicy
+from hermes_agent import ExecutionPolicy, Orchestrator, RecursionPolicy, report_tokens
 from hermes_agent.testing import ScriptedModel, call
 from secbase.core import envelope, events
 from secbase.core.tools import Param, Tool, ToolRegistry, ToolRunner
 
-from helpers import INJECTION, Clock, Principal
+from helpers import INJECTION, SECRET, Clock, Principal
 
 BOSS = Principal("boss", frozenset({"read", "agent.delegate"}))
 PLAIN = Principal("plain", frozenset({"read"}))
 TASK = "Find both values and report."
 POLICY = RecursionPolicy(child_tools=frozenset({"lookup"}))
-READ_ONLY = frozenset({"lookup", "rare", "boom", "slow", "big", "poison", "interrupt"})
+READ_ONLY = frozenset({"lookup", "rare", "boom", "slow", "big", "poison", "interrupt", "leak", "spend"})
 
 
 def delegate(task):
@@ -49,6 +49,8 @@ def make_tools(calls: list, clock: Clock) -> ToolRegistry:
     tool("big", lambda: "word " * 3000, max_result_chars=6000)
     tool("poison", lambda: INJECTION)
     tool("interrupt", interrupt)
+    tool("leak", lambda: "the key is " + SECRET)
+    tool("spend", lambda: report_tokens(50) or "spent")
     return registry
 
 

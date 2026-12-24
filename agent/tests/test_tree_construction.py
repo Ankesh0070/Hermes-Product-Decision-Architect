@@ -35,8 +35,6 @@ def test_the_defaults_build():
 
 @pytest.mark.parametrize("options", [
     {"budget": None}, {"budget": {"max_steps": 3}}, {"policy": None}, {"limits": None},
-    {"budget": TreeBudget(max_tokens=1000)},                       # not built yet, so not accepted as if enforced
-    {"policy": RecursionPolicy(child_retries=1)},                  # the same
     {"delegate_permission": ""}, {"delegate_permission": None},
     {"execution": ExecutionPolicy(read_only_tools=READ_ONLY | {DELEGATE_TOOL})},
     {"policy": RecursionPolicy(child_tools={"nothing_like_it"})},
@@ -47,6 +45,11 @@ def test_the_defaults_build():
 def test_refused_configurations(options):
     with pytest.raises(ValueError):
         build(**options)
+
+
+def test_a_token_budget_and_child_retries_are_accepted():
+    orchestrator = build(budget=TreeBudget(max_tokens=1000), policy=RecursionPolicy(child_retries=2))
+    assert (orchestrator.budget.max_tokens, orchestrator.policy.child_retries) == (1000, 2)
 
 
 @pytest.mark.parametrize("runner", [None, object(), ToolRegistry()])
@@ -73,7 +76,8 @@ def test_the_application_decides_what_needs_approval():
 
 def test_the_names_are_exported():
     for name in ("Orchestrator", "DELEGATE_TOOL", "DELEGATE_PERMISSION", "TreeBudget", "RecursionPolicy", "TreeResult",
-                 "TaskState", "TaskRecord", "AttemptRecord"):
+                 "TaskState", "TaskRecord", "AttemptRecord", "report_tokens", "CHILD_SPAWN_REFUSED", "CHILD_NOT_SUCCEEDED",
+                 "TREE_STOPPED"):
         assert name in hermes_agent.__all__ and getattr(hermes_agent, name)
 
 

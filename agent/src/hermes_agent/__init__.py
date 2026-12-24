@@ -2,7 +2,8 @@
 from .approval import ApprovalRequest, PlanPolicy
 from .execution import CallRecord, CallState, ExecutionPolicy
 from .loop import AGENT_STOPPED, BASE_PROMPT, DENIED_TEXT, FAILED_TEXT, FALLBACK, UNKNOWN_TEXT, Agent
-from .orchestrator import DELEGATE_PERMISSION, DELEGATE_TOOL, Orchestrator
+from .orchestrator import (CHILD_NOT_SUCCEEDED, CHILD_SPAWN_REFUSED, DELEGATE_PERMISSION, DELEGATE_TOOL, TREE_STOPPED,
+                           Orchestrator, report_tokens)
 from .plan import Plan, PlanError, PlanStep
 from .planner import APPROVAL_DENIED, APPROVAL_GRANTED, APPROVAL_REQUESTED, PLAN_REJECTED, PlannedAgent
 from .tasktree import AttemptRecord, RecursionPolicy, TaskRecord, TaskState, TreeBudget, TreeResult
@@ -12,5 +13,6 @@ __all__ = ["Agent", "PlannedAgent", "PlanPolicy", "ApprovalRequest", "Plan", "Pl
            "APPROVAL_REQUESTED", "APPROVAL_GRANTED", "APPROVAL_DENIED", "BASE_PROMPT", "DENIED_TEXT", "FALLBACK", "Limits", "Message",
            "RunResult", "Stop", "ToolCall", "TraceStep", "Turn", "CallRecord", "CallState", "ExecutionPolicy", "FAILED_TEXT",
            "UNKNOWN_TEXT", "Orchestrator", "DELEGATE_TOOL", "DELEGATE_PERMISSION", "TreeBudget", "RecursionPolicy", "TreeResult",
-           "TaskState", "TaskRecord", "AttemptRecord"]
+           "TaskState", "TaskRecord", "AttemptRecord", "report_tokens", "CHILD_SPAWN_REFUSED", "CHILD_NOT_SUCCEEDED",
+           "TREE_STOPPED"]
 __version__ = "0.1.0"
