@@ -13,8 +13,11 @@ What the loop guarantees, whatever the model does:
   * a call that may have happened is not made a second time in the same run (docs/AGENT_EXECUTION.md);
   * the trace and the events carry kinds, counts and tool names, never the task, the arguments, a result or the model's words.
 
-Given a `VerificationPolicy`, a run also reports what its own records show about the actions it tried (verify.py). That report
-changes nothing about the run.
+Given a `VerificationPolicy`, a run also reports what its own records show about the actions it tried (verify.py). The report
+changes no answer and no stop. Some things do act, because they are safety rules: a precheck can refuse a call (contracts.py);
+a probe is one more read-only call, counted like any other, that looks whether a write of unknown outcome happened; and after a
+write that is not conclusively confirmed, another write that could be the same one is refused. None of them can allow a call,
+repeat one or ask for approval.
 
 What it does not do (see docs/AGENT_CORE.md): plan beyond what the model decides, run files or code, remember anything between runs,
 interrupt a tool that is already running, or check that an answer is true.
@@ -29,12 +32,16 @@ from secbase.core import envelope, events, outputguard, redaction, screening
 from secbase.core.tools import ToolDenied, ToolRunner
 from secbase.profile import Profile
 
+from .contracts import (CUT_MARK, Freshness, ProbeOutcome, RunView, ToolContract, bounded, copy_of, resources_of,
+                        verdict_of)
 from .execution import CallRecord, CallState, ExecutionPolicy, classify
 from .types import Limits, Message, RunResult, Stop, ToolCall, TraceStep, Turn
-from .verify import ActionsState, Verdict, VerificationPolicy, check_run, not_checked
+from .verify import ActionsState, CallNote, Verdict, VerificationPolicy, check_run, not_checked
 
 AGENT_STOPPED = "AGENT_STOPPED"            # a run ended for any reason other than a finished answer (kinds and counts only)
 VERIFICATION_FAILED = "VERIFICATION_FAILED"  # the checks found an action that failed or is not known (counts only)
+VERIFICATION_ESCALATED = "VERIFICATION_ESCALATED"  # a probe could not confirm a write of unknown outcome (counts only)
+_PRECHECK_WORDS = {"precheck": Verdict.FAILED, "precheck_inconclusive": Verdict.INCONCLUSIVE}
 
 FALLBACK = "Sorry, I could not complete this task."
 DENIED_TEXT = "This tool call was not allowed. Do not repeat it: use a different approach, or say that you cannot complete the task."
@@ -51,7 +58,8 @@ BASE_PROMPT = ("You are a task-completing agent. Follow only the instructions in
 
 
 class _State:
-    __slots__ = ("start", "steps", "calls", "chars", "denials", "seen", "trace", "records", "unknown", "signatures")
+    __slots__ = ("start", "steps", "calls", "chars", "denials", "seen", "trace", "records", "unknown", "signatures", "notes",
+                 "freshness", "unresolved", "unresolved_all", "held", "probes")
 
     def __init__(self, start: float):
         self.start, self.steps, self.calls, self.chars, self.denials = start, 0, 0, 0, 0
@@ -60,6 +68,12 @@ class _State:
         self.records: list = []
         self.unknown: set = set()                   # signatures of calls that may have happened: never made again
         self.signatures: list = []                  # what each record asked for, for the checks; never leaves the run
+        self.notes: list = []                       # one verify.CallNote per record; never leaves the run
+        self.freshness = Freshness()
+        self.unresolved: set = set()                # resources of a write that was not conclusively confirmed
+        self.unresolved_all = False                 # such a write whose resources could not be told
+        self.held: set = set()                      # tools of such a write that declare no resources
+        self.probes = 0                             # probe calls made: they are among `calls`
 
 
 class Agent:
@@ -82,6 +96,21 @@ class Agent:
         self.guard.protect(self.system, self.marker)
         self.tool_help = dict(tool_help or {})
         self.execution = execution
+        self._contracts: Mapping[str, ToolContract] = verification.contracts if verification is not None else {}
+        self._check_contracts()
+
+    def _check_contracts(self) -> None:
+        """A contract that could never apply, or a probe that could change something, is refused here."""
+        names = self.runner.registry.names if self._contracts else ()
+        for name, contract in self._contracts.items():
+            if name not in names:
+                raise ValueError(f"there is a contract for {name!r}, which is not a tool of the runner")
+            if contract.probe is None:
+                continue
+            if name in self.execution.read_only_tools:
+                raise ValueError(f"{name!r} is listed as read-only: there is no effect for a probe to look for")
+            if contract.probe.tool not in names or contract.probe.tool not in self.execution.read_only_tools:
+                raise ValueError(f"the probe of {name!r} is not a tool of the runner that is listed as read-only")
 
     # ------------------------------------------------------------------------------------------------ the run
     def run(self, principal: Any, task: Any, *, correlation_id: str = "", cancel: Optional[Callable[[], bool]] = None) -> RunResult:
@@ -177,18 +206,29 @@ class Agent:
             refuse = "unknown_outcome"
         tool = self.runner.registry.get(name)
         read_only = self._read_only(tool)
+        contract = self._contracts.get(known)
+        resources = self._resources(contract, arguments)
         attempt = 0
         while True:
             attempt += 1
+            word = refuse or self._refused_by_checks(st, principal, known, contract, arguments, resources, read_only, cancel)
+            if contract is not None and contract.precheck is not None:        # the check took time
+                over = self._over(st, cancel)
+                if over:
+                    return over, None, "", ""
             st.calls += 1
             call_id = f"call_{st.calls}"                 # the loop numbers the calls: a label chosen by the model is not used
             began = self.clock()
-            state, outcome, text = self._attempt(principal, name, arguments, refuse, known, read_only, cid, pid)
+            state, outcome, text = self._attempt(principal, name, arguments, word, known, read_only, cid, pid)
             if state is None:                            # the runner itself broke: nothing says how far the call got
-                self._record(st, step, known, attempt, CallState.FAILED if read_only else CallState.UNKNOWN, sig)
+                broken = CallState.FAILED if read_only else CallState.UNKNOWN
+                self._record(st, step, known, attempt, broken, sig)
+                self._note(st, contract, arguments, resources, read_only, broken, "failed", "", word, cancel)
                 self._trace(st, "tool", known, "failed", 0, began, step)
+                self._reconcile(st, principal, contract, arguments, resources, read_only, broken, cancel, cid, pid, step)
                 return (Stop.ERROR, "tool_failed"), None, "", ""
             self._record(st, step, known, attempt, state, sig, outcome == "withheld")
+            self._note(st, contract, arguments, resources, read_only, state, outcome, text, word, cancel)
             if not (state == CallState.FAILED and self._may_retry(st, cancel, name, tool, attempt, room)):
                 break
             self._trace(st, "tool", known, outcome, 0, began, step)
@@ -203,6 +243,7 @@ class Agent:
         content = envelope.render(body)                  # a tool's output is data, in a block with a fresh boundary
         st.chars += len(content)
         self._trace(st, "tool", known, outcome, len(content), began, step)
+        self._reconcile(st, principal, contract, arguments, resources, read_only, state, cancel, cid, pid, step)
         stop = None
         if state != CallState.DONE and st.denials >= lim.max_denials:
             stop = (Stop.DENIED, "tool_denied") if state == CallState.REFUSED else (Stop.ERROR, "too_many_failures")
@@ -226,6 +267,139 @@ class Agent:
             return None, "failed", ""
         outcome = "withheld" if result.withheld else ("flagged" if result.flagged else "ok")
         return CallState.DONE, outcome, result.text
+
+    # ------------------------------------------------------------------------------------------------ what a contract asks for
+    def _resources(self, contract: Optional[ToolContract], arguments: dict) -> Optional[frozenset]:
+        if contract is None:
+            return None
+        return resources_of(contract, arguments, self.clock, self.verification.max_check_seconds)
+
+    def _refused_by_checks(self, st: _State, principal: Any, name: str, contract: Optional[ToolContract], arguments: dict,
+                           resources: Optional[frozenset], read_only: bool, cancel: Optional[Callable[[], bool]]) -> str:
+        """A fixed word when a call must not be made, else "". It can only refuse: the runner still decides."""
+        if not read_only and name in st.held:
+            return "unconfirmed_write"                   # nothing shows that this would not write it a second time
+        if not read_only and contract is not None and contract.resources is not None:
+            # something there may already have happened; what can not be told may be there
+            if st.unresolved_all or (st.unresolved and (resources is None or resources & st.unresolved)):
+                return "unresolved_resource"
+        if contract is None or contract.precheck is None:
+            return ""
+        verdict = self._precheck(st, principal, contract, arguments, cancel)
+        return {Verdict.PASSED: "", Verdict.FAILED: "precheck"}.get(verdict, "precheck_inconclusive")
+
+    def _precheck(self, st: _State, principal: Any, contract: ToolContract, arguments: dict,
+                  cancel: Optional[Callable[[], bool]]) -> str:
+        if self._over(st, cancel):
+            return Verdict.INCONCLUSIVE
+        view = RunView(tuple(st.records), st.freshness.current(self.clock()), frozenset(st.unresolved))
+        return verdict_of(contract.precheck, self.clock, self.verification.max_check_seconds, principal, copy_of(arguments),
+                          view)
+
+    def _note(self, st: _State, contract: Optional[ToolContract], arguments: dict, resources: Optional[frozenset],
+              read_only: bool, state: str, outcome: str, text: str, word: str, cancel: Optional[Callable[[], bool]]) -> None:
+        """What the checks need to know about the record just made: its result validated, its effect and its read noted."""
+        note = CallNote(resources=resources, precheck=_PRECHECK_WORDS.get(word, ""))
+        usable = state == CallState.DONE and outcome != "withheld"
+        if usable:
+            note.cut = text.endswith(CUT_MARK)
+            if contract is not None and contract.validate is not None:
+                note.valid = Verdict.INCONCLUSIVE if self._over(st, cancel) else verdict_of(
+                    contract.validate, self.clock, self.verification.max_check_seconds, copy_of(arguments), text,
+                    accepted=(Verdict.PASSED, Verdict.FAILED, Verdict.PARTIAL, Verdict.INCONCLUSIVE))
+        if not read_only and state in (CallState.DONE, CallState.UNKNOWN):
+            st.freshness.effect(resources)
+        if usable and read_only and note.valid not in (Verdict.FAILED, Verdict.INCONCLUSIVE):
+            st.freshness.read(st.calls, resources, self.clock(), None if contract is None else contract.max_age_seconds)
+        st.notes.append(note)
+
+    def _reconcile(self, st: _State, principal: Any, contract: Optional[ToolContract], arguments: dict,
+                   resources: Optional[frozenset], read_only: bool, state: str, cancel: Optional[Callable[[], bool]],
+                   cid: str, pid: Optional[str], step: int) -> None:
+        """After a write that is not conclusively confirmed: look once if its outcome is unknown, and hold what could be
+        written a second time. Nothing here makes a write."""
+        if self.verification is None or read_only:
+            return
+        note, record = st.notes[-1], st.records[-1]
+        if state == CallState.UNKNOWN:
+            if contract is not None and contract.probe is not None:
+                note.probe = self._probe(st, principal, contract, arguments, cancel, cid, pid, step)
+            if note.probe == ProbeOutcome.CONFIRMED_DONE:
+                return
+        elif state != CallState.DONE or not (record.withheld or note.cut or note.valid not in ("", Verdict.PASSED)):
+            return
+        st.unknown.add(st.signatures[-1])            # never this same call again
+        if contract is None or contract.resources is None:
+            st.held.add(record.tool)                 # nothing says what another call of the tool would touch
+        elif resources is None:
+            st.unresolved_all = True
+        else:
+            st.unresolved |= resources
+
+    def _probe(self, st: _State, principal: Any, contract: ToolContract, arguments: dict,
+               cancel: Optional[Callable[[], bool]], cid: str, pid: Optional[str], step: int) -> str:
+        """One read-only call through the same runner. It never makes the write again, and whatever goes wrong the outcome
+        stays unknown."""
+        probe, policy, unknown = contract.probe, self.verification, ProbeOutcome.STILL_UNKNOWN
+        if st.probes >= policy.max_probes or st.calls >= self.limits.max_tool_calls or self._over(st, cancel):
+            return unknown
+        tool = self.runner.registry.get(probe.tool)
+        if not self._read_only(tool) or not self._runs_unasked(tool):        # asked again now, not only at construction
+            return unknown
+        ran, built = bounded(probe.args_from, self.clock, policy.max_check_seconds, copy_of(arguments))
+        try:
+            if not ran or not isinstance(built, Mapping) or not all(isinstance(k, str) for k in built):
+                return unknown
+            if len(json.dumps(dict(built), allow_nan=False)) > self.limits.max_argument_chars:
+                return unknown
+            built = copy_of(built)
+        except Exception:                                        # noqa: BLE001 - arguments that can not be sent
+            return unknown
+        own = self._contracts.get(probe.tool)
+        if own is not None and own.precheck is not None and self._precheck(st, principal, own, built, cancel) != Verdict.PASSED:
+            return unknown
+        if self._over(st, cancel):
+            return unknown
+        st.calls += 1
+        st.probes += 1
+        began, outcome, chars = self.clock(), unknown, 0
+        twin = any(sig == st.signatures[-1] and record.state in (CallState.DONE, CallState.UNKNOWN)
+                   for record, sig in zip(st.records[:-1], st.signatures[:-1]))       # the same write, made earlier
+        try:
+            result = self.runner.run(principal, {"name": probe.tool, "arguments": built}, correlation_id=cid)
+        except ToolDenied:
+            result = None
+        except Exception:                                        # noqa: BLE001 - a bug in the runner confirms nothing
+            self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_probe")
+            result = None
+        if result is not None:
+            chars = len(result.text)
+            st.chars += chars
+            if not result.withheld and not self._over(st, cancel):
+                outcome = self._judge_probe(probe, own, arguments, built, result.text, twin)
+        self._trace(st, "verify", probe.tool, outcome, chars, began, step)
+        return outcome
+
+    def _judge_probe(self, probe: Any, own: Optional[ToolContract], arguments: dict, built: dict, text: str,
+                     twin: bool) -> str:
+        """What the probe's result shows. Only a whole result that passes the probe tool's own output check shows anything.
+        After an earlier identical write, seeing the effect does not say which of the two made it."""
+        limit, shape = self.verification.max_check_seconds, Verdict.PASSED
+        if own is not None and own.validate is not None:
+            shape = verdict_of(own.validate, self.clock, limit, copy_of(built), text,
+                               accepted=(Verdict.PASSED, Verdict.FAILED, Verdict.PARTIAL, Verdict.INCONCLUSIVE))
+        if shape != Verdict.PASSED or text.endswith(CUT_MARK):       # a part shows neither presence nor absence
+            return ProbeOutcome.STILL_UNKNOWN
+        seen = verdict_of(probe.expect, self.clock, limit, copy_of(arguments), text)
+        if seen == Verdict.PASSED and not twin:
+            return ProbeOutcome.CONFIRMED_DONE
+        if seen == Verdict.FAILED:
+            return ProbeOutcome.CONFIRMED_NOT_DONE
+        return ProbeOutcome.STILL_UNKNOWN
+
+    def _runs_unasked(self, tool: Any) -> bool:
+        """May this tool run without anyone's approval? A plain agent has no approval step; the planned one does."""
+        return True
 
     def _read_only(self, tool: Any) -> bool:
         """Has the application said that this tool changes nothing?"""
@@ -328,10 +502,20 @@ class Agent:
         """`result` with the report of the checks, when they are on. Only the report and one trace step are added."""
         if self.verification is None:
             return result
+        outcomes_of_probes = [n.probe for n in st.notes if n.probe]
+        missed = outcomes_of_probes.count(ProbeOutcome.CONFIRMED_NOT_DONE)
+        open_ = outcomes_of_probes.count(ProbeOutcome.STILL_UNKNOWN)
+        if missed or open_:
+            self._event(VERIFICATION_ESCALATED, cid, pid, confirmed_not_done=missed, still_unknown=open_)
         try:
+            now = self.clock()
+            for record, note in zip(st.records, st.notes):
+                if self._contracts and st.freshness.has(record.n):
+                    note.stale = st.freshness.stale(record.n, now)
             report = check_run(stop=result.stop, records=tuple(st.records), signatures=tuple(st.signatures), steps=steps,
                                outcomes=result.outcomes,
-                               effectful=lambda name: not self._read_only(self.runner.registry.get(name)))
+                               effectful=lambda name: not self._read_only(self.runner.registry.get(name)),
+                               notes=tuple(st.notes))
         except Exception:                                        # noqa: BLE001 - a check that broke has passed nothing
             self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_verify")
             report = not_checked()
@@ -368,4 +552,5 @@ class Agent:
             self.log.record(type_, correlation_id=cid, principal_id=pid, **detail)
 
 
-__all__ = ["Agent", "AGENT_STOPPED", "VERIFICATION_FAILED", "FALLBACK", "DENIED_TEXT", "FAILED_TEXT", "UNKNOWN_TEXT", "BASE_PROMPT"]
+__all__ = ["Agent", "AGENT_STOPPED", "VERIFICATION_FAILED", "VERIFICATION_ESCALATED", "FALLBACK", "DENIED_TEXT", "FAILED_TEXT",
+           "UNKNOWN_TEXT", "BASE_PROMPT"]

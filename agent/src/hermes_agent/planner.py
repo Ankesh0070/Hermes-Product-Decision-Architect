@@ -75,6 +75,9 @@ class PlannedAgent(Agent):
         for text in (self.plan_system, self.step_system, self.final_system):
             self.guard.protect(text, self.marker)
 
+    def _runs_unasked(self, tool: Any) -> bool:
+        return tool is not None and not self.policy.needs_approval(tool.permission)
+
     # ------------------------------------------------------------------------------------------------ the run
     def run(self, principal: Any, task: Any, *, correlation_id: str = "", cancel: Optional[Callable[[], bool]] = None) -> RunResult:
         cid = correlation_id or events.new_correlation_id()
@@ -208,12 +211,12 @@ class PlannedAgent(Agent):
                     if used >= step.max_calls:
                         return not_done("call_failed" if unknown else "step_budget")
                     used += 1
-                before = st.calls
+                before, probes = st.calls, st.probes
                 stop, message, outcome, _result = self._call_tool(st, principal, name, arguments, sig, cancel, cid, pid,
                                                                   step.number, step.tools, room=step.max_calls - used)
                 if stop:
                     return "stopped", "", stop
-                used += st.calls - before - 1                  # retries come out of the step's slice too
+                used += st.calls - before - 1 - (st.probes - probes)   # retries come out of the step's slice; a probe does not
                 transcript.append(message)
                 if outcome == "denied":
                     refused += 1
@@ -240,6 +243,15 @@ class PlannedAgent(Agent):
         sig = step.call_name + "\x00" + step.call_arguments
         if not refuse and sig in st.unknown:                  # before anyone is asked: it would not be run again
             refuse = "unknown_outcome"
+        contract = self._contracts.get(step.call_name)
+        if not refuse and self.verification is not None:      # before anyone is asked; _call_tool checks again after
+            resources = self._resources(contract, step.arguments())
+            refuse = self._refused_by_checks(st, principal, step.call_name, contract, step.arguments(), resources,
+                                             self._read_only(tool), cancel)
+            if contract is not None and contract.precheck is not None:
+                over = self._over(st, cancel)
+                if over:
+                    return "stopped", "", over
         if not refuse and self.policy.needs_approval(tool.permission):
             if bound_paths(tool, step.arguments()) is None:           # a link may have appeared since the plan was accepted
                 refuse = "ambiguous_path"
