@@ -1,7 +1,9 @@
 # A5: controlled recursive orchestration (design)
 
 **Status: design approved (D1-D8, 2026-12-24) and built in the three steps of section 15.** It was written against `main` at
-`586bcc5` (tag `v1.0.0`). Section 17 says where the code differs from the text. Nothing here has run against a real model.
+`586bcc5` (tag `v1.0.0`). Section 17 says where the code differs from the text. Child delegation has run against real models
+once, in the [smoke run of 2026-12-24](A6_CHAT_ADAPTER.md#first-run-2026-12-24): one small lookup each on Groq and Gemini.
+Its limits, retries and stop paths were not exercised there.
 
 A parent run may hand a part of its task to a child run. The child is the same `Agent` loop with fewer tools. The whole tree has one
 budget, one ledger and one stop switch.
@@ -450,6 +452,7 @@ All eight were approved as recommended on 2026-12-24. This approved the design; 
 
 ## Appendix: not verified
 
-- Behaviour with a real model (whether it delegates sensibly) and real token numbers.
+- Behaviour with a real model (whether it delegates sensibly) and real token numbers. The smoke run of 2026-12-24 saw one
+  small delegation on each of two models, which is too little to judge either.
 - Thread safety of the shared rate limiter and security log.
 - Whether an application's model callable keeps the context across its own threads.

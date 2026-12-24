@@ -7,8 +7,10 @@ each tool call.
 
 Status: slices A1 (the loop kernel, `Agent`), A2 (planned runs, `PlannedAgent`), A3 (execution outcomes and recovery), the offline
 part of A4 (the [Claude adapter](../adapters/claude/README.md) and the [evaluation harness](evals/README.md)) and A5 (child runs,
-`Orchestrator`). A4's live run has not been made: see [docs/AGENT_MODEL_ADAPTER.md](docs/AGENT_MODEL_ADAPTER.md). A5 has not run
-against a real model. Read [docs/AGENT_CORE.md](docs/AGENT_CORE.md), [docs/AGENT_PLANNING.md](docs/AGENT_PLANNING.md),
+`Orchestrator`). A4's live run, against Claude, has not been made: see
+[docs/AGENT_MODEL_ADAPTER.md](docs/AGENT_MODEL_ADAPTER.md). The loop and one child run have run against real models only in the
+[chat adapter](../adapters/chat/README.md)'s smoke run of 2026-12-24, on Groq and on Gemini; planned runs, approval gates and
+recovery have not. Read [docs/AGENT_CORE.md](docs/AGENT_CORE.md), [docs/AGENT_PLANNING.md](docs/AGENT_PLANNING.md),
 [docs/AGENT_EXECUTION.md](docs/AGENT_EXECUTION.md) and
 [docs/A5_RECURSIVE_ORCHESTRATION.md](docs/A5_RECURSIVE_ORCHESTRATION.md) for the guarantees and, as important, for what they do not
 do yet.

@@ -12,8 +12,9 @@ project's own data model. Read [docs/BASELINE.md](docs/BASELINE.md) section 4 ("
 ## Status
 
 Version 0.1.0, first release. Verified on the application it was extracted from and on a small reference application in this
-repository. **It has not yet been adopted by any other project**, and no real model has been called through it (a scripted model
-stands in for one in every test). Treat the first adoption as the real test of the design.
+repository. **It has not yet been adopted by any other project.** No test calls a real model; a scripted one stands in. The only
+live use so far is a small smoke run on 2026-12-24 of an agent loop in this repository that is built on this package, against
+two hosted models. It did not set out to test these controls. Treat the first adoption as the real test of the design.
 
 ## What you get
 
