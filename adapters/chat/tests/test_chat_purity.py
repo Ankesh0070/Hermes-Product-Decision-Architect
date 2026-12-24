@@ -1,4 +1,4 @@
-"""The package opens no connection, reads no environment and imports no provider SDK."""
+"""Only transport.py opens a connection. Nothing reads the environment and no provider SDK is imported."""
 import ast
 from pathlib import Path
 
@@ -6,6 +6,7 @@ from hermes_chat_adapter import GEMINI, GROQ
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "hermes_chat_adapter"
 ALLOWED = {"json", "math", "time", "dataclasses", "typing", "hermes_agent", "secbase"}
+TRANSPORT_ONLY = {"http", "ssl", "urllib"}                       # what can reach the network
 
 
 def imported(path: Path) -> set:
@@ -20,9 +21,15 @@ def imported(path: Path) -> set:
 
 def test_only_these_are_imported():
     files = sorted(SRC.glob("*.py"))
-    assert len(files) >= 5
+    assert len(files) >= 6
     for path in files:
-        assert imported(path) <= ALLOWED, path.name
+        extra = TRANSPORT_ONLY if path.name == "transport.py" else set()
+        assert imported(path) <= ALLOWED | extra, path.name
+
+
+def test_importing_the_package_does_not_bring_in_the_client():
+    text = (SRC / "__init__.py").read_text(encoding="utf-8")
+    assert "from .transport" not in text and "import transport" not in text
 
 
 def test_nothing_reads_a_file_or_the_environment():

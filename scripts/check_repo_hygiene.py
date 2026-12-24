@@ -4,7 +4,8 @@
 
 What it checks
   1. tracked file NAMES: .env files, *.db / *.sqlite*, private keys and certificates, key stores, secrets/ folders
-  2. tracked file CONTENT: API-key and token shapes (Anthropic, Hermes, GitHub, AWS, Slack, private-key blocks)
+  2. tracked file CONTENT: API-key and token shapes (Anthropic, Groq, Google, Hermes, GitHub, AWS, Slack, private-key
+     blocks)
   3. .gitignore actually ignores the dangerous names (and does not ignore .env.example)
   4. no source maps or minified bundles are tracked, and no file points at one (a source map hands anyone the original
      source of whatever front end it belongs to; Hermes ships no browser code, so none is expected)
@@ -23,12 +24,14 @@ MAX_SCAN_BYTES = 1_000_000
 
 SECRET_PATTERNS = {
     "Anthropic API key": re.compile(r"sk-ant-[A-Za-z0-9_\-]{20,}"),
+    "Groq API key": re.compile(r"gsk_[A-Za-z0-9]{40,}"),
+    "Google API key": re.compile(r"AIza[0-9A-Za-z_\-]{35}|\bAQ\.[0-9A-Za-z_\-]{30,}"),   # AQ.: Google's auth keys
     "Hermes API key": re.compile(r"hpk_[A-Za-z0-9_\-]{30,}"),
     "private key block": re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----"),
     "AWS access key id": re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     "GitHub token": re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})\b"),
     "Slack token": re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
-    "key assigned in a config line": re.compile(r"\b(?:ANTHROPIC_API_KEY|HERMES_API_KEYS?)\s*=\s*[^\s#\"'<$]{12,}"),
+    "key assigned in a config line": re.compile(r"\b(?:ANTHROPIC_API_KEY|GROQ_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|HERMES_API_KEYS?)\s*=\s*[^\s#\"'<$]{12,}"),
 }
 
 BUNDLE_NAMES = ("*.map", "*.js.map", "*.css.map", "*.min.js", "*.min.css", "*.bundle.js", "*.chunk.js")

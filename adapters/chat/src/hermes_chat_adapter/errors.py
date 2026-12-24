@@ -28,6 +28,11 @@ def classify(exc: BaseException) -> str:
         status = getattr(exc, "status_code", None)
     except Exception:                                        # noqa: BLE001 - a broken error object tells nothing
         return "unknown"
+    return kind_for_status(status)
+
+
+def kind_for_status(status: object) -> str:
+    """The kind of an HTTP status that is not a success."""
     if type(status) is not int:
         return "unknown"
     if status in _BY_STATUS:
