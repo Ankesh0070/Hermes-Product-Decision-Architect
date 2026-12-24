@@ -1,7 +1,7 @@
 # A5: controlled recursive orchestration (design)
 
-**Status: design approved (D1-D8, 2026-12-24). Nothing in this document is implemented.** It was written against `main` at
-`586bcc5` (tag `v1.0.0`).
+**Status: design approved (D1-D8, 2026-12-24) and built in the three steps of section 15.** It was written against `main` at
+`586bcc5` (tag `v1.0.0`). Section 17 says where the code differs from the text. Nothing here has run against a real model.
 
 A parent run may hand a part of its task to a child run. The child is the same `Agent` loop with fewer tools. The whole tree has one
 budget, one ledger and one stop switch.
@@ -19,9 +19,9 @@ Not in scope: any change to A1-A4.2 behaviour; parallel children; persistence or
 children that change anything; approvals inside a child; detecting that two differently worded tasks are the same; interrupting a
 call that is already running; live API or real SDK use.
 
-## 2. What happens today
+## 2. What happened before A5
 
-Nothing in the repository creates a child run. An application could register a tool whose handler calls `Agent.run`. These were
+Nothing in the repository created a child run. An application could register a tool whose handler calls `Agent.run`. These were
 checked on `main` with a scripted model (no network):
 
 | # | Observation | Consequence for this design |
@@ -179,7 +179,8 @@ as for `Agent`; they apply as well as the tree budget.
 
 **Model gate.** Around the model, one per node, one shared counter. It counts every attempt (retries included), adds the sizes of
 the reply's text, arguments and `provider_state` to the tree's characters, and, when `max_tokens` is set, requires that
-`report_tokens` was called during the call. It never changes what goes to or comes from the model.
+`report_tokens` was called during the call. It changes nothing that goes to the model. The one reply it changes is one that
+reported no tokens: it is replaced by an empty stand-in, so that nothing of it is used (section 10).
 
 **Runner gate.** In front of `ToolRunner`, with the attributes `Agent` uses (`registry`, `authorize`, `profile`, `run`). It can
 only refuse, never allow. It refuses when the tool budget is spent, and, for a well-formed `delegate_task` from a principal who
@@ -273,7 +274,8 @@ attempt. The root is never retried.
 - **Duplicate:** the signature of any other node that was started, whatever became of it. No cached answer is returned.
 
 Both are refused before the child exists. This catches exact and near-exact repeats only: a reworded or translated task passes, and
-so do look-alike letters that NFKC does not fold. **Termination does not rest on this check.** It rests on `max_depth`,
+so do look-alike letters that NFKC does not fold. So do texts that differ only by a zero-width joiner, a zero-width non-joiner
+or a variation selector: these can carry meaning and are kept. **Termination does not rest on this check.** It rests on `max_depth`,
 `max_nodes` and the tree budget.
 
 ## 10. Safe stop conditions
@@ -334,7 +336,7 @@ another thread does not reach the tree and fails closed.
 | X3 | A model rewords a task endlessly | stopped by `max_nodes`, `max_children`, `max_denials` or the budget |
 | X4 | A tool result injects "delegate this: ..." | the child can only use `child_tools`, all read-only; the text is screened; screening is heuristic |
 | X5 | A child asks for a tool outside `child_tools` | unknown to its registry: refused |
-| X6 | A child answer carries instructions | withheld by the parent's runner; the parent does not treat it as a result |
+| X6 | A child answer carries instructions | the child's own output guard withholds it: child `FAILED` / `output_guard`, parent `unknown`. A guard that lets it pass leaves the parent's runner to withhold it |
 | X7 | The first child spends the budget | later spawns refused `tree_budget`; each ancestor keeps one call |
 | X8 | A child hangs inside a tool or a model call | not interrupted; the tree times out at the next checkpoint. Timeouts belong to the tool and the adapter |
 | X9 | A model call inside a child raises | that attempt `error`; retried only under section 8 |
@@ -410,6 +412,8 @@ The feature is opt-in: it exists only for an application that builds an `Orchest
 | M2 | `orchestrator.py`: delegate tool, gates, checkpoint, propagation, interrupt | RT1, RT2, RT4-RT13, RT16-RT19, RT22-RT24, RT27 pass |
 | M3 | retry, `report_tokens`, events, adversarial and mutation checks, status in this file | RT14, RT20, RT21, RT25, RT26 and the rest of section 14 pass |
 
+M1 is `tasktree.py` (pull request 24) and M2 is `orchestrator.py` (pull request 25). M3 completes both.
+
 Each step: its own branch and pull request, CI green, explicit approval before push and before merge. Rollback is a revert of that
 pull request: no other module depends on the new ones, and nothing is stored.
 
@@ -418,7 +422,7 @@ scenarios in `agent/evals`, a live evaluation.
 
 ## 16. Approval checkpoint
 
-All eight were approved as recommended on 2026-12-24. This approves the design, not the implementation: M1 has not been approved.
+All eight were approved as recommended on 2026-12-24. This approved the design; each step of section 15 was approved on its own.
 
 | # | Decision | Approved |
 |---|---|---|
@@ -431,9 +435,21 @@ All eight were approved as recommended on 2026-12-24. This approves the design, 
 | D7 | Duplicates are refused, not answered from a cache | yes |
 | D8 | A failed child is `unknown` to its parent and logs `TOOL_DENIED` (severity alert) | accept for now; changing it needs the hook of D1 or a secbase change |
 
+## 17. What the implementation settled
+
+| Subject | As built |
+|---|---|
+| RT18 / X6 | With the default guard the child's own output guard answers first (see X6). Both paths are tested. |
+| The runner | It must be a `ToolRunner` (a subclass keeps its own checks). Its tools are taken as they are when the orchestrator is built; one registered later is not seen. |
+| Further refusals at construction | A budget, policy or limits of the wrong type, and an empty `delegate_permission`. |
+| Tool budget | A call to a name the node does not have counts too. |
+| A token report | It is for the model call if it arrives during that call. A tool's report adds to the total and does not count for a model call. |
+| A child whose model call raised and reported nothing | The child is `FAILED` / `model_failed` (the run's own words), is not tried again, and the tree stops at the next checkpoint. |
+| `TREE_STOPPED` | Recorded once per run, when a reason that stops the whole tree was latched or the checkpoint ended the root. A child stopped by its share of the model calls is `CHILD_NOT_SUCCEEDED` only. |
+| Event severity | The three new kinds are not in secbase's table, so they are `warn`. |
+
 ## Appendix: not verified
 
-- No code of this design exists. Section 2 describes probes of today's code, not of the design.
 - Behaviour with a real model (whether it delegates sensibly) and real token numbers.
 - Thread safety of the shared rate limiter and security log.
 - Whether an application's model callable keeps the context across its own threads.

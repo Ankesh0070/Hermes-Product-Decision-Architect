@@ -298,3 +298,11 @@ def test_a_refused_child_is_logged_with_a_fixed_word_and_no_task():
     denied, = [e for e in t.sink.events if e.type == events.TOOL_DENIED]
     assert (denied.detail["reason"], denied.detail["tool"], denied.principal_id) == ("tree_budget", "delegate_task", "boss")
     assert "Part A." not in repr([e.as_dict() for e in t.sink.events])
+
+
+@pytest.mark.parametrize("again", ["PART A.", "  part \n a.  ", "Pa\u200brt A.", "Pa\u2060rt A."])
+def test_the_same_task_written_differently_is_a_duplicate(again):
+    t = Tree(use(delegate("Part A.")), say("a"), use(delegate(again)), say("root"))
+    result = t.run()
+    assert [task.reason for task in result.tasks] == ["incomplete", "", "duplicate"]
+    assert len(t.model.seen) == 4 and not result.ok
