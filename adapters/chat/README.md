@@ -3,10 +3,11 @@
 Turns a chat completions client for Groq or Gemini into the model callable of the [agent loop](../../agent/docs/AGENT_CORE.md).
 Design: [A6_CHAT_ADAPTER.md](../../agent/docs/A6_CHAT_ADAPTER.md).
 
-**Tested offline only.** No request has been sent to Groq or Gemini. The opt-in smoke run that would send one is
-[chat_live](chat_live/README.md). The tests use a fake client, a stand-in connection and a
-server they start on 127.0.0.1, with replies written from the providers' documentation, so passing tests do not show that
-either provider accepts these requests.
+**Tested offline; smoke-tested live once.** The tests use a fake client, a stand-in connection and a server they start on
+127.0.0.1, with replies written from the providers' documentation, so passing tests do not show that either provider accepts
+these requests. On 2026-12-24 the opt-in smoke run ([chat_live](chat_live/README.md)) passed on Groq and on Gemini: two
+small tasks on each. That covers requests that succeeded, not failures; see
+[the result](../../agent/docs/A6_CHAT_ADAPTER.md#first-run-2026-12-24).
 
 ```python
 from hermes_agent import Agent
