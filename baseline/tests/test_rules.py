@@ -125,9 +125,10 @@ def test_a_file_that_does_not_match_the_manifest_is_refused(fake_data):
 
 
 def test_line_endings_do_not_change_the_hash(fake_data):
-    data = fake_data()
-    fake_data(**{"redaction.json": data["redaction.json"].replace(b"\n", b"\r\n")})
-    assert rules.load("redaction").name == "redaction"
+    lf = fake_data()["redaction.json"].replace(b"\r\n", b"\n")          # the checkout itself may be CRLF (Windows)
+    for raw in (lf, lf.replace(b"\n", b"\r\n")):
+        fake_data(**{"redaction.json": raw})
+        assert rules.load("redaction").name == "redaction"
 
 
 def test_a_file_not_in_the_manifest_is_refused(fake_data):
