@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "hermes_agent"
 ALL = ["tests"]
+CLAIMS = ["tests/test_verify_claims.py"]     # the V3a rules: their own tests have to notice
 
 L = "loop.py"
 P = "plan.py"
@@ -29,6 +30,7 @@ U = "unambiguous.py"
 E = "execution.py"
 V = "verify.py"
 C = "contracts.py"
+CL = "claims.py"
 M = [
     ("M1 refused calls are not counted", L, '            st.denials += 1\n', '            pass\n', ALL),
     ("M2 the repeat limit is off by one", L, "if st.seen[sig] > lim.max_repeat:", "if st.seen[sig] >= lim.max_repeat:", ALL),
@@ -234,7 +236,7 @@ M = [
     ("M176 the checks run without being asked for", L, "        if self.verification is None:\n", "        if False:\n", ALL),
     ("M177 what a record asked for is not kept apart", L, "st.signatures.append(sig)", 'st.signatures.append("")', ALL),
     ("M178 a broken check breaks the run", L, "            report = not_checked()\n", "            raise\n", ALL),
-    ("M179 a failed verification is not recorded", L, "if report.actions in (ActionsState.FAILED, ActionsState.UNRESOLVED):", "if False:", ALL),
+    ("M179 a failed verification is not recorded", L, "if report.actions in (ActionsState.FAILED, ActionsState.UNRESOLVED) or wrong:", "if False:", ALL),
     ("M180 the plan's steps are not checked", G, "return self._verified(st, result, cid, pid, plan.order)", "return self._verified(st, result, cid, pid)", ALL),
     # ------------------------------------------------------------------------------------------------ self-verification (V2)
     ("M181 a check that overran is accepted", C, "if not clock() - began <= limit:", "if False:", ALL),
@@ -371,6 +373,73 @@ M = [
     ("M265 a step with an invalid write is only unresolved", V, 'elif (Verdict.FAILED, "invalid") in doubts:', "elif False:", ALL),
     ("M266 a step with a doubtful write passes", V, "elif any(verdict for verdict, _code in doubts):", "elif False:", ALL),
     ("M267 the effects do not say what is in doubt", V, "_doubt(r, n)[1]) for", '"") for', ALL),
+    ('M268 a part may cite a call the reply was not given', CL, 'if r.n in given}', '}', CLAIMS),
+    ('M269 an unusable call is evidence', CL, 'if not _usable(record, note, effectful):', 'if False:', CLAIMS),
+    ('M270 a failed or refused call is usable', CL, 'if record.state != CallState.DONE or record.withheld or', 'if record.withheld or', CLAIMS),
+    ('M271 a doubtful write is usable', CL, 'return not (effectful(record.tool) and _doubt(record, note)[0])', 'return True', CLAIMS),
+    ('M272 stale evidence passes', CL, '                    codes.append("stale")\n', '                    pass\n', CLAIMS),
+    ('M273 cut evidence passes', CL, 'if note.cut or note.valid == Verdict.PARTIAL:', 'if note.valid == Verdict.PARTIAL:', CLAIMS),
+    ('M274 partial evidence passes', CL, 'if note.cut or note.valid == Verdict.PARTIAL:', 'if note.cut:', CLAIMS),
+    ('M275 a part needs no evidence', CL, 'codes.append("no_evidence")', 'pass', CLAIMS),
+    ('M276 an observed part needs no value', CL, 'codes.append("no_value")', 'pass', CLAIMS),
+    ('M277 a value is not looked for in the result', CL, '                        codes.append("value_not_found")\n', '                        pass\n', CLAIMS),
+    ('M278 a value need not be in the sentence', CL, 'if not holds(said, wanted):', 'if False:', CLAIMS),
+    ('M279 numbers in the sentence are not checked', CL, 'if not any(holds(value, found) for value in backed) and not holds(task_text, found):', 'if False:', CLAIMS),
+    ('M280 a number of the task is not allowed', CL, ' and not holds(task_text, found):', ':', CLAIMS),
+    ('M281 a value is found inside a longer word', CL, 'if after and _part_of_word(last) and _part_of_word(after):', 'if False:', CLAIMS),
+    ('M282 a value is found after letters or digits', CL, 'if before and _part_of_word(first) and _part_of_word(before):', 'if False:', CLAIMS),
+    ('M283 a sign is not part of a number', CL, '        if before in _SIGNS:\n            return False\n', '', CLAIMS),
+    ('M284 a thousands or decimal mark is ignored', CL, 'if before in ".,:/" and earlier.isdigit():', 'if False:', CLAIMS),
+    ('M285 a leading decimal point is ignored', CL, 'if before == "." and not earlier.isalpha():', 'if False:', CLAIMS),
+    ('M286 a number goes on after the match', CL, 'if last.isdigit() and after and after in ".,:/-" and end + 1 < len(text) and text[end + 1].isdigit():', 'if False:', CLAIMS),
+    ('M287 mixed alphabets are not noticed', CL, '                codes.append("ambiguous_text")', '                pass', CLAIMS),
+    ('M288 completion words are not flagged', CL, 'if server or (check and not passing) or (action and not reported) or (hold and action):\n                codes.append("completion_claimed")', 'if False:\n                pass', CLAIMS),
+    ('M289 verified may be said by the model', CL, 'if server or (check and not passing)', 'if (check and not passing)', CLAIMS),
+    ('M290 any part may say it checked', CL, 'if server or (check and not passing) or', 'if server or', CLAIMS),
+    ('M291 any part may announce an action', CL, 'or (action and not reported) or (hold and action):', 'or (hold and action):', CLAIMS),
+    ('M292 nothing is held back while a write is open', CL, '            if hold:\n                held = True\n', '            if False:\n                held = True\n', CLAIMS),
+    ('M293 a check word is not held back', CL, 'hold = pending and bool(action or server or mixed or (check and not passing))', 'hold = pending and bool(action or server or mixed)', CLAIMS),
+    ('M294 a hidden word is not held back', CL, 'hold = pending and bool(action or server or mixed or (check and not passing))', 'hold = pending and bool(action or server or (check and not passing))', CLAIMS),
+    ('M295 a plain reply is never held back', CL, 'if pending and (action or check or server or _hidden(reply)):', 'if False:', CLAIMS),
+    ('M296 an unfinished step holds nothing', CL, 'pending = bool(unfinished) or any(', 'pending = any(', CLAIMS),
+    ('M297 a refused write holds nothing', CL, 'o in (WriteOutcome.NOT_DONE, WriteOutcome.NOT_KNOWN) for o, _w, _r in done.values())', 'o == WriteOutcome.NOT_KNOWN for o, _w, _r in done.values())', CLAIMS),
+    ('M298 format characters hide a word', CL, 'if category == "Cf" or (', 'if (', CLAIMS),
+    ('M299 marks drawn on letters hide a word', CL, '(category in ("Mn", "Me") and out and out[-1].isascii() and out[-1].isalpha()):', 'False:', CLAIMS),
+    ('M300 an unknown write counts as done', CL, 'if any((r.state == CallState.UNKNOWN and n.probe != ProbeOutcome.CONFIRMED_DONE) or _doubt(r, n)[0] for r, n in calls):', 'if any(_doubt(r, n)[0] for r, n in calls):', CLAIMS),
+    ('M301 a doubtful write counts as done', CL, ' or _doubt(r, n)[0] for r, n in calls):', ' for r, n in calls):', CLAIMS),
+    ('M302 an unchecked write counts as confirmed', CL, '(r.state == CallState.DONE and n.valid == Verdict.PASSED)', 'r.state == CallState.DONE', CLAIMS),
+    ('M303 writes that read alike are not told apart', CL, 'if said_by.count(said) > 1 else said', 'if False else said', CLAIMS),
+    ('M304 an action part may have words', CL, 'if part.has_text or part.values or len(part.evidence) != 1:', 'if len(part.evidence) != 1:', CLAIMS),
+    ('M305 a model sentence can be supported (D11)', CL, 'verdicts.add("backed" if part.kind == "observed" else "unconfirmed")', 'verdicts.add("supported" if part.kind == "observed" else "unconfirmed")', CLAIMS),
+    ('M306 a reported write is confirmed', CL, 'elif part.kind == "action" and outcome != WriteOutcome.REPORTED:', 'elif part.kind == "action":', CLAIMS),
+    ('M307 an unnamed reported write does not matter', CL, 'elif verdicts == {"supported"} and not unsaid:', 'elif verdicts == {"supported"}:', CLAIMS),
+    ('M308 a fenced or loose reply is read', CL, 'document = parse_document(reply, max_chars)', "document = json.loads(reply.strip().strip('`').removeprefix('json'))", CLAIMS),
+    ('M309 too many parts are accepted', CL, 'or len(parts) > max_parts:', ':', CLAIMS),
+    ('M310 a part may carry other keys', CL, '        if not set(raw) <= _KEYS[kind]:\n            return None\n', '', CLAIMS),
+    ('M311 a secret in a description is kept', CL, 'clean = redaction.redact_secrets(clean, business_text=True, profile=profile)', 'pass', CLAIMS),
+    ('M312 a description is not screened', CL, 'or found.instruction_like or found.incomplete:\n        return tool', ':\n        return tool', CLAIMS),
+    ('M313 a long description is accepted', CL, 'len(clean) > MAX_PHRASE_CHARS or ', '', CLAIMS),
+    ('M314 failed reads are not in the notices', CL, '            for n, tool in read_failures]', '            for n, tool in ()]', CLAIMS),
+    ('M315 unfinished steps are not in the notices', CL, '        if status != "ok":\n            out.append', '        if False:\n            out.append', CLAIMS),
+    ('M316 an open write is not in the notices', CL, 'if signature not in named and outcome in (WriteOutcome.NOT_DONE, WriteOutcome.NOT_KNOWN)]\n    out += ', 'if False]\n    out += ', CLAIMS),
+    ('M317 claims are checked without being asked for', L, 'self._claims = verification is not None and verification.require_claims', 'self._claims = verification is not None', CLAIMS),
+    ('M318 the guard does not read the assembled answer', L, '            text = review.text                                   # the guard below stays last\n', '            pass\n', CLAIMS),
+    ('M319 unread words are sent when the check breaks', L, 'return claims.unchecked(policy.wording.broken)', 'return claims.unchecked(reply)', CLAIMS),
+    ("M320 a write's result is never overtaken", L, '                st.freshness.wrote(st.calls, resources, self.clock(), None if contract is None else contract.max_age_seconds)\n', '                pass\n', CLAIMS),
+    ("M321 a write's result counts as observed", L, 'st.freshness.wrote(st.calls,', 'st.freshness.read(st.calls,', CLAIMS),
+    ('M322 the advice ignores the step budget', L, 'Advice.CORRECT if self._before_model(st, None) is None else Advice.SAFE_STOP', 'Advice.CORRECT', CLAIMS),
+    ('M323 a wrong claim is not logged', L, ' or wrong:\n', ':\n', CLAIMS),
+    ('M324 unverified parts are not labelled', L, 'elif notices or codes & {"derived", "unverified"}:', 'elif notices:', CLAIMS),
+    ('M325 verified without supported claims', V, 'and state == ClaimsState.SUPPORTED and passed:', 'and passed:', CLAIMS),
+    ('M326 verified over a failed action', V, 'if report.actions == ActionsState.FAILED or state == ClaimsState.CONTRADICTED:', 'if state == ClaimsState.CONTRADICTED:', CLAIMS),
+    ('M327 verified with actions unresolved', V, 'elif report.actions in (ActionsState.CLEAN, ActionsState.NONE) and', 'elif', CLAIMS),
+    ('M328 the part limit is not validated', V, 'not 0 < parts <= MAX_CLAIMS:', 'False:', CLAIMS),
+    ('M329 require_claims takes anything', V, 'if not isinstance(self.require_claims, bool):', 'if False:', CLAIMS),
+    ('M330 a template may hold other braces', V, 'if "{" in rest or "}" in rest or not all(', 'if not all(', CLAIMS),
+    ('M331 the final call of a plan gets no evidence', G, '            st.given = self._evidence(st, plan, report)\n', '            pass\n', CLAIMS),
+    ('M332 evidence of dependencies is lost', G, 'behind[step.id] = mine.union(*(behind[dep] for dep in step.depends_on))', 'behind[step.id] = mine', CLAIMS),
+    ('M333 the planned final call is not asked for parts', G, 'FINAL_INSTRUCTIONS + ("\\n" + CLAIMS_PROMPT if self._claims else "")', 'FINAL_INSTRUCTIONS', CLAIMS),
+    ('M334 unfinished steps are forgotten', G, '        st.unfinished = unfinished()\n        if self._claims:', '        if self._claims:', CLAIMS),
 ]
 
 

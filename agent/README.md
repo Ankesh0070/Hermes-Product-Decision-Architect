@@ -27,8 +27,8 @@ cd agent && python -m evals          # offline evaluation with a scripted model:
 action the run tried worked (`actions`), which calls had or may have had an effect (`effects`), and the checks behind it. It is
 off by default. With it on, a write that is not conclusively confirmed (unknown outcome, or a result that is withheld, cut,
 partial, invalid or unchecked) is never reported as passed, is not made again, and further writes that could repeat it are
-refused: by resource where a contract names it, otherwise the whole tool. It does not read the answer, so it never says
-`verified`. An application should tell its user about `effects` from these records, not from the model's words.
+refused: by resource where a contract names it, otherwise the whole tool. On its own it does not read the answer, so it never
+says `verified`. An application should tell its user about `effects` from these records, not from the model's words.
 Design and limits:
 [docs/SELF_VERIFICATION_DESIGN.md](docs/SELF_VERIFICATION_DESIGN.md).
 
@@ -49,6 +49,17 @@ contracts = {
 Agent(model, runner, execution=ExecutionPolicy(read_only_tools=frozenset({"read_note"})),
       verification=VerificationPolicy(contracts=contracts))
 ```
+
+### Checking the answer too
+
+`VerificationPolicy(require_claims=True)` asks the model for typed parts in place of free text, builds the answer from them and
+checks each one ([the V3 design](docs/SELF_VERIFICATION_V3_DESIGN.md)). The sentence about a write is written by the server from
+the records. A sentence the model wrote is checked against its evidence and is never `verified`, however well it is backed.
+
+It **reports**; it is not a gate. An answer with a wrong figure is still delivered, with `claims` `contradicted` and `ok` `True`:
+read `verification.claims`, `advice` and `notices` and decide what to show. The one exception: while a write is not done or not
+known, or a plan step did not finish, a sentence of the model's that announces an action or a check is left out. That rests on
+a word list (English; add your own with `Wording`), so it can be passed by paraphrase.
 
 ## Delegating to a child run
 

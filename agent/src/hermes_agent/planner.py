@@ -23,7 +23,7 @@ from secbase.core import envelope, events, outputguard, redaction, screening
 from secbase.core.tools import ToolRunner
 
 from .approval import ApprovalRequest, Approver, PlanPolicy, approval_payload, binding_of
-from .loop import BASE_PROMPT, Agent, _State
+from .loop import BASE_PROMPT, CLAIMS_PROMPT, Agent, _State
 from .plan import Plan, PlanError, PlanStep, arguments_fit, bound_paths, build_plan, parse_document
 from .types import Message, RunResult, Stop, Turn
 
@@ -71,7 +71,7 @@ class PlannedAgent(Agent):
         asked = APPROVAL_TEXT_INSTRUCTIONS + (ASCII_INSTRUCTIONS if policy.approval_text == "ascii" else "")
         self.plan_system = head + PLAN_INSTRUCTIONS + asked + f" At most {self.limits.max_plan_steps} steps.\n" + section
         self.step_system = head + STEP_INSTRUCTIONS + "\n" + section
-        self.final_system = head + FINAL_INSTRUCTIONS + "\n" + section
+        self.final_system = head + FINAL_INSTRUCTIONS + ("\n" + CLAIMS_PROMPT if self._claims else "") + "\n" + section
         for text in (self.plan_system, self.step_system, self.final_system):
             self.guard.protect(text, self.marker)
 
@@ -86,6 +86,7 @@ class PlannedAgent(Agent):
         safe, why = self._prepare_task(task, cid, pid)
         if safe is None:
             return self._verified(st, self._finish(st, Stop.REFUSED, why, cid, pid), cid, pid)
+        st.task = safe
         specs = self._tool_specs(principal)
         plan, stop = self._make_plan(st, safe, specs, cancel, cid, pid)
         if stop:
@@ -95,7 +96,12 @@ class PlannedAgent(Agent):
         results: dict = {}
         run_id = secrets.token_hex(16)                  # ours, not the caller's correlation id: that one may repeat
 
+        def unfinished() -> tuple:
+            status_now = dict(outcomes)
+            return tuple((s.number, status_now.get(s.id, "stopped")) for s in plan.order if status_now.get(s.id) != "ok")
+
         def ended(result: RunResult) -> RunResult:
+            st.unfinished = unfinished()
             result = dataclasses.replace(result, outcomes=tuple(outcomes), plan_hash=plan.hash)
             return self._verified(st, result, cid, pid, plan.order)
 
@@ -112,6 +118,9 @@ class PlannedAgent(Agent):
 
         status_of = dict(outcomes)
         report = [{"id": s.id, "title": s.title, "status": status_of[s.id], "result": results.get(s.id, "")} for s in plan.order]
+        st.unfinished = unfinished()
+        if self._claims:
+            st.given = self._evidence(st, plan, report)
         self._charge(st, {"goal": plan.goal, "steps": report})
         over = self._before_model(st, cancel)
         if over:
@@ -126,6 +135,18 @@ class PlannedAgent(Agent):
         if answer.stop == Stop.DONE and any(status != "ok" for _id, status in outcomes):
             answer = dataclasses.replace(answer, detail="incomplete")
         return answer
+
+    @staticmethod
+    def _evidence(st: _State, plan: Plan, report: list) -> set:
+        """Adds to each step of the report the calls behind it, those of the steps it depends on included: id, tool and state,
+        never a result. Returns their numbers: the calls the final reply may cite."""
+        behind: dict = {}
+        for step, entry in zip(plan.order, report):                  # dependency order: what it depends on is known
+            mine = {r.n for r in st.records if r.step == step.number}
+            behind[step.id] = mine.union(*(behind[dep] for dep in step.depends_on))
+            entry["evidence"] = [{"id": f"call_{r.n}", "tool": r.tool, "state": "withheld" if r.withheld else r.state}
+                                 for r in st.records if r.n in behind[step.id]]
+        return set().union(*behind.values())
 
     # ------------------------------------------------------------------------------------------------ planning
     def _make_plan(self, st: _State, safe: str, specs: tuple, cancel, cid: str, pid: Optional[str]) -> tuple:

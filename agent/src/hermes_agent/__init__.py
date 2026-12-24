@@ -1,8 +1,9 @@
 """A bounded agent loop that uses secbase for every security decision. See docs/AGENT_CORE.md."""
 from .approval import ApprovalRequest, PlanPolicy
+from .claims import Notice
 from .contracts import Probe, ProbeOutcome, RunView, ToolContract
 from .execution import CallRecord, CallState, ExecutionPolicy
-from .loop import (AGENT_STOPPED, BASE_PROMPT, DENIED_TEXT, FAILED_TEXT, FALLBACK, UNKNOWN_TEXT, VERIFICATION_ESCALATED,
+from .loop import (AGENT_STOPPED, BASE_PROMPT, CLAIMS_PROMPT, DENIED_TEXT, FAILED_TEXT, FALLBACK, UNKNOWN_TEXT, VERIFICATION_ESCALATED,
                    VERIFICATION_FAILED, Agent)
 from .orchestrator import (CHILD_NOT_SUCCEEDED, CHILD_SPAWN_REFUSED, DELEGATE_PERMISSION, DELEGATE_TOOL, TREE_STOPPED,
                            Orchestrator, report_tokens)
@@ -10,8 +11,8 @@ from .plan import Plan, PlanError, PlanStep
 from .planner import APPROVAL_DENIED, APPROVAL_GRANTED, APPROVAL_REQUESTED, PLAN_REJECTED, PlannedAgent
 from .tasktree import AttemptRecord, RecursionPolicy, TaskRecord, TaskState, TreeBudget, TreeResult
 from .types import Limits, Message, RunResult, Stop, ToolCall, TraceStep, Turn
-from .verify import (ActionsState, CheckRecord, ClaimsState, Effect, Verdict, Verification, VerificationPolicy,
-                     VerificationStatus)
+from .verify import (ActionsState, Advice, CheckRecord, ClaimsState, Effect, Verdict, Verification, VerificationPolicy,
+                     VerificationStatus, Wording)
 
 __all__ = ["Agent", "PlannedAgent", "PlanPolicy", "ApprovalRequest", "Plan", "PlanStep", "PlanError", "AGENT_STOPPED", "PLAN_REJECTED",
            "APPROVAL_REQUESTED", "APPROVAL_GRANTED", "APPROVAL_DENIED", "BASE_PROMPT", "DENIED_TEXT", "FALLBACK", "Limits", "Message",
@@ -20,5 +21,5 @@ __all__ = ["Agent", "PlannedAgent", "PlanPolicy", "ApprovalRequest", "Plan", "Pl
            "TaskState", "TaskRecord", "AttemptRecord", "report_tokens", "CHILD_SPAWN_REFUSED", "CHILD_NOT_SUCCEEDED",
            "TREE_STOPPED", "VerificationPolicy", "Verification", "CheckRecord", "Effect", "VerificationStatus", "ActionsState",
            "ClaimsState", "Verdict", "VERIFICATION_FAILED", "VERIFICATION_ESCALATED", "ToolContract", "Probe", "ProbeOutcome",
-           "RunView"]
+           "RunView", "Advice", "Wording", "Notice", "CLAIMS_PROMPT"]
 __version__ = "0.1.0"
