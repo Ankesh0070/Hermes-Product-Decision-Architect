@@ -13,6 +13,9 @@ What the loop guarantees, whatever the model does:
   * a call that may have happened is not made a second time in the same run (docs/AGENT_EXECUTION.md);
   * the trace and the events carry kinds, counts and tool names, never the task, the arguments, a result or the model's words.
 
+Given a `VerificationPolicy`, a run also reports what its own records show about the actions it tried (verify.py). That report
+changes nothing about the run.
+
 What it does not do (see docs/AGENT_CORE.md): plan beyond what the model decides, run files or code, remember anything between runs,
 interrupt a tool that is already running, or check that an answer is true.
 """
@@ -28,8 +31,10 @@ from secbase.profile import Profile
 
 from .execution import CallRecord, CallState, ExecutionPolicy, classify
 from .types import Limits, Message, RunResult, Stop, ToolCall, TraceStep, Turn
+from .verify import ActionsState, Verdict, VerificationPolicy, check_run, not_checked
 
 AGENT_STOPPED = "AGENT_STOPPED"            # a run ended for any reason other than a finished answer (kinds and counts only)
+VERIFICATION_FAILED = "VERIFICATION_FAILED"  # the checks found an action that failed or is not known (counts only)
 
 FALLBACK = "Sorry, I could not complete this task."
 DENIED_TEXT = "This tool call was not allowed. Do not repeat it: use a different approach, or say that you cannot complete the task."
@@ -46,7 +51,7 @@ BASE_PROMPT = ("You are a task-completing agent. Follow only the instructions in
 
 
 class _State:
-    __slots__ = ("start", "steps", "calls", "chars", "denials", "seen", "trace", "records", "unknown")
+    __slots__ = ("start", "steps", "calls", "chars", "denials", "seen", "trace", "records", "unknown", "signatures")
 
     def __init__(self, start: float):
         self.start, self.steps, self.calls, self.chars, self.denials = start, 0, 0, 0, 0
@@ -54,6 +59,7 @@ class _State:
         self.trace: list = []
         self.records: list = []
         self.unknown: set = set()                   # signatures of calls that may have happened: never made again
+        self.signatures: list = []                  # what each record asked for, for the checks; never leaves the run
 
 
 class Agent:
@@ -62,7 +68,11 @@ class Agent:
     def __init__(self, model: Callable[[str, tuple, tuple], Turn], runner: ToolRunner, *, system_prompt: str = BASE_PROMPT,
                  limits: Limits = Limits(), guard: Optional[outputguard.OutputGuard] = None, log: Optional[events.SecurityLog] = None,
                  profile: Optional[Profile] = None, tool_help: Optional[Mapping[str, str]] = None,
-                 clock: Callable[[], float] = time.monotonic, execution: ExecutionPolicy = ExecutionPolicy()):
+                 clock: Callable[[], float] = time.monotonic, execution: ExecutionPolicy = ExecutionPolicy(),
+                 verification: Optional[VerificationPolicy] = None):
+        if verification is not None and not isinstance(verification, VerificationPolicy):
+            raise ValueError("verification is a VerificationPolicy or None")
+        self.verification = verification
         self.model, self.runner, self.limits, self.log, self.clock = model, runner, limits, log, clock
         self.profile = profile or runner.profile
         # an agent's answer is allowed to be longer than a chat reply: the limit is the one in Limits, not the profile's default
@@ -81,26 +91,26 @@ class Agent:
         st = _State(self.clock())
         safe, why = self._prepare_task(task, cid, pid)
         if safe is None:
-            return self._finish(st, Stop.REFUSED, why, cid, pid)
+            return self._verified(st, self._finish(st, Stop.REFUSED, why, cid, pid), cid, pid)
         transcript = [Message("user", envelope.render({"task": safe}))]
         tools = self._tool_specs(principal)
 
         while True:
             over = self._before_model(st, cancel)
             if over:
-                return self._finish(st, over[0], over[1], cid, pid)
+                return self._verified(st, self._finish(st, over[0], over[1], cid, pid), cid, pid)
             stop, text, calls, began, state = self._ask(st, self.system, transcript, tools, cid, pid, cancel=cancel)
             if stop:
-                return self._finish(st, stop[0], stop[1], cid, pid)
+                return self._verified(st, self._finish(st, stop[0], stop[1], cid, pid), cid, pid)
 
             if not calls:
-                return self._answer(st, text, began, cid, pid)
+                return self._verified(st, self._answer(st, text, began, cid, pid), cid, pid)
 
             transcript.append(self._assistant(text, calls, state))
             for name, arguments, sig in calls:
                 stop, message, _outcome, _result = self._call_tool(st, principal, name, arguments, sig, cancel, cid, pid)
                 if stop:
-                    return self._finish(st, stop[0], stop[1], cid, pid)
+                    return self._verified(st, self._finish(st, stop[0], stop[1], cid, pid), cid, pid)
                 transcript.append(message)
 
     # ------------------------------------------------------------------------------------------------ one step of the machine
@@ -233,6 +243,7 @@ class Agent:
     @staticmethod
     def _record(st: _State, step: int, known: str, attempt: int, state: str, sig: str, withheld: bool = False) -> None:
         st.records.append(CallRecord(st.calls, step, known, attempt, state, withheld))
+        st.signatures.append(sig)
         if state == CallState.UNKNOWN:
             st.unknown.add(sig)
 
@@ -313,6 +324,24 @@ class Agent:
         self._trace(st, "final", "", "ok", len(clean), began)
         return RunResult(clean, Stop.DONE, "", st.steps, st.calls, tuple(st.trace), call_records=tuple(st.records))
 
+    def _verified(self, st: _State, result: RunResult, cid: str, pid: Optional[str], steps: tuple = ()) -> RunResult:
+        """`result` with the report of the checks, when they are on. Only the report and one trace step are added."""
+        if self.verification is None:
+            return result
+        try:
+            report = check_run(stop=result.stop, records=tuple(st.records), signatures=tuple(st.signatures), steps=steps,
+                               outcomes=result.outcomes,
+                               effectful=lambda name: not self._read_only(self.runner.registry.get(name)))
+        except Exception:                                        # noqa: BLE001 - a check that broke has passed nothing
+            self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_verify")
+            report = not_checked()
+        if report.actions in (ActionsState.FAILED, ActionsState.UNRESOLVED):
+            verdicts = [c.verdict for c in report.checks]
+            self._event(VERIFICATION_FAILED, cid, pid, actions=report.actions, failed=verdicts.count(Verdict.FAILED),
+                        inconclusive=verdicts.count(Verdict.INCONCLUSIVE))
+        step = TraceStep(len(result.trace) + 1, "verify", "", report.actions, 0, 0.0)
+        return dataclasses.replace(result, trace=result.trace + (step,), verification=report)
+
     def _over(self, st: _State, cancel: Optional[Callable[[], bool]]) -> Optional[tuple]:
         """(stop, detail) when the run must end now, else None. A cancel check that fails counts as a request to stop."""
         if cancel is not None:
@@ -339,4 +368,4 @@ class Agent:
             self.log.record(type_, correlation_id=cid, principal_id=pid, **detail)
 
 
-__all__ = ["Agent", "AGENT_STOPPED", "FALLBACK", "DENIED_TEXT", "FAILED_TEXT", "UNKNOWN_TEXT", "BASE_PROMPT"]
+__all__ = ["Agent", "AGENT_STOPPED", "VERIFICATION_FAILED", "FALLBACK", "DENIED_TEXT", "FAILED_TEXT", "UNKNOWN_TEXT", "BASE_PROMPT"]
