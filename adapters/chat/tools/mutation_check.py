@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "hermes_chat_adapter"
 
-A, C, E, P = "adapter.py", "convert.py", "errors.py", "profiles.py"
+A, C, E, P, N = "adapter.py", "convert.py", "errors.py", "profiles.py", "transport.py"
 M = [
     ("Q1 a key outside the list may be sent", P, '"reasoning_effort"})', '"reasoning_effort", "temperature"})'),
     ("Q2 the request is not checked against the policy", C, "return check_model_request(request, policy(profile))",
@@ -86,6 +86,34 @@ M = [
     ("H6 a bad transcript is not reported", A, '            self._report(CallInfo(self.model, "", err.kind))\n', "            pass\n"),
     ("H7 any effort is accepted", A, "if effort not in EFFORTS:", "if False:"),
     ("H8 any output limit is accepted", A, "if type(max_tokens) is not int or not 1 <= max_tokens <= MAX_OUTPUT_TOKENS:", "if False:"),
+    ("N1 a made-up profile is accepted", N, "if profile not in (GROQ, GEMINI):", "if False:"),
+    ("N2 a key that breaks a header is accepted", N, ' and all("!" <= c <= "~" for c in api_key)', ""),
+    ("N3 a key of any length is accepted", N, "0 < len(api_key) <= MAX_KEY_CHARS", "0 < len(api_key)"),
+    ("N4 an endless timeout is accepted", N, "or not math.isfinite(timeout_s)\n                or not 0 < timeout_s <= MAX_TIMEOUT_S",
+     "or not 0 < timeout_s"),
+    ("N5 the timeout is not passed on", N, "timeout=self.timeout_s, ", "timeout=600.0, "),
+    ("N6 the key is in the repr", N, 'return f"HttpsClient({self.profile.name})"',
+     'return f"HttpsClient({self.profile.name}, {self._key})"'),
+    ("N7 a certificate is not checked", N, "    context.load_default_certs()\n",
+     "    context.check_hostname = False\n    context.verify_mode = ssl.CERT_NONE\n"),
+    ("N8 session secrets may be logged", N, "    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)\n    context.load_default_certs()\n",
+     "    context = ssl.create_default_context()\n"),
+    ("N9 the connection may print its headers", N, "connection.set_debuglevel(0)", "connection.set_debuglevel(1)"),
+    ("N10 a non-ASCII request is sent as is", N, 'json.dumps(request, allow_nan=False).encode("ascii")',
+     'json.dumps(request, allow_nan=False, ensure_ascii=False).encode("utf-8", "replace")'),
+    ("N11 a request that is not JSON is sent", N, "json.dumps(request, allow_nan=False)", "json.dumps(request, default=repr)"),
+    ("N12 the body of an error is read", N, "if response.status != 200:", "if response.read(1) is None or response.status != 200:"),
+    ("N13 another status counts as success", N, "if response.status != 200:", "if response.status >= 400:"),
+    ("N14 a reply of any size is read", N, "if len(data) > MAX_RESPONSE_BYTES:", "if False:"),
+    ("N15 a timeout is a lost connection", N, 'except TimeoutError:\n            return "timeout"',
+     'except TimeoutError:\n            return "connection"'),
+    ("N16 an unexpected error comes through", N, "        except Exception:                                    # noqa: BLE001 - whatever",
+     "        except ImportError:                                  # noqa: BLE001 - whatever"),
+    ("N17 the connection is left open", N, "                connection.close()\n", "                pass\n"),
+    ("N18 a reply that is not an object is returned", N, "if not isinstance(reply, dict):", "if False:"),
+    ("N19 NaN in a reply is accepted", N, "json.loads(data, parse_constant=_refuse_constant)", "json.loads(data)"),
+    ("N20 the failure chains the error", N, "            kind, data = self._exchange(body)\n",
+     "            kind, data = self._exchange(body)\n            if kind:\n                raise ModelCallFailed(kind) from ValueError(body)\n"),
 ]
 
 

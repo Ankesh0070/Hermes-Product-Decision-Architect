@@ -107,6 +107,31 @@ jobs:
           pip install ./baseline ./agent "./adapters/claude[test]"
           cd adapters/claude && python -m pytest -q
 
+  chat-adapter:
+    # The Groq and Gemini adapter (adapters/chat/). Offline: a fake client, and a server the tests start on 127.0.0.1.
+    # No provider SDK is installed, no secret is given and nothing is sent to a provider.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Installs and imports in a clean environment with no provider SDK
+        run: |
+          python -m venv "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/pip" install ./baseline ./agent ./adapters/chat
+          "$RUNNER_TEMP/clean/bin/python" -c "import hermes_chat_adapter, hermes_chat_adapter.transport; print(hermes_chat_adapter.__version__)"
+          "$RUNNER_TEMP/clean/bin/python" -c "import importlib.util as u; assert not [n for n in ('openai', 'groq') if u.find_spec(n)]"
+          "$RUNNER_TEMP/clean/bin/python" -m secbase check adapters/chat
+      - name: Adapter test suite
+        run: |
+          pip install ./baseline ./agent "./adapters/chat[test]"
+          cd adapters/chat && python -m pytest -q
+
   evals:
     # The offline evaluations (agent/evals and adapters/claude/claude_evals): a scripted model and a fake client. No provider SDK,
     # no secret, and no network while they run. CI compares the snapshots and never writes them.

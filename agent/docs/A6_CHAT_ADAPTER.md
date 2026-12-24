@@ -1,6 +1,6 @@
 # Hermes A6: Groq and Gemini model adapter (design specification)
 
-**Status: design approved; M1 (adapter and offline tests) written.** There is no networking code yet and no call to Groq or
+**Status: design approved; M1 (adapter) and M2 (network client, CI job) written, tested offline only.** No call to Groq or
 Gemini has been made. Provider facts below come from their
 documentation as read on 2026-12-24; section 11 lists what that documentation did not settle.
 
@@ -134,17 +134,21 @@ provider totals them. With `TreeBudget(max_tokens=...)` set, a reply with no usa
 ## 7. Security
 
 * **Endpoint fixed in code.** No setting or environment variable changes where the key goes.
-* **No redirects**, so the key is never re-sent to another address. **Proxy variables are ignored.** Certificates are checked
-  with the default context.
+* **No redirects**, so the key is never re-sent to another address. **Proxy variables are ignored.** Certificates and host names are
+  checked against the system's authorities. The context is built directly, as `ssl.create_default_context` writes session
+  secrets to a file when `SSLKEYLOGFILE` is set. `SSL_CERT_FILE` and `SSL_CERT_DIR` still apply.
 * **Key handling.** The caller passes it in. It goes into one header, is absent from `repr`, exceptions, `CallInfo` and
   logs, and is never put into `os.environ` by this code.
 * **Response size** is capped at 2 MB before parsing.
 * **The model is untrusted**, as before: the loop's screening, `ToolRunner`, output guard and limits are unchanged.
 * **Timeout** applies per network operation, not to the whole call. `max_seconds` does not interrupt a call already running.
 
-`secbase` redaction already has rules for Google (`AIza...`) and Groq (`gsk_...`) keys. **The repository hygiene check does
-not**, so it would not stop either key being committed in a tracked file. `.env` is ignored by git, which covers the intended
-place. M2 adds the two patterns to `scripts/check_repo_hygiene.py`, a protected file; that change is approved (section 13).
+`secbase` redaction has rules for Google (`AIza...`) and Groq (`gsk_...`) keys, and since M2 the repository hygiene check
+(`scripts/check_repo_hygiene.py`, a protected file; change approved in section 13) has them too.
+
+Google AI Studio has created **auth keys** instead of standard keys since 28 May 2026. Its pages give no format; users
+report keys starting `AQ.`. The hygiene check looks for that shape. **`secbase` redaction does not yet**, so such a key on
+its own in text would not be redacted.
 
 **What the providers do with prompts.**
 
@@ -210,6 +214,7 @@ The first live call may need a small fix for any of these. None is assumed to wo
 
 | Question | What the design does meanwhile |
 |---|---|
+| Gemini: are auth keys accepted as a bearer token by the compatibility address (users report 401s) | sends it; a 401 stops the run as `auth` |
 | Gemini: `finish_reason` on a tool call | requires `tool_calls`; anything else runs no tool and is visible in `CallInfo` |
 | Gemini: `max_completion_tokens` or `max_tokens` | sends the former; the runner stops if the reply exceeds the limit |
 | Gemini: usage fields, and whether thinking tokens are in them | takes the larger of the total and the sum |
