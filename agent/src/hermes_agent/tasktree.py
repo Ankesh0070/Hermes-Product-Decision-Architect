@@ -1,7 +1,7 @@
 """The task tree of an orchestrated run: its budgets, its ledger and the states a task may be in. Plain data, no I/O.
 
-Nothing here runs a model or a tool. The orchestrator that will is not written yet: docs/A5_RECURSIVE_ORCHESTRATION.md is the design,
-and this module is its first step. What the ledger guarantees, whoever drives it:
+Nothing here runs a model or a tool: orchestrator.py does, and docs/A5_RECURSIVE_ORCHESTRATION.md is the design of both. What the
+ledger guarantees, whoever drives it:
 
   * depth, started tasks and children per task never exceed the policy;
   * a task with the signature of one of its ancestors, or of a task already started, can not be started;
