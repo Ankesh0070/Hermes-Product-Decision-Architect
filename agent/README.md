@@ -25,9 +25,30 @@ cd agent && python -m evals          # offline evaluation with a scripted model:
 
 `Agent(..., verification=VerificationPolicy())`, and the same for `PlannedAgent`, adds `RunResult.verification`: whether every
 action the run tried worked (`actions`), which calls had or may have had an effect (`effects`), and the checks behind it. It is
-off by default and changes nothing about the run. It does not read the answer, so it never says `verified`. An application
-should tell its user about `effects` from these records, not from the model's words. Design and limits:
+off by default. With it on, a write that is not conclusively confirmed (unknown outcome, or a result that is withheld, cut,
+partial, invalid or unchecked) is never reported as passed, is not made again, and further writes that could repeat it are
+refused: by resource where a contract names it, otherwise the whole tool. It does not read the answer, so it never says
+`verified`. An application should tell its user about `effects` from these records, not from the model's words.
+Design and limits:
 [docs/SELF_VERIFICATION_DESIGN.md](docs/SELF_VERIFICATION_DESIGN.md).
+
+The application can say more about a tool with a `ToolContract`: what a call touches (`resources`), when it must not run
+(`precheck`), what a right result looks like (`validate`), how long a read stays usable (`max_age_seconds`), and which read-only
+call shows whether a write of unknown outcome happened (`probe`). Contracts are code, not something the model can see or change.
+A precheck can only refuse, never allow or approve, and a write is never made a second time. A probe's judge must answer
+`PASSED` only for something this write alone could have produced: a value that was there before looks the same.
+
+```python
+resources = lambda args: ("note:" + args["id"],)
+contracts = {
+    "read_note": ToolContract(resources=resources, max_age_seconds=60),
+    "save_note": ToolContract(resources=resources,
+                              probe=Probe("read_note", lambda args: {"id": args["id"]},
+                                          lambda args, text: Verdict.PASSED if text == args["text"] else Verdict.FAILED)),
+}
+Agent(model, runner, execution=ExecutionPolicy(read_only_tools=frozenset({"read_note"})),
+      verification=VerificationPolicy(contracts=contracts))
+```
 
 ## Delegating to a child run
 

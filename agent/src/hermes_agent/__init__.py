@@ -1,8 +1,9 @@
 """A bounded agent loop that uses secbase for every security decision. See docs/AGENT_CORE.md."""
 from .approval import ApprovalRequest, PlanPolicy
+from .contracts import Probe, ProbeOutcome, RunView, ToolContract
 from .execution import CallRecord, CallState, ExecutionPolicy
-from .loop import (AGENT_STOPPED, BASE_PROMPT, DENIED_TEXT, FAILED_TEXT, FALLBACK, UNKNOWN_TEXT, VERIFICATION_FAILED,
-                   Agent)
+from .loop import (AGENT_STOPPED, BASE_PROMPT, DENIED_TEXT, FAILED_TEXT, FALLBACK, UNKNOWN_TEXT, VERIFICATION_ESCALATED,
+                   VERIFICATION_FAILED, Agent)
 from .orchestrator import (CHILD_NOT_SUCCEEDED, CHILD_SPAWN_REFUSED, DELEGATE_PERMISSION, DELEGATE_TOOL, TREE_STOPPED,
                            Orchestrator, report_tokens)
 from .plan import Plan, PlanError, PlanStep
@@ -18,5 +19,6 @@ __all__ = ["Agent", "PlannedAgent", "PlanPolicy", "ApprovalRequest", "Plan", "Pl
            "UNKNOWN_TEXT", "Orchestrator", "DELEGATE_TOOL", "DELEGATE_PERMISSION", "TreeBudget", "RecursionPolicy", "TreeResult",
            "TaskState", "TaskRecord", "AttemptRecord", "report_tokens", "CHILD_SPAWN_REFUSED", "CHILD_NOT_SUCCEEDED",
            "TREE_STOPPED", "VerificationPolicy", "Verification", "CheckRecord", "Effect", "VerificationStatus", "ActionsState",
-           "ClaimsState", "Verdict", "VERIFICATION_FAILED"]
+           "ClaimsState", "Verdict", "VERIFICATION_FAILED", "VERIFICATION_ESCALATED", "ToolContract", "Probe", "ProbeOutcome",
+           "RunView"]
 __version__ = "0.1.0"

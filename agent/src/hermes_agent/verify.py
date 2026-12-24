@@ -1,18 +1,31 @@
-"""Checks of what a run did, from its own call records and plan outcomes. Plain data, no I/O, no model call, no tool call.
+"""Checks of what a run did, from its own call records, its plan outcomes and what the application's contracts said.
+Plain data and fixed rules: no I/O, no model call and no tool call here (the loop makes the calls a contract asks for).
 
-docs/SELF_VERIFICATION_DESIGN.md is the design; this is its step V1. It only reports: it changes no answer, stop or limit.
-It looks at actions and not at what the answer says, so `claims` is always `unchecked` and no status here is ever `verified`.
+docs/SELF_VERIFICATION_DESIGN.md is the design; this is its steps V1 and V2. It only reports: it changes no answer and no stop.
+It does not read the answer, so `claims` is always `unchecked` and no status here is ever `verified`.
 
-A refused, failed or withheld call is made good only by a later call of the same tool with the same arguments that returned a
-usable result. Nothing here knows what two different calls have in common, so a corrected argument counts as not made good.
+A refused, failed or withheld read is made good only by a later call of the same tool that returned a usable result and touched
+the same resources; where no contract names them, "the same" means the same arguments. A write is made good only by the same
+call: another write to the same place says nothing about the first. A call whose outcome is not known is settled only by its
+probe. A write that was done and can not be shown to be done as asked (withheld, cut, partial, invalid, not checked) never
+passes.
 
-The records hold numbers, fixed words and registered tool names: no task, argument, result or model text.
+Some checks say what became of an action (`finished`, `made_good`, `effect_known`, `post_check`, `step_done`) and decide
+`actions`. The others describe the evidence (`precheck`, `valid`, `complete`, `fresh`) and decide nothing by themselves.
+
+The records hold numbers, fixed words and registered tool names: no task, argument, result, resource name or model text.
 """
-from dataclasses import dataclass
-from typing import Callable
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Callable, Mapping, Optional
 
+from .contracts import ProbeOutcome, ToolContract, Verdict
 from .execution import CallState
 from .types import Stop
+
+MAX_PROBES = 32
+MAX_CHECK_SECONDS = 60.0
+ACTION_CHECKS = ("finished", "made_good", "effect_known", "post_check", "step_done")
 
 
 class VerificationStatus:
@@ -24,7 +37,7 @@ class VerificationStatus:
 class ActionsState:
     CLEAN = "clean"
     FAILED = "failed"                      # something required did not happen, or the run did not finish
-    UNRESOLVED = "unresolved"              # an effect is not known
+    UNRESOLVED = "unresolved"              # an effect is not known, or a check of an action could not run
     NONE = "none"                          # nothing was to be done
 
 
@@ -35,20 +48,27 @@ class ClaimsState:
     UNCHECKED = "unchecked"                # the only one produced yet
 
 
-class Verdict:
-    PASSED = "passed"
-    FAILED = "failed"
-    INCONCLUSIVE = "inconclusive"
-
-
 @dataclass(frozen=True)
 class VerificationPolicy:
     """Giving an agent one of these turns the checks on. `enforce` is in the design and is not built."""
     mode: str = "report"
+    contracts: Mapping = field(default_factory=dict, hash=False)      # tool name -> ToolContract
+    max_probes: int = 4                                   # probe calls in one run; they count as tool calls too
+    max_check_seconds: float = 5.0                        # one function of a contract
 
     def __post_init__(self):
         if self.mode != "report":
             raise ValueError('mode is "report": "enforce" is not built yet')
+        if not isinstance(self.contracts, Mapping) or not all(
+                isinstance(name, str) and isinstance(contract, ToolContract) for name, contract in self.contracts.items()):
+            raise ValueError("contracts maps a tool name to a ToolContract")
+        object.__setattr__(self, "contracts", MappingProxyType(dict(self.contracts)))     # a copy nothing can add to
+        probes, seconds = self.max_probes, self.max_check_seconds
+        if isinstance(probes, bool) or not isinstance(probes, int) or not 0 < probes <= MAX_PROBES:
+            raise ValueError(f"max_probes must be a whole number from 1 to {MAX_PROBES}")
+        # one chain: NaN fails every comparison, so it fails here too
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 < seconds <= MAX_CHECK_SECONDS:
+            raise ValueError(f"max_check_seconds must be a finite number above 0 and at most {MAX_CHECK_SECONDS}")
 
 
 @dataclass(frozen=True)
@@ -56,9 +76,10 @@ class CheckRecord:
     n: int
     subject: str                           # call | step | run
     subject_n: int                         # the call's number, the step's position, or 0 for the run
-    check: str                             # made_good | effect_known | step_done | finished | verifier
-    verdict: str                           # one of Verdict
-    code: str = ""                         # a fixed word that says why it did not pass
+    check: str                             # finished | made_good | effect_known | post_check | step_done | verifier, and for
+                                           # the evidence: precheck | valid | complete | fresh
+    verdict: str                           # passed | failed | inconclusive
+    code: str = ""                         # a fixed word that says why
 
 
 @dataclass(frozen=True)
@@ -67,7 +88,9 @@ class Effect:
     call_n: int
     step: int
     tool: str
-    state: str                             # CallState.DONE or CallState.UNKNOWN
+    state: str                             # CallState.DONE or CallState.UNKNOWN: what the call itself told
+    probe: str = ""                        # a ProbeOutcome when a probe looked afterwards
+    doubt: str = ""                        # why a `done` write is not shown done as asked: withheld|invalid|partial|cut|unchecked
 
 
 @dataclass(frozen=True)
@@ -79,6 +102,35 @@ class Verification:
     effects: tuple = ()                    # Effect: what the application should tell the user about
 
 
+@dataclass
+class CallNote:
+    """What the loop keeps beside one CallRecord for the checks. It holds resource names, which may come from arguments, so it
+    never leaves the run."""
+    resources: Optional[frozenset] = None  # None: none declared, or it could not be told
+    precheck: str = ""                     # the verdict of a precheck that refused the call
+    valid: str = ""                        # the verdict of `validate`; "" when there is none for this call
+    cut: bool = False                      # the runner shortened the result
+    probe: str = ""                        # a ProbeOutcome, for an unknown effect that has a probe
+    stale: Optional[str] = None            # None: not tracked; "" still current; "moved" or "aged"
+
+
+def _doubt(record, note: CallNote) -> tuple:
+    """(verdict, code) for a write that was done and is not shown to be done as asked, else ("", "")."""
+    if record.state != CallState.DONE:
+        return "", ""
+    if record.withheld:
+        return Verdict.INCONCLUSIVE, "withheld"
+    if note.valid == Verdict.FAILED:
+        return Verdict.FAILED, "invalid"
+    if note.valid == Verdict.PARTIAL:
+        return Verdict.INCONCLUSIVE, "partial"
+    if note.valid == Verdict.INCONCLUSIVE:
+        return Verdict.INCONCLUSIVE, "unchecked"
+    if note.cut:
+        return Verdict.INCONCLUSIVE, "cut"
+    return "", ""
+
+
 def not_checked() -> Verification:
     """What is reported when the checks themselves could not run: nothing passed."""
     return Verification(VerificationStatus.UNVERIFIED, ActionsState.UNRESOLVED,
@@ -86,12 +138,14 @@ def not_checked() -> Verification:
 
 
 def check_run(*, stop: str, records: tuple, signatures: tuple, steps: tuple, outcomes: tuple,
-              effectful: Callable[[str], bool]) -> Verification:
-    """`records` are the run's CallRecords and `signatures` what each asked for (name and arguments), in the same order; a
-    signature is compared and never kept. `steps` are the accepted plan's steps and `outcomes` their (id, status); both are
-    empty for a run without a plan. `effectful(tool)`: may this tool have changed something?"""
-    if len(records) != len(signatures):
-        raise ValueError("every record has one signature")
+              effectful: Callable[[str], bool], notes: tuple = ()) -> Verification:
+    """`records` are the run's CallRecords, `signatures` what each asked for (name and arguments) and `notes` what is known about
+    each, all in the same order; a signature is compared and never kept. `steps` are the accepted plan's steps and `outcomes`
+    their (id, status); both are empty for a run without a plan. `effectful(tool)`: may this tool have changed something?"""
+    notes = notes or tuple(CallNote() for _ in records)
+    if not len(records) == len(signatures) == len(notes):
+        raise ValueError("every record has one signature and one note")
+    calls = tuple(zip(records, signatures, notes))
     checks: list = []
 
     def add(subject: str, number: int, check: str, verdict: str, code: str = "") -> None:
@@ -100,36 +154,81 @@ def check_run(*, stop: str, records: tuple, signatures: tuple, steps: tuple, out
     finished = stop == Stop.DONE
     add("run", 0, "finished", Verdict.PASSED if finished else Verdict.FAILED, "" if finished else stop)
 
-    unknown: dict = {}                     # signature -> the number of the call whose effect is not known
-    last: dict = {}                        # signature -> the last record of it
-    for record, signature in zip(records, signatures):
-        last[signature] = record
+    unknown: dict = {}                     # signature -> the first call whose effect is not known
+    for record, signature, note in calls:
         if record.state == CallState.UNKNOWN:
-            unknown.setdefault(signature, record.n)
-    for signature, record in last.items():
+            unknown.setdefault(signature, (record, note))
+    for record, note in unknown.values():
+        if note.probe == ProbeOutcome.CONFIRMED_DONE:
+            add("call", record.n, "effect_known", Verdict.PASSED, note.probe)
+        elif note.probe == ProbeOutcome.CONFIRMED_NOT_DONE:
+            add("call", record.n, "effect_known", Verdict.FAILED, note.probe)
+        else:
+            add("call", record.n, "effect_known", Verdict.INCONCLUSIVE, "unknown")
+
+    last: dict = {}                        # what was asked for -> the last call that asked for it
+    for record, signature, note in calls:
         if signature in unknown:           # a later refusal to repeat it does not say what happened
-            add("call", unknown[signature], "effect_known", Verdict.INCONCLUSIVE, "unknown")
-        elif record.state != CallState.DONE:
+            continue
+        by_place = note.resources and not effectful(record.tool)
+        last[(record.tool, note.resources) if by_place else signature] = (record, note)
+    for record, note in last.values():
+        judged_here = not effectful(record.tool)          # an effect with a bad result is judged by `post_check` below
+        if record.state != CallState.DONE:
             add("call", record.n, "made_good", Verdict.FAILED, record.state)
         elif record.withheld:
             add("call", record.n, "made_good", Verdict.FAILED, "withheld")
-        else:
+        elif judged_here and note.valid == Verdict.FAILED:
+            add("call", record.n, "made_good", Verdict.FAILED, "invalid")
+        elif judged_here and note.valid == Verdict.INCONCLUSIVE:
+            add("call", record.n, "made_good", Verdict.INCONCLUSIVE, "unchecked")
+        elif judged_here or not _doubt(record, note)[0]:     # a doubtful write gets no `passed`: see `post_check`
             add("call", record.n, "made_good", Verdict.PASSED)
+
+    for record, _signature, note in calls:
+        if note.precheck:
+            add("call", record.n, "precheck", note.precheck, "precheck")
+        if note.valid:
+            ok = note.valid in (Verdict.PASSED, Verdict.PARTIAL)
+            add("call", record.n, "valid", Verdict.PASSED if ok else note.valid,
+                "" if ok else ("invalid" if note.valid == Verdict.FAILED else "unchecked"))
+        if note.cut or note.valid == Verdict.PARTIAL:
+            add("call", record.n, "complete", Verdict.FAILED, "cut" if note.cut else "partial")
+        if note.stale is not None:
+            add("call", record.n, "fresh", Verdict.FAILED if note.stale else Verdict.PASSED, note.stale)
+        # done, but not shown to be done as asked: nothing later repairs that. A withheld one is under `made_good` already
+        if effectful(record.tool) and not record.withheld and _doubt(record, note)[0]:
+            add("call", record.n, "post_check", *_doubt(record, note))
 
     status_of = dict(outcomes)
     for step in steps:
         status = status_of.get(step.id, "stopped")                       # never reached
-        mine = [r for r in records if r.step == step.number]
-        if any(r.state == CallState.UNKNOWN for r in mine):
+        mine = [(r, n) for r, _s, n in calls if r.step == step.number]
+        probes = [n.probe for r, n in mine if r.state == CallState.UNKNOWN]
+        doubts = [_doubt(r, n) for r, n in mine if effectful(r.tool)]
+        if ProbeOutcome.CONFIRMED_NOT_DONE in probes:
+            add("step", step.number, "step_done", Verdict.FAILED, ProbeOutcome.CONFIRMED_NOT_DONE)
+        elif any(p != ProbeOutcome.CONFIRMED_DONE for p in probes):
             add("step", step.number, "step_done", Verdict.INCONCLUSIVE, "unknown")
+        elif (Verdict.FAILED, "invalid") in doubts:
+            add("step", step.number, "step_done", Verdict.FAILED, "invalid")
+        elif probes and status == "call_failed":             # the call seemed to fail; the probe says the effect is there
+            if step.kind == "fixed_call":                    # the step is that one call
+                add("step", step.number, "step_done", Verdict.PASSED, ProbeOutcome.CONFIRMED_DONE)
+            else:                                            # the step may have had more to do
+                add("step", step.number, "step_done", Verdict.INCONCLUSIVE, "call_failed")
         elif status != "ok":
             add("step", step.number, "step_done", Verdict.FAILED, status)
-        elif step.kind == "tool" and not any(r.state == CallState.DONE and not r.withheld for r in mine):
+        elif any(verdict for verdict, _code in doubts):
+            add("step", step.number, "step_done", Verdict.INCONCLUSIVE, next(code for verdict, code in doubts if verdict))
+        elif step.kind == "tool" and not any(
+                r.state == CallState.DONE and not r.withheld and n.valid not in (Verdict.FAILED, Verdict.INCONCLUSIVE)
+                for r, n in mine):
             add("step", step.number, "step_done", Verdict.FAILED, "no_call")
         else:
             add("step", step.number, "step_done", Verdict.PASSED)
 
-    verdicts = {c.verdict for c in checks}
+    verdicts = {c.verdict for c in checks if c.check in ACTION_CHECKS}
     if Verdict.FAILED in verdicts:
         actions = ActionsState.FAILED
     elif Verdict.INCONCLUSIVE in verdicts:
@@ -139,10 +238,10 @@ def check_run(*, stop: str, records: tuple, signatures: tuple, steps: tuple, out
     else:
         actions = ActionsState.NONE
     status = VerificationStatus.FAILED if actions == ActionsState.FAILED else VerificationStatus.UNVERIFIED
-    effects = tuple(Effect(r.n, r.step, r.tool, r.state) for r in records
+    effects = tuple(Effect(r.n, r.step, r.tool, r.state, n.probe, _doubt(r, n)[1]) for r, _s, n in calls
                     if r.state in (CallState.DONE, CallState.UNKNOWN) and effectful(r.tool))
     return Verification(status, actions, ClaimsState.UNCHECKED, tuple(checks), effects)
 
 
-__all__ = ["VerificationPolicy", "Verification", "CheckRecord", "Effect", "VerificationStatus", "ActionsState", "ClaimsState",
-           "Verdict", "check_run", "not_checked"]
+__all__ = ["VerificationPolicy", "Verification", "CheckRecord", "Effect", "CallNote", "VerificationStatus", "ActionsState",
+           "ClaimsState", "Verdict", "check_run", "not_checked", "ACTION_CHECKS", "MAX_PROBES", "MAX_CHECK_SECONDS"]

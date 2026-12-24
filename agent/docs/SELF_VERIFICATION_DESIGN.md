@@ -1,7 +1,7 @@
 # Self-verification (design)
 
-**Status: approved (D1-D7, 2026-12-24). Step V1 of section 13 is built; nothing else is.** Section 16 says where the code differs
-from the text. Written against `main` at `b790e00`. It builds on
+**Status: approved (D1-D7, 2026-12-24). Steps V1 and V2 of section 13 are built; V3 to V5 are not.** Sections 16 and 17 say where
+the code differs from the text. Written against `main` at `b790e00`. It builds on
 [AGENT_CORE.md](AGENT_CORE.md), [AGENT_PLANNING.md](AGENT_PLANNING.md), [AGENT_EXECUTION.md](AGENT_EXECUTION.md) and
 [A5_RECURSIVE_ORCHESTRATION.md](A5_RECURSIVE_ORCHESTRATION.md).
 
@@ -391,3 +391,32 @@ Each step needs its own approval, stays in `agent/` (except the `cut` field in 5
 | Records | no `digest`: V1 reads no result text. `effects` lists the call number, step, tool and state |
 | Events and trace | `VERIFICATION_FAILED` once per run when `actions` is `failed` or `unresolved`; one trace step of kind `verify` |
 | Not wired | `Orchestrator` takes no policy yet and task records carry no checks (V4) |
+
+## 17. As built: V2
+
+`agent/src/hermes_agent/contracts.py` and the wiring in `loop.py` and `planner.py`; tests in
+`agent/tests/test_verify_contracts.py`. Still `report` only.
+
+**What now changes a run**, with a `VerificationPolicy` set: a precheck can refuse a call; a probe is one more counted read-only
+call, so it can use up `max_tool_calls` or `max_chars`; and the rule in the first row below can refuse a write. The first two need
+a contract. **The last one does not**, so with verification on and no contracts a run can differ from V1 after a doubtful write.
+Without a `VerificationPolicy` nothing changes.
+
+| Subject | As built |
+|---|---|
+| **Added to the text: an uncertain write** | A write is uncertain when its outcome is unknown and no probe confirmed it, or when it was done and its result is withheld, cut, `partial`, invalid or could not be checked. It never gets a `passed` record (`made_good`, `effect_known`, `post_check`, `step_done`), and `Effect.doubt` says why. Then: the same call is never made again; a tool whose contract declares `resources` is refused further writes that touch them (`unresolved_resource`), or every write with resources if they can not be told; a tool that declares none is refused altogether (`unconfirmed_write`). A probe that says "not done" releases nothing: it may be reading late. There is no idempotency declaration, so nothing is ever retried |
+| A write is made good | Only by the same call. Another write to the same resource says nothing about the first. A bad read can still be made good by another read of the same thing |
+| Contract functions | They get the arguments as asked, before the runner validates them, each its own copy. A function that raises, overruns or answers anything but the listed words has passed nothing |
+| Precheck | Asked before the approver and again before every attempt. Only the word `passed` lets the call run |
+| `validate` | May also answer `partial`. It reads the redacted, screened, capped text. A failed or inconclusive read is not made good and is not evidence; the model is still given the text (report mode). A write whose result fails, can not be checked or is `partial` gets a `post_check` record that a later call does not repair |
+| Cut results | Recognised by the runner's `[result cut]` marker. The `cut` field of 5.2 would be a `secbase` change and was not made. A result that ends in the same words by itself is taken as cut. A cut write result is `post_check` `inconclusive`, even when `validate` passes it |
+| Stale reads | Recorded (`fresh`, code `moved` or `aged`) and visible to a precheck (`RunView.observed`). With no claims yet, a stale read decides no status |
+| Probes | Once per unknown call, at most `max_probes`, never for a read. The probe tool must still be read-only and need no approval when it runs; its own precheck and `validate` apply. Only a whole result that passes `validate` shows anything, either way: a cut or `partial` one is `still_unknown`. After an earlier identical write in the run, seeing the effect is `still_unknown` too. The write is never made again, and the model is not told what the probe found |
+| Probe records | A probe counts in `tool_calls` and shows in the trace (kind `verify`). It has no `CallRecord` |
+| Escalation | The event `VERIFICATION_ESCALATED` (two counts). `on_escalate` is V3 |
+| Plan steps | A confirmed write completes a `fixed_call` step. A `tool` step stays `inconclusive`: it may have had more to do. A step with an uncertain write is `inconclusive`, or `failed` if the result was invalid. `RunResult.outcomes` is not changed by this: a done write with a doubtful result still reads `ok` there and dependent steps run (report only) |
+| Numbers | `max_probes` (1 to 32, default 4), `max_check_seconds` (above 0 to 60, default 5), `max_age_seconds` (above 0 to 3600). `max_claims`, `max_corrections` and `max_judge_calls` belong to V3 and V5 |
+| Records | No `digest` yet: nothing reads it before claim checks |
+| Not wired | `Orchestrator` takes no policy, so delegated runs are not checked (V4) |
+
+Gaps that stay: a probe judge that answers `passed` for something that was already there before the write can not be told from a real confirmation; a change made outside the run is invisible; a running check can not be interrupted; a precheck adds time between the approval's last look and the call.
