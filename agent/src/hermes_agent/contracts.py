@@ -57,9 +57,10 @@ class ToolContract:
     validate: Optional[Callable] = None            # (arguments, result_text) -> Verdict, PARTIAL included
     probe: Optional[Probe] = None                  # for a tool with effects
     max_age_seconds: Optional[float] = None        # how long a read stays usable
+    describe: Optional[Callable] = None            # (arguments) -> a short phrase for the server's sentence about a write
 
     def __post_init__(self):
-        for name in ("resources", "precheck", "validate"):
+        for name in ("resources", "precheck", "validate", "describe"):
             if getattr(self, name) is not None and not callable(getattr(self, name)):
                 raise ValueError(f"{name} is a function or None")
         if self.probe is not None and not isinstance(self.probe, Probe):
@@ -125,6 +126,7 @@ class Freshness:
         self._all = 0                            # the last one that could have touched anything
         self._moved: dict = {}                   # resource -> the last effect on it
         self._reads: dict = {}                   # call number -> (resources, effects before it, time, max age)
+        self._writes: dict = {}                  # the same for a write's own result: evidence, but not something observed
 
     def effect(self, resources: Optional[frozenset]) -> None:
         """A call with effects ran, or may have."""
@@ -138,12 +140,19 @@ class Freshness:
     def read(self, number: int, resources: Optional[frozenset], now: float, max_age: Optional[float]) -> None:
         self._reads[number] = (resources, self._moves, now, max_age)
 
+    def wrote(self, number: int, resources: Optional[frozenset], now: float, max_age: Optional[float]) -> None:
+        """A write's result, noted after its own effect: a later effect overtakes it."""
+        self._writes[number] = (resources, self._moves, now, max_age)
+
     def has(self, number: int) -> bool:
         return number in self._reads
 
+    def tracked(self, number: int) -> bool:
+        return number in self._reads or number in self._writes
+
     def stale(self, number: int, now: float) -> str:
         """"" while the read is current, "moved" after an effect on what it read, "aged" past its age."""
-        resources, seen, at, max_age = self._reads[number]
+        resources, seen, at, max_age = self._reads.get(number) or self._writes[number]
         if resources is None:                    # nothing says what it depends on: any effect since overtakes it
             moved = self._moves > seen
         else:

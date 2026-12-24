@@ -1,8 +1,9 @@
 """Checks of what a run did, from its own call records, its plan outcomes and what the application's contracts said.
 Plain data and fixed rules: no I/O, no model call and no tool call here (the loop makes the calls a contract asks for).
 
-docs/SELF_VERIFICATION_DESIGN.md is the design; this is its steps V1 and V2. It only reports: it changes no answer and no stop.
-It does not read the answer, so `claims` is always `unchecked` and no status here is ever `verified`.
+docs/SELF_VERIFICATION_DESIGN.md is the design; this is its steps V1 and V2, and what V3a adds. It only reports: it changes no
+stop. `check_run` does not read the answer, so on its own `claims` is `unchecked` and nothing is `verified`; with
+`require_claims` the answer is checked (claims.py) and `with_claims` puts the two together.
 
 A refused, failed or withheld read is made good only by a later call of the same tool that returned a usable result and touched
 the same resources; where no contract names them, "the same" means the same arguments. A write is made good only by the same
@@ -25,11 +26,13 @@ from .types import Stop
 
 MAX_PROBES = 32
 MAX_CHECK_SECONDS = 60.0
+MAX_CLAIMS = 50
+MAX_PHRASE = 200                        # one of the server's sentences, or one added word
 ACTION_CHECKS = ("finished", "made_good", "effect_known", "post_check", "step_done")
 
 
 class VerificationStatus:
-    VERIFIED = "verified"                  # not produced yet: it needs claim checks
+    VERIFIED = "verified"                  # only with `require_claims`: confirmed actions and server-written sentences
     FAILED = "failed"
     UNVERIFIED = "unverified"
 
@@ -45,7 +48,50 @@ class ClaimsState:
     SUPPORTED = "supported"
     CONTRADICTED = "contradicted"
     UNSUPPORTED = "unsupported"
-    UNCHECKED = "unchecked"                # the only one produced yet
+    UNCHECKED = "unchecked"                # not checked, or nothing wrong was found in words that can not be backed
+
+
+class Advice:
+    """What a report recommends. Nothing here is carried out: the answer and the stop are what they are."""
+    NONE = ""                              # claims are not checked, or the run gave no answer
+    DELIVER = "deliver"
+    LABEL = "label"                        # deliver, saying what is not verified or not done
+    CORRECT = "correct"                    # a claim failed: ask the model once more (V3b would)
+    SAFE_STOP = "safe_stop"                # a claim failed and no model call is left, or the check broke
+
+
+@dataclass(frozen=True)
+class Wording:
+    """The application's own words for what the server says, English by default. The model, the task and a tool result can
+    not change one."""
+    confirmed: str = "Done and confirmed: {what}."
+    reported: str = "The tool reported success, not independently checked: {what}."
+    not_done: str = "Not done: {what}."
+    not_known: str = "Not known whether this happened: {what}."
+    step: str = "Step {n} was not completed: {why}."
+    held: str = "A statement was left out: it announces something that is not confirmed."
+    nothing: str = "There is no answer to show."
+    broken: str = "The answer could not be checked, so it was left out."
+    extra_action_words: tuple = ()          # words of other languages that announce an action
+    extra_check_words: tuple = ()           # and that announce a check
+
+    def __post_init__(self):
+        for name in ("confirmed", "reported", "not_done", "not_known", "step", "held", "nothing", "broken"):
+            text = getattr(self, name)
+            if not isinstance(text, str) or not text.strip() or len(text) > MAX_PHRASE:
+                raise ValueError(f"{name} is a sentence of at most {MAX_PHRASE} characters")
+        for name in ("confirmed", "reported", "not_done", "not_known", "step"):
+            text = getattr(self, name)
+            wanted = ("{n}", "{why}") if name == "step" else ("{what}",)
+            rest = text
+            for field_ in wanted:
+                rest = rest.replace(field_, "")
+            if "{" in rest or "}" in rest or not all(field_ in text for field_ in wanted):
+                raise ValueError(f"{name} holds {' and '.join(wanted)} and no other braces")
+        for name in ("extra_action_words", "extra_check_words"):
+            words = getattr(self, name)
+            if not isinstance(words, tuple) or not all(isinstance(w, str) and w.strip() and len(w) <= MAX_PHRASE for w in words):
+                raise ValueError(f"{name} is a tuple of words")
 
 
 @dataclass(frozen=True)
@@ -55,6 +101,9 @@ class VerificationPolicy:
     contracts: Mapping = field(default_factory=dict, hash=False)      # tool name -> ToolContract
     max_probes: int = 4                                   # probe calls in one run; they count as tool calls too
     max_check_seconds: float = 5.0                        # one function of a contract
+    require_claims: bool = False                          # the final reply is typed parts, and they are checked
+    max_claims: int = 20                                  # parts in one reply
+    wording: Wording = Wording()
 
     def __post_init__(self):
         if self.mode != "report":
@@ -69,15 +118,22 @@ class VerificationPolicy:
         # one chain: NaN fails every comparison, so it fails here too
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 < seconds <= MAX_CHECK_SECONDS:
             raise ValueError(f"max_check_seconds must be a finite number above 0 and at most {MAX_CHECK_SECONDS}")
+        if not isinstance(self.require_claims, bool):
+            raise ValueError("require_claims is True or False")
+        parts = self.max_claims
+        if isinstance(parts, bool) or not isinstance(parts, int) or not 0 < parts <= MAX_CLAIMS:
+            raise ValueError(f"max_claims must be a whole number from 1 to {MAX_CLAIMS}")
+        if not isinstance(self.wording, Wording):
+            raise ValueError("wording is a Wording")
 
 
 @dataclass(frozen=True)
 class CheckRecord:
     n: int
-    subject: str                           # call | step | run
+    subject: str                           # call | step | run | part (of the answer)
     subject_n: int                         # the call's number, the step's position, or 0 for the run
     check: str                             # finished | made_good | effect_known | post_check | step_done | verifier, and for
-                                           # the evidence: precheck | valid | complete | fresh
+                                           # the evidence: precheck | valid | complete | fresh, and claim for a part
     verdict: str                           # passed | failed | inconclusive
     code: str = ""                         # a fixed word that says why
 
@@ -100,6 +156,8 @@ class Verification:
     claims: str = ClaimsState.UNCHECKED    # one of ClaimsState
     checks: tuple = ()                     # CheckRecord
     effects: tuple = ()                    # Effect: what the application should tell the user about
+    notices: tuple = ()                    # claims.Notice: fixed sentences to show whatever the answer says
+    advice: str = Advice.NONE              # one of Advice
 
 
 @dataclass
@@ -112,6 +170,7 @@ class CallNote:
     cut: bool = False                      # the runner shortened the result
     probe: str = ""                        # a ProbeOutcome, for an unknown effect that has a probe
     stale: Optional[str] = None            # None: not tracked; "" still current; "moved" or "aged"
+    text: str = ""                         # the result as the model was sent it, kept only when claims are checked
 
 
 def _doubt(record, note: CallNote) -> tuple:
@@ -135,6 +194,22 @@ def not_checked() -> Verification:
     """What is reported when the checks themselves could not run: nothing passed."""
     return Verification(VerificationStatus.UNVERIFIED, ActionsState.UNRESOLVED,
                         checks=(CheckRecord(1, "run", 0, "verifier", Verdict.INCONCLUSIVE, "check_error"),))
+
+
+def with_claims(report: Verification, state: str, claim_checks: tuple, notices: tuple, advice: str) -> Verification:
+    """`report` with what was found in the answer. Only confirmed or empty actions, supported claims and a passed claim check
+    make `verified`."""
+    checks = list(report.checks)
+    for number, verdict, code in claim_checks:
+        checks.append(CheckRecord(len(checks) + 1, "part", number, "claim", verdict, code))
+    passed = any(verdict == Verdict.PASSED for _n, verdict, _c in claim_checks)
+    if report.actions == ActionsState.FAILED or state == ClaimsState.CONTRADICTED:
+        status = VerificationStatus.FAILED
+    elif report.actions in (ActionsState.CLEAN, ActionsState.NONE) and state == ClaimsState.SUPPORTED and passed:
+        status = VerificationStatus.VERIFIED
+    else:
+        status = VerificationStatus.UNVERIFIED
+    return Verification(status, report.actions, state, tuple(checks), report.effects, notices, advice)
 
 
 def check_run(*, stop: str, records: tuple, signatures: tuple, steps: tuple, outcomes: tuple,
@@ -243,5 +318,5 @@ def check_run(*, stop: str, records: tuple, signatures: tuple, steps: tuple, out
     return Verification(status, actions, ClaimsState.UNCHECKED, tuple(checks), effects)
 
 
-__all__ = ["VerificationPolicy", "Verification", "CheckRecord", "Effect", "CallNote", "VerificationStatus", "ActionsState",
-           "ClaimsState", "Verdict", "check_run", "not_checked", "ACTION_CHECKS", "MAX_PROBES", "MAX_CHECK_SECONDS"]
+__all__ = ["VerificationPolicy", "Verification", "Wording", "Advice", "with_claims", "CheckRecord", "Effect", "CallNote", "VerificationStatus", "ActionsState",
+           "ClaimsState", "Verdict", "check_run", "not_checked", "ACTION_CHECKS", "MAX_PROBES", "MAX_CHECK_SECONDS", "MAX_CLAIMS"]

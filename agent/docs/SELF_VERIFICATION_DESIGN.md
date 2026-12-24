@@ -1,7 +1,8 @@
 # Self-verification (design)
 
 **Status: approved (D1-D7, 2026-12-24). Steps V1 and V2 of section 13 are built; V3 to V5 are not.** Sections 16 and 17 say where
-the code differs from the text. Written against `main` at `b790e00`. It builds on
+the code differs from the text. Written against `main` at `b790e00`. The detailed design of V3, which replaces sections 5.3
+and 6, is approved (D8-D15); its step V3a (`report` only) is built: [SELF_VERIFICATION_V3_DESIGN.md](SELF_VERIFICATION_V3_DESIGN.md). It builds on
 [AGENT_CORE.md](AGENT_CORE.md), [AGENT_PLANNING.md](AGENT_PLANNING.md), [AGENT_EXECUTION.md](AGENT_EXECUTION.md) and
 [A5_RECURSIVE_ORCHESTRATION.md](A5_RECURSIVE_ORCHESTRATION.md).
 
@@ -349,7 +350,7 @@ A mutation check switches each rule off and expects a test to fail, as for the e
 |---|---|---|
 | V1 | `verify.py`: policy (report only), records, the `actions` axis from call records and plan outcomes. `claims` is always `unchecked`, so V1 never says `verified`. No model calls, no tool calls | VF01-VF03, VF05, VF06, VF28, VF30; existing tests pass unchanged |
 | V2 | contracts: precheck, validate, cut results, epochs and age, probes and reconciliation | VF10-VF19, VF29 |
-| V3 | claim reply, K1-K7, correction, escalation, `enforce`, stop `unverified` | VF04, VF07-VF09, VF20-VF23, VF27 |
+| V3 | claim reply, K1-K7, correction, escalation, `enforce`, stop `unverified` (detailed in the V3 design) | VF04, VF07-VF09, VF20-VF23, VF27 |
 | V4 | child tasks | VF25, VF26 |
 | V5 | optional judge model | VF24 |
 | later | file and code checks, with their own sandbox design | section 8 |
