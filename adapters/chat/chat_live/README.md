@@ -43,3 +43,25 @@ Two tasks are a smoke test: they show that requests are accepted and replies are
 provider's error is never read, so a failure is only its kind (`auth`, `invalid_request`, ...).
 
 Data: the prompts hold made-up words only. Gemini's unpaid tier lets Google use what is sent and human reviewers read it.
+
+## The measurement (`measure.py`)
+
+A larger, separate thing from the smoke run: 20 synthetic tasks, at least 3 times each, for one provider and one stage
+(`report`, or `enforce` when named). Tasks, success criteria, limits and cost:
+[V3B_LIVE_MEASUREMENT_PLAN.md](../../../agent/docs/V3B_LIVE_MEASUREMENT_PLAN.md). Each provider and stage needs its own
+approval. It is an offline evaluation on made-up tasks, not proof of production behaviour.
+
+A dry run uses scripted replies, with no key and no network:
+
+```powershell
+python -m chat_live.measure --provider groq --dry-run
+```
+
+A live run has the same guards as the smoke run:
+
+```powershell
+$env:HERMES_LIVE_EVAL = "1"; python -m chat_live.measure --provider groq --stage report --env-file ../../.env
+```
+
+Unlike the smoke run **it writes files**: every run, with the raw model replies, goes to `measure-results/` at the repository
+root, which git ignores. The terminal gets counts only. The Claude adapter is not measured.
