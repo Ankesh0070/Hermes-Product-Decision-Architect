@@ -29,7 +29,7 @@ from secbase.core import events
 from secbase.core.tools import Param, Tool, ToolRegistry, ToolRunner
 
 from .__main__ import PROFILES, Refused, build_client, read_key
-from .measure_judge import CRITERIA, judge, verdicts
+from .measure_judge import CRITERIA, JUDGE_VERSION, judge, not_evidence_if_broken, verdicts
 from .measure_tasks import TASKS, Task
 from .runner import MAX_TOKENS, MODELS, PRICES, PRICES_CHECKED
 
@@ -518,8 +518,7 @@ def measure(profile: Profile, stage: str, client_for: Callable[[Task], object], 
                 saved.add({**run, "judged": None})
                 break
             run["judged"] = judge(task, run)
-            if failed_here and run["decision"]["stop"] != "done":     # a broken run is no evidence of a pass
-                run["judged"]["exercised"].update(C1=False, C4=False)
+            not_evidence_if_broken(run, run["judged"])
             judged.append(run["judged"])
             runs.append(run)
             saved.add(run)
@@ -643,6 +642,7 @@ def main(argv: Optional[list] = None, environ: Optional[Mapping] = None,
         out("not run: the file for the results could not be made. Nothing was sent.")
         return 2
     head = {"label": LABEL + (" " + DRY_LABEL if args.dry_run else ""), "kind": kind, "started": when,
+            "judge_version": JUDGE_VERSION,
             "provider": profile.name, "model": "scripted" if args.dry_run else MODELS[profile.name]}
     out(head["label"])
     out(f"{'DRY' if args.dry_run else 'LIVE'} run: {profile.name}, stage {args.stage}, {len(TASKS)} tasks x {args.repeats}; "
