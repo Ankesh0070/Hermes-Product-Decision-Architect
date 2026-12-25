@@ -65,3 +65,9 @@ $env:HERMES_LIVE_EVAL = "1"; python -m chat_live.measure --provider groq --stage
 
 Unlike the smoke run **it writes files**: every run, with the raw model replies, goes to `measure-results/` at the repository
 root, which git ignores. The terminal gets counts only. The Claude adapter is not measured.
+
+Saved runs can be judged again with the judge as it is now. This reads the file and writes nothing:
+
+```powershell
+python -m chat_live.rejudge ../../measure-results/<file>.jsonl
+```
