@@ -1,6 +1,6 @@
 # Self-verification V3: checking the answer (design)
 
-**Status: approved (D8-D15, 2026-12-25; D11 made strict the same day). V3a, `report` only, is built (section 16). V3b is not.** Written against `main` at `692c0e4` (V1 and V2 merged). It details step V3 of
+**Status: approved (D8-D15, 2026-12-25; D11 made strict the same day). V3a, `report`, is built (section 16). V3b, `enforce`, is built too: see [V3B_ENFORCE_DESIGN.md](V3B_ENFORCE_DESIGN.md).** Written against `main` at `692c0e4` (V1 and V2 merged). It details step V3 of
 [SELF_VERIFICATION_DESIGN.md](SELF_VERIFICATION_DESIGN.md) and, where the two differ, replaces its sections 5.3 and 6.
 D1-D7 of that document stay. The new decisions are in section 14. Each of V3a and V3b still needs its own approval to be built.
 
@@ -357,8 +357,9 @@ string field, look-alike digits and joiners in values.
 
 ## 16. As built (V3a)
 
-`claims.py` holds the checks; `VerificationPolicy(require_claims=True)` turns them on. Without it nothing changes from V2. No
-setting of V3b exists (`on_escalate`, `max_corrections`, `Stop.UNVERIFIED`), and `mode="enforce"` is still refused.
+`claims.py` holds the checks; `VerificationPolicy(require_claims=True)` turns them on. Without it nothing changes from V2. This
+section records V3a as it was; V3b's settings (`on_escalate`, `max_corrections`, `Stop.UNVERIFIED`, `mode="enforce"`) came
+after and are in [V3B_ENFORCE_DESIGN.md](V3B_ENFORCE_DESIGN.md).
 
 Where the code differs from sections 3 to 9:
 

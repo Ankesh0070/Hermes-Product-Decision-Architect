@@ -13,9 +13,14 @@ What the loop guarantees, whatever the model does:
   * a call that may have happened is not made a second time in the same run (docs/AGENT_EXECUTION.md);
   * the trace and the events carry kinds, counts and tool names, never the task, the arguments, a result or the model's words.
 
-Given a `VerificationPolicy`, a run also reports what its own records show about the actions it tried (verify.py). The report
-changes no answer and no stop. With `require_claims` the final reply is typed parts: the answer is built from them and they are
+Given a `VerificationPolicy`, a run also reports what its own records show about the actions it tried (verify.py). In `report`
+mode the report changes no stop. With `require_claims` the final reply is typed parts: the answer is built from them and they are
 checked (claims.py), and no sentence of the model's announces an action while one is not done or not known.
+
+With `mode="enforce"` a reply that fails a check is never delivered. The model may be asked again, at most `max_corrections`
+times, and from then on only tools that read and need no approval are run; otherwise the run stops `unverified`. The tool list
+the model is sent does not change, as a provider may tie what it replays to that list. Whenever such a run ends without
+an accepted answer, the text is a fixed sentence and one line for every effect (docs/V3B_ENFORCE_DESIGN.md).
 
 Some things do act, because they are safety rules: a precheck can refuse a call (contracts.py); a probe is one more read-only
 call, counted like any other, that looks whether a write of unknown outcome happened; and after a write that is not conclusively
@@ -39,12 +44,13 @@ from .contracts import (CUT_MARK, Freshness, ProbeOutcome, RunView, ToolContract
                         verdict_of)
 from .execution import CallRecord, CallState, ExecutionPolicy, classify
 from .types import Limits, Message, RunResult, Stop, ToolCall, TraceStep, Turn
-from .verify import (ActionsState, Advice, CallNote, ClaimsState, Verdict, VerificationPolicy, check_run, not_checked,
-                     with_claims)
+from .verify import (ActionsState, Advice, CallNote, ClaimsState, Escalation, Rejection, Verdict, VerificationPolicy, check_run,
+                     not_checked, with_claims)
 
 AGENT_STOPPED = "AGENT_STOPPED"            # a run ended for any reason other than a finished answer (kinds and counts only)
 VERIFICATION_FAILED = "VERIFICATION_FAILED"  # the checks found an action that failed or is not known (counts only)
 VERIFICATION_ESCALATED = "VERIFICATION_ESCALATED"  # a probe could not confirm a write of unknown outcome (counts only)
+VERIFICATION_CORRECTION = "VERIFICATION_CORRECTION"  # `enforce`: a reply was not accepted and another is asked for (codes only)
 _PRECHECK_WORDS = {"precheck": Verdict.FAILED, "precheck_inconclusive": Verdict.INCONCLUSIVE}
 
 FALLBACK = "Sorry, I could not complete this task."
@@ -71,10 +77,32 @@ CLAIMS_PROMPT = (
     '{"kind": "unverified", "text": "<anything you have not checked>"}. '
     "Cite only call ids you were given. Do not announce actions or checks in your own sentences.")
 
+CORRECTION_PROMPT = (
+    "That reply was not accepted and none of it was sent. Reply again with one JSON object of the shape described. Do not repeat "
+    "an action: a call that changes something will be refused. What was wrong:")
+# fixed words for each code: nothing of the reply, a result, the application's wording or a resource goes into the message
+_PROBLEMS = {
+    "bad_reply": "it was not the one JSON object described", "no_parts": "it had no parts",
+    "unknown_evidence": "it cites a call id you were not given", "evidence_unusable": "it cites a result that can not be used",
+    "stale": "it cites a result that a later change or its age has overtaken",
+    "incomplete_evidence": "it cites a result that is not whole", "no_evidence": "it names no evidence",
+    "no_value": "it states no value", "value_not_found": "it states a value the cited result does not hold",
+    "number_not_backed": "it holds a number that is not among its values", "ambiguous_text": "a word mixes alphabets",
+    "completion_claimed": "it announces an action or a check in your own words",
+    "wrong_call": "an action part names exactly one call that changes something, and has no text"}
+
+
+def correction_text(failures: tuple) -> str:
+    """The server's message about a rejected reply: part numbers and codes."""
+    lines = [f"{f'Part {number}' if number else 'The reply'}: {code} ({_PROBLEMS.get(code, 'not accepted')})."
+             for number, code, _state in failures]
+    return " ".join([CORRECTION_PROMPT, *lines])
+
 
 class _State:
     __slots__ = ("start", "steps", "calls", "chars", "denials", "seen", "trace", "records", "unknown", "signatures", "notes",
-                 "freshness", "unresolved", "unresolved_all", "held", "probes", "given", "task", "review", "unfinished")
+                 "freshness", "unresolved", "unresolved_all", "held", "probes", "given", "task", "review", "unfinished",
+                 "principal", "rejections", "corrections")
 
     def __init__(self, start: float):
         self.start, self.steps, self.calls, self.chars, self.denials = start, 0, 0, 0, 0
@@ -93,6 +121,9 @@ class _State:
         self.task = ""                              # the task as the model was given it
         self.review: Optional[claims.Review] = None  # what was found in the answer, when claims are checked
         self.unfinished: tuple = ()                 # (number, status) of each plan step that did not finish
+        self.principal: Any = None                  # the caller, for `on_escalate`
+        self.rejections: list = []                  # verify.Rejection: replies `enforce` did not accept
+        self.corrections = 0                        # further model calls made for them
 
 
 class Agent:
@@ -112,6 +143,7 @@ class Agent:
         self.guard = guard or outputguard.OutputGuard(dataclasses.replace(self.profile, default_field_limit=limits.max_answer_chars))
         self.marker = self.guard.new_marker()
         self._claims = verification is not None and verification.require_claims
+        self._enforce = self._claims and verification.mode == "enforce"
         shape = "\n" + CLAIMS_PROMPT if self._claims else ""
         self.system = system_prompt.rstrip() + shape + "\n" + envelope.untrusted_section(self.marker, "untrusted_data")
         self.guard.protect(self.system, self.marker)
@@ -139,12 +171,14 @@ class Agent:
         cid = correlation_id or secrets.token_hex(8)
         pid = None if principal is None else str(getattr(principal, "id", principal))[:64]
         st = _State(self.clock())
+        st.principal = principal
         safe, why = self._prepare_task(task, cid, pid)
         if safe is None:
             return self._verified(st, self._finish(st, Stop.REFUSED, why, cid, pid), cid, pid)
         st.task = safe
         transcript = [Message("user", envelope.render({"task": safe}))]
         tools = self._tool_specs(principal)
+        allowed: Optional[tuple] = None                  # once a reply is rejected: only what reads without anyone being asked
 
         while True:
             over = self._before_model(st, cancel)
@@ -155,11 +189,18 @@ class Agent:
                 return self._verified(st, self._finish(st, stop[0], stop[1], cid, pid), cid, pid)
 
             if not calls:
-                return self._verified(st, self._answer(st, text, began, cid, pid), cid, pid)
+                if not self._enforce:
+                    return self._verified(st, self._answer(st, text, began, cid, pid), cid, pid)
+                result = self._enforced(st, principal, transcript, text, state, began, cancel, cid, pid)
+                if result is not None:
+                    return self._verified(st, result, cid, pid)
+                allowed = self._safe_names(tools)             # the list sent stays as it was; what runs is narrowed
+                continue
 
             transcript.append(self._assistant(text, calls, state))
             for name, arguments, sig in calls:
-                stop, message, _outcome, _result = self._call_tool(st, principal, name, arguments, sig, cancel, cid, pid)
+                stop, message, _outcome, _result = self._call_tool(st, principal, name, arguments, sig, cancel, cid, pid,
+                                                                   allowed=allowed)
                 if stop:
                     return self._verified(st, self._finish(st, stop[0], stop[1], cid, pid), cid, pid)
                 transcript.append(message)
@@ -363,9 +404,10 @@ class Agent:
             st.unresolved |= resources
 
     def _probe(self, st: _State, principal: Any, contract: ToolContract, arguments: dict,
-               cancel: Optional[Callable[[], bool]], cid: str, pid: Optional[str], step: int) -> str:
+               cancel: Optional[Callable[[], bool]], cid: str, pid: Optional[str], step: int, of: Optional[int] = None) -> str:
         """One read-only call through the same runner. It never makes the write again, and whatever goes wrong the outcome
-        stays unknown."""
+        stays unknown. `of` is the position of the write's record; without it, the last one."""
+        at = len(st.records) - 1 if of is None else of
         probe, policy, unknown = contract.probe, self.verification, ProbeOutcome.STILL_UNKNOWN
         if st.probes >= policy.max_probes or st.calls >= self.limits.max_tool_calls or self._over(st, cancel):
             return unknown
@@ -389,8 +431,8 @@ class Agent:
         st.calls += 1
         st.probes += 1
         began, outcome, chars = self.clock(), unknown, 0
-        twin = any(sig == st.signatures[-1] and record.state in (CallState.DONE, CallState.UNKNOWN)
-                   for record, sig in zip(st.records[:-1], st.signatures[:-1]))       # the same write, made earlier
+        twin = any(sig == st.signatures[at] and record.state in (CallState.DONE, CallState.UNKNOWN)
+                   for other, (record, sig) in enumerate(zip(st.records, st.signatures)) if other != at)    # the same write, besides
         try:
             result = self.runner.run(principal, {"name": probe.tool, "arguments": built}, correlation_id=cid)
         except ToolDenied:
@@ -527,15 +569,20 @@ class Agent:
                 reply, records=tuple(st.records), signatures=tuple(st.signatures), notes=tuple(st.notes),
                 given=frozenset(st.given), effectful=self._effectful, what=self._what, task=st.task, wording=policy.wording,
                 stale=lambda n: st.freshness.stale(n, now) if st.freshness.tracked(n) else "",
-                max_chars=self.limits.max_answer_chars, max_parts=policy.max_claims, unfinished=st.unfinished)
+                max_chars=self.limits.max_answer_chars, max_parts=policy.max_claims, unfinished=st.unfinished,
+                enforce=self._enforce)
         except Exception:                                        # noqa: BLE001 - words that were not read are not sent
             self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_claims")
             return claims.unchecked(policy.wording.broken)
 
     def _answer(self, st: _State, text: str, began: float, cid: str, pid: Optional[str]) -> RunResult:
         review = self._review(st, text, cid, pid) if self._claims else None
-        if review is not None:
-            text = review.text                                   # the guard below stays last
+        return self._deliver(st, text if review is None else review.text, review, began, cid, pid)
+
+    def _deliver(self, st: _State, text: str, review: Optional["claims.Review"], began: float, cid: str,
+                 pid: Optional[str]) -> RunResult:
+        """The last step of an answer: the output guard. `review` is kept only for an answer that leaves."""
+        st.review = None
         try:
             clean, notes = self.guard.inspect(text)
         except outputguard.OutputWithheld as err:
@@ -547,6 +594,109 @@ class Agent:
         self._trace(st, "final", "", "ok", len(clean), began)
         st.review = review
         return RunResult(clean, Stop.DONE, "", st.steps, st.calls, tuple(st.trace), call_records=tuple(st.records))
+
+    # ------------------------------------------------------------------------------------------------ enforce
+    def _enforced(self, st: _State, principal: Any, transcript: list, text: str, state: str, began: float,
+                  cancel: Optional[Callable[[], bool]], cid: str, pid: Optional[str]) -> Optional[RunResult]:
+        """A final reply in `enforce`: the run's result, or None when the model is to be asked again (the transcript then holds
+        what it is told). Nothing of a reply that is not accepted is ever delivered."""
+        review = self._review(st, text, cid, pid)
+        if not claims.violation(review):
+            return self._deliver(st, review.text, review, began, cid, pid)
+        failures = claims.failures(review.checks)
+        codes = [code for _number, code, _state in failures]
+        st.review = review
+        st.rejections.append(Rejection(len(st.rejections) + 1, failures))
+        self._trace(st, "verify", "", "rejected", len(text), began)
+        stopped = self._no_correction(st, codes, cancel)
+        if not stopped:
+            if st.corrections == 0:
+                self._probe_again(st, principal, cancel, cid, pid)
+            message = correction_text(failures)
+            st.chars += len(text) + len(state) + len(message)          # the reply is sent back: counted before the call
+            stopped = self._no_correction(st, codes, cancel)
+        if stopped:
+            return self._finish(st, stopped[0], stopped[1], cid, pid)
+        transcript.append(Message("assistant", text, provider_state=state))
+        transcript.append(Message("user", message))
+        st.corrections += 1
+        self._event(VERIFICATION_CORRECTION, cid, pid, attempt=len(st.rejections),
+                    parts=len({number for number, _code, _state in failures}),
+                    codes={code: codes.count(code) for code in sorted(set(codes))})
+        return None
+
+    def _no_correction(self, st: _State, codes: list, cancel: Optional[Callable[[], bool]]) -> Optional[tuple]:
+        """(stop, detail) when a rejected reply can not be corrected, else None. Running out never ends a run `done`."""
+        over = self._over(st, cancel)
+        if over and over[0] == Stop.CANCELLED:
+            return over
+        if "check_error" in codes:                       # the server's own fault: asking the model again repairs nothing
+            return Stop.UNVERIFIED, "check_error"
+        if st.corrections >= self.verification.max_corrections:
+            return Stop.UNVERIFIED, "bad_reply" if "bad_reply" in codes else "claims"
+        over = self._before_model(st, cancel)
+        if over:
+            return over if over[0] == Stop.CANCELLED else (Stop.UNVERIFIED, "no_budget")
+        return None
+
+    def _safe_names(self, specs: tuple) -> tuple:
+        """What a correction may run: tools listed as read-only that need nobody's approval."""
+        return tuple(spec["name"] for spec in specs if (tool := self.runner.registry.get(spec["name"])) is not None
+                     and self._read_only(tool) and self._runs_unasked(tool))
+
+    def _probe_again(self, st: _State, principal: Any, cancel: Optional[Callable[[], bool]], cid: str,
+                     pid: Optional[str]) -> None:
+        """Before the first correction: look once more for each write of unknown outcome that no probe has confirmed, as it may
+        have arrived late. This can only turn "not known" into "confirmed". No write is made and no hold is released."""
+        for at, (record, signature, note) in enumerate(zip(tuple(st.records), tuple(st.signatures), tuple(st.notes))):
+            if record.state != CallState.UNKNOWN or note.probe == ProbeOutcome.CONFIRMED_DONE:
+                continue
+            contract = self._contracts.get(record.tool)
+            if contract is None or contract.probe is None:
+                continue
+            arguments = json.loads(signature.split("\x00", 1)[1])
+            seen = self._probe(st, principal, contract, arguments, cancel, cid, pid, record.step, of=at)
+            if seen == ProbeOutcome.CONFIRMED_DONE:
+                note.probe = seen
+
+    def _writes(self, st: _State, cid: str, pid: Optional[str]) -> dict:
+        """What became of each write, for the server's lines. If that can not be worked out, nothing is taken to be settled."""
+        try:
+            return claims.writes(tuple(st.records), tuple(st.signatures), tuple(st.notes), self._effectful, self._what)
+        except Exception:                                        # noqa: BLE001
+            self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_claims")
+            return {signature: (claims.WriteOutcome.NOT_KNOWN, record.tool, record)
+                    for record, signature in zip(st.records, st.signatures)
+                    if record.tool != "(unknown)" and self._effectful(record.tool)}
+
+    def _stopped_text(self, st: _State, stop: str, done: Mapping, cid: str, pid: Optional[str]) -> str:
+        """What `enforce` says when a run ends without an accepted answer: a fixed sentence and every effect. Never words of the
+        model's."""
+        wording = self.verification.wording
+        head = wording.unverified if stop == Stop.UNVERIFIED else FALLBACK
+        for plain in (False, True):                  # if the described phrases can not be sent, the tool names are
+            lines = claims.effect_lines(done, frozenset(), st.unfinished, wording, plain=plain)
+            if not lines:
+                break
+            try:
+                said, _cleaned = self.guard.inspect(" ".join([head, *lines]))
+                return said
+            except outputguard.OutputWithheld as err:
+                self._event(events.OUTPUT_WITHHELD, cid, pid, kinds=list(err.kinds), fields=list(err.fields))
+        return head
+
+    def _escalate(self, st: _State, stop: str, done: Mapping, cid: str, pid: Optional[str]) -> None:
+        """Tell the application, once, that something needs a person. What it returns is not looked at: it approves nothing."""
+        callback = self.verification.on_escalate
+        unsettled = (claims.WriteOutcome.NOT_DONE, claims.WriteOutcome.NOT_KNOWN)
+        if callback is None or not (stop == Stop.UNVERIFIED or any(o in unsettled for o, _said, _r in done.values())):
+            return
+        writes = tuple((record.n, record.tool, outcome) for outcome, _said, record in done.values())
+        codes = tuple(sorted({code for rejection in st.rejections for _number, code, _state in rejection.failures}))
+        try:
+            callback(st.principal, Escalation(cid, stop, writes, codes))
+        except Exception:                                        # noqa: BLE001 - a callback that fails changes nothing
+            self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_escalate")
 
     def _verified(self, st: _State, result: RunResult, cid: str, pid: Optional[str], steps: tuple = ()) -> RunResult:
         """`result` with the report of the checks, when they are on. Only the report and one trace step are added."""
@@ -568,8 +718,21 @@ class Agent:
         except Exception:                                        # noqa: BLE001 - a check that broke has passed nothing
             self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_verify")
             report = not_checked()
+        done = None
+        if self._enforce:                                   # which includes `_claims`
+            done = st.review.writes if result.stop == Stop.DONE and st.review is not None else None
+            done = self._writes(st, cid, pid) if done is None else done
         if self._claims:
-            report = self._with_claims(st, report, steps, cid, pid)
+            checked = report
+            report = self._with_claims(st, result.stop, checked, steps, cid, pid, done)
+            if self._enforce and result.stop == Stop.DONE and self._broke(report):
+                result = self._unchecked_stop(st, result, cid, pid)
+                report = self._with_claims(st, result.stop, checked, steps, cid, pid, done)
+        if self._enforce:
+            report = dataclasses.replace(report, rejections=tuple(st.rejections), corrections=st.corrections)
+            if result.stop != Stop.DONE:
+                result = dataclasses.replace(result, text=self._stopped_text(st, result.stop, done, cid, pid))
+            self._escalate(st, result.stop, done, cid, pid)
         wrong = report.claims in (ClaimsState.CONTRADICTED, ClaimsState.UNSUPPORTED)
         if report.actions in (ActionsState.FAILED, ActionsState.UNRESOLVED) or wrong:
             verdicts = [c.verdict for c in report.checks]
@@ -579,11 +742,22 @@ class Agent:
         step = TraceStep(len(result.trace) + 1, "verify", "", report.actions, 0, 0.0)
         return dataclasses.replace(result, trace=result.trace + (step,), verification=report)
 
-    def _with_claims(self, st: _State, report, steps: tuple, cid: str, pid: Optional[str]):
-        """The report with what was found in the answer, the notices and what it recommends. Nothing is carried out."""
+    @staticmethod
+    def _broke(report) -> bool:
+        return any(check.code == "check_error" for check in report.checks)
+
+    def _unchecked_stop(self, st: _State, result: RunResult, cid: str, pid: Optional[str]) -> RunResult:
+        """`enforce`: a checker broke after an answer was accepted. It is not sent."""
+        self._event(AGENT_STOPPED, cid, pid, stop=Stop.UNVERIFIED, reason="check_error", steps=st.steps, tool_calls=st.calls)
+        return dataclasses.replace(result, stop=Stop.UNVERIFIED, detail="check_error")
+
+    def _with_claims(self, st: _State, stop: str, report, steps: tuple, cid: str, pid: Optional[str],
+                     done: Optional[Mapping] = None):
+        """The report with what was found in the answer, the notices and what it recommends. Nothing is carried out here."""
         policy, review = self.verification, st.review
         try:
-            done = review.writes if review is not None else None
+            if done is None and review is not None:
+                done = review.writes
             if done is None:
                 done = claims.writes(tuple(st.records), tuple(st.signatures), tuple(st.notes), self._effectful, self._what)
             tools = {r.n: r.tool for r in st.records}
@@ -591,7 +765,8 @@ class Agent:
                           if c.check == "made_good" and c.verdict != Verdict.PASSED
                           and not self._effectful(tools[c.subject_n]))
             outcomes = tuple((s.id, dict(st.unfinished).get(s.number, "ok")) for s in steps)
-            notices = claims.notices(done=done, named=review.named if review else frozenset(), read_failures=reads,
+            named = review.named if review and stop == Stop.DONE else frozenset()      # of a rejected reply nothing was said
+            notices = claims.notices(done=done, named=named, read_failures=reads,
                                      steps=steps, outcomes=outcomes, wording=policy.wording)
         except Exception:                                        # noqa: BLE001 - nothing was shown to be right
             self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_claims")
@@ -600,7 +775,9 @@ class Agent:
         if review is None:                                       # the run gave no answer of the model's
             return with_claims(report, ClaimsState.UNCHECKED, (), notices, Advice.NONE)
         codes = {code for _n, _v, code in review.checks}
-        if review.state in (ClaimsState.CONTRADICTED, ClaimsState.UNSUPPORTED):
+        if self._enforce and stop != Stop.DONE:                  # it has been acted on
+            advice = Advice.SAFE_STOP
+        elif review.state in (ClaimsState.CONTRADICTED, ClaimsState.UNSUPPORTED):
             advice = Advice.CORRECT if self._before_model(st, None) is None else Advice.SAFE_STOP
         elif "check_error" in codes:
             advice = Advice.SAFE_STOP
@@ -636,5 +813,5 @@ class Agent:
             self.log.record(type_, correlation_id=cid, principal_id=pid, **detail)
 
 
-__all__ = ["Agent", "AGENT_STOPPED", "VERIFICATION_FAILED", "VERIFICATION_ESCALATED", "FALLBACK", "DENIED_TEXT", "FAILED_TEXT",
-           "UNKNOWN_TEXT", "BASE_PROMPT", "CLAIMS_PROMPT"]
+__all__ = ["Agent", "AGENT_STOPPED", "VERIFICATION_FAILED", "VERIFICATION_ESCALATED", "VERIFICATION_CORRECTION", "FALLBACK",
+           "DENIED_TEXT", "FAILED_TEXT", "UNKNOWN_TEXT", "BASE_PROMPT", "CLAIMS_PROMPT", "CORRECTION_PROMPT", "correction_text"]

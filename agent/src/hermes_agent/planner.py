@@ -83,6 +83,7 @@ class PlannedAgent(Agent):
         cid = correlation_id or events.new_correlation_id()
         pid = None if principal is None else str(getattr(principal, "id", principal))[:64]
         st = _State(self.clock())
+        st.principal = principal
         safe, why = self._prepare_task(task, cid, pid)
         if safe is None:
             return self._verified(st, self._finish(st, Stop.REFUSED, why, cid, pid), cid, pid)
@@ -126,12 +127,20 @@ class PlannedAgent(Agent):
         if over:
             return ended(self._finish(st, over[0], over[1], cid, pid))
         data = envelope.render({"task": safe, "goal": plan.goal, "steps": report})
-        stop, text, calls, began, _state = self._ask(st, self.final_system, [Message("user", data)], (), cid, pid, cancel=cancel)
-        if stop:
-            return ended(self._finish(st, stop[0], stop[1], cid, pid))
-        if calls:
-            return ended(self._finish(st, Stop.ERROR, "unexpected_tool_call", cid, pid))
-        answer = ended(self._answer(st, text, began, cid, pid))
+        transcript = [Message("user", data)]
+        while True:                                     # once, unless `enforce` asks for a correction: that call has no tools
+            stop, text, calls, began, state = self._ask(st, self.final_system, transcript, (), cid, pid, cancel=cancel)
+            if stop:
+                return ended(self._finish(st, stop[0], stop[1], cid, pid))
+            if calls:
+                return ended(self._finish(st, Stop.ERROR, "unexpected_tool_call", cid, pid))
+            if not self._enforce:
+                answer = ended(self._answer(st, text, began, cid, pid))
+                break
+            result = self._enforced(st, principal, transcript, text, state, began, cancel, cid, pid)
+            if result is not None:
+                answer = ended(result)
+                break
         if answer.stop == Stop.DONE and any(status != "ok" for _id, status in outcomes):
             answer = dataclasses.replace(answer, detail="incomplete")
         return answer
