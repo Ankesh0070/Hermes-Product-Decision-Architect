@@ -1,0 +1,521 @@
+# Step 1: tell the user the truth about writes (design, revision 2)
+
+**Status: Step 1A is built** (approved on 2026-12-25 with three decisions, section 0A). Sections 0 to 0.4 describe `main` at
+`ef60f1d`, before it. Step 1 of [ARCHITECTURE.md](ARCHITECTURE.md) section 16 (requirements A-03, R-03, R-04, with the parts of
+R-02, V-02 and P-04 they need). Where a later section differs from 0A, 0A is what the code does.
+
+**Rule the step must guarantee, in `enforce`:** what the user is told about a write comes from the state in the action journal,
+never from the model's text.
+
+## 0A. Step 1A as built
+
+Turned on by `VerificationPolicy(journal=...)`. **Without a journal nothing changes**, so `enforce` without one can still
+deliver a false claim.
+
+| Decision | Answer |
+|---|---|
+| A. When is the new behaviour on | Only when the application gives a journal; existing tests and adapters are untouched |
+| B. A receipt with no read-back | `acknowledged_unverified`. A receipt is stored as evidence and verifies nothing |
+| C. `target` and `user_visible_claim` in the journal | Kept: cleaned, redacted, at most 120 characters for the phrase |
+
+| Topic | As built |
+|---|---|
+| Files | New: `journal.py`, `effects.py`, `composer.py`, `claim_words.py`, and the package `hermes_store` (`FileJournal`). Changed: `contracts.py` (`WritePolicy`, `ReplyClass`), `loop.py`, `planner.py`, `orchestrator.py`, `tasktree.py`, `verify.py`, `types.py`, `__init__.py` |
+| `verified` | Only after the contract's `probe` passed, or `MemoryJournal.reconcile` by a person. The journal refuses it without a passed read-back **and** the record of it in `evidence`, or a person's finding. Application code that holds the journal is trusted: it can write that record itself |
+| A read-back that does not find the effect | `failed` with `absence_is_final`, else `reconciliation_required` |
+| Repeat of an open intent | The old entry goes to `reconciliation_required` and is read back once; nothing is sent. No approval skips this |
+| A call still `dispatched` elsewhere | Left alone; the new request is blocked |
+| Two runs that want the same thing at once | It is sent once. `dispatch` refuses while the other is open, and, when the other was confirmed after this run started (a task counts from its parent run), the entry is `refused` as `already_done`. A run that starts after the confirmation means it anew |
+| Holds in the same run | For unknown, partial and to-be-reconciled writes. An accepted write holds nothing but its own intent |
+| `ok` | False unless every write is verified, or there is none, in both modes |
+| `report` with a journal | Journals, verifies and blocks repeats; the model's text is delivered as before |
+| `enforce` with a journal | The answer is composed; no correction call is made; the reply only chooses which reads to quote |
+| A refusal later followed by a verified write of the same intent | Left out of the answer and of completion (a check that asks for a read first is no failure) |
+| Restart | `hermes_store.FileJournal(path)` keeps the journal on disk (below); loading turns `dispatched` into `unknown_write` and a run still `running` into `interrupted` |
+| Entry field `retry_count` | Earlier entries of the same intent. The loop never repeats a write |
+| Plan steps | A step with a write that is not verified is `not_confirmed` or `call_failed`, so nothing that depends on it runs |
+
+### The journal on disk
+
+One JSON file holds the whole journal, with a checksum. Every change is written to a temporary file in the same folder, flushed,
+fsynced and renamed over the old one **before the change counts**; a change that can not be stored does not happen, so the write is
+not sent. One process holds a journal at a time, by an operating system lock that ends with the process. It is in its own package
+because the kernel may not touch files.
+
+**A damaged file** (cut, edited, not a journal, an entry `verified` with nothing that verifies it) raises `JournalCorrupt`, is
+left byte for byte as it was, and the journal does not open. Nothing recovers it on its own: an empty journal would forget which
+writes are open and let them be sent again. A person inspects it, restores it, or moves it away knowing that.
+
+### Runs
+
+A `RunRecord` is a run, apart from the actions: `run_id`, `parent_run_id`, kind (`run`, `orchestration`, `task`), `status`
+(`running`, `ended`, `interrupted`), why it stopped, and `completion`. A run has no write state, and `close_run` takes no
+completion: the journal works it out from the actions of the run and of the runs under it. A run that can not be recorded sends no
+write.
+
+`Orchestrator(..., verification=...)` needs a journal. The orchestrated run is the parent record, each task a run under its
+parent. Only the root can write (child tools only read), so actions hang under the root's run; reads and `delegate_task` are not
+actions. The root's answer is composed as for any run and a child's words are never part of it. `TreeResult.completion` is the
+worse of the journal's and the root's, and `ok` is false unless it is `completed` or `no_write`. The orchestrator opens and closes
+runs; it settles no action.
+
+### What the user is told in `enforce`
+
+A summary line when there is more than one write, one line per write by its state, and the reads the reply pointed at. A run with
+no write whose reply pointed at none quotes its latest three reads. The model's own words are not sent, a truthful one included:
+the server can not tell which those are.
+
+### The claim signal
+
+`claim_words.signals(text)` marks a final reply that reads as "done" (English, Hinglish, Hindi, marks). It goes to
+`Verification.claim_signals` and, when the writes are not all verified, to a `CLAIM_UNBACKED` event. **It decides nothing**: text,
+state, completion and `ok` are the same whatever it returns. It misses paraphrases, and is not the judge of section 7.
+
+### `announce`: not built
+
+There is no `delivery` setting. **By default, `report` delivers the model's reply unchanged, a false claim included**, also with a
+journal; the truth is in `RunResult.ok`, `completion` and `verification.notices`, and an application that shows the text in that
+mode has to show those too. Without a journal nothing changes in either mode.
+
+### Budgets
+
+| Level | In this step |
+|---|---|
+| Per run | What exists: `Limits` (model calls, tool calls, seconds, characters) and `VerificationPolicy.max_probes`; a read-back is a tool call |
+| Child agent | What exists: `TreeBudget`, `RecursionPolicy.child_limits`; a child can not write |
+| Per tool (calls or writes per run) | **Deferred.** Only `secbase`'s `Tool.per_minute` rate applies |
+| Writes per run, global window, money, tokens of a plain run | **Deferred** (section 8) |
+
+**Not built:** `announce` (section 6), judge 3 (section 7), the deferred budgets, the maintenance hook (section 10).
+
+**Remaining gaps:** the file is rewritten whole and nothing is pruned; on Windows the rename itself can not be fsynced; one
+process per journal file; `max_probes` (4 by default) limits read-backs, so a fifth write in one run stays
+`acknowledged_unverified` unless it is raised; a read-back is only as good as the contract's `probe` (an effect that was already
+there reads as verified).
+
+## 0. Audit of what exists
+
+### 0.1 There is no action journal yet
+
+A run keeps `CallRecord`s in memory (`execution.py`: number, step, tool, attempt, state, withheld) and drops them with the run.
+Nothing is written to disk and nothing is remembered between runs.
+
+### 0.2 How an answer leaves today
+
+Every path ends in `Agent._verified` (`loop.py:701`), also for `PlannedAgent`.
+
+| Run | Text the user gets | What is said about writes |
+|---|---|---|
+| No `VerificationPolicy` (**the default**) | The model's reply, or "Sorry, I could not complete this task." | Nothing |
+| `report`, plain reply | The same | Nothing in the text; `result.verification` holds the findings |
+| `report` with `require_claims` | Built from typed parts; a sentence announcing an action is held while a write is open | Server lines only for action parts, or when a sentence was held |
+| `enforce` | Checked parts plus a server line for every write no part named | Every write, but the model's sentences are delivered too |
+
+### 0.3 Gaps, from reading the code
+
+1. **The word rules are English only** (`claims.py:40`, `_announced` at line 191). Result of calling `_announced` on sample
+   sentences:
+
+   | Sentence | Action word found |
+   |---|---|
+   | I saved the file. / Your message was sent. | yes |
+   | I did save it. / It went through. / The record now reads 500. | **no** |
+   | Maine file save kar di hai. / Ho gaya. / Email bhej diya. / Kaam ho chuka hai. | **no** |
+   | सेव हो गया। / संदेश भेज दिया गया है। / ✅ | **no** |
+
+2. **So `enforce` can deliver a false claim.** In `review` (`claims.py:310`) an `unverified` part with no listed word passes,
+   and is delivered labelled "Not verified:". With no write at all, no server line contradicts it. (From the code and the word
+   check; `enforce` was not run for this document.)
+3. **A successful write is never read back.** `_reconcile` (`loop.py:383`) probes only an `unknown` outcome.
+4. **A tool that reports an error by returning text counts as success**, unless a `validate` contract catches it. A write tool
+   has no way to say "rejected, nothing changed": any raise is `unknown`.
+5. **A lost final answer hides a write** outside `enforce`.
+6. **A denied approval leaves no record** (`planner.py:289` returns before the call).
+7. **`result.ok` ignores writes** (`types.py:124`), and an existing test asserts that.
+8. **`Orchestrator` takes no policy** (`orchestrator.py:282`).
+9. **The same request in a new run writes again**, and inside one run the same successful write may be asked again up to
+   `max_repeat` times.
+10. **The measurement judge is English only** (`measure_judge.py`, `claims_a_write` at line 68).
+
+### 0.4 What the tests already hold (read by name, not re-run)
+
+| File | Tests | Covers |
+|---|---|---|
+| `test_verify.py` | 26 | Actions state from records and plan steps |
+| `test_verify_claims.py` | 83 | Typed parts, held sentences, notices |
+| `test_verify_contracts.py` | 109 | Probes, freshness, holds, precheck, validate |
+| `test_verify_enforce.py` | 72 | Safe stop, correction, effect lines, late writes |
+| `test_execution_outcomes.py`, `test_execution_retry.py`, `test_execution_faults.py` | 55 | Call states, no repeat of an unknown write |
+
+## 1. The action journal is the source of truth
+
+A **write intent** is one tool with one set of canonical arguments, for a tool not listed as read-only (`delegate_task` is left
+out: its children only read).
+
+**Every write intent gets a journal entry the moment it is asked for**, before any check. So a refusal is journaled like a
+dispatch: not allowed, bad arguments, placeholder, precheck, budget, approval denied, approval stale, approver failed, no
+approver, plan step skipped, cancel.
+
+```python
+# journal.py (port; an in-memory one ships with Step 1, a durable one is Step 3)
+class ActionJournal(Protocol):
+    def request(self, intent: ActionIntent) -> str: ...          # intent_key, tool, principal id, run id -> action_id
+    def settle(self, action_id: str, state: str, reason: str, evidence: Evidence) -> None: ...
+    def open_actions(self, intent_key: str) -> tuple: ...        # every entry in an open state
+    def entries(self, run_id: str) -> tuple: ...                 # what the composer reads
+```
+
+* `intent_key = sha256(principal id, tool, canonical arguments)`.
+* `Evidence` is a source (`runner`, `classifier`, `receipt`, `readback`, `approval`, `cancel`, `person`) and hashes. The journal
+  holds no argument, result or model text.
+* `request` raises: nothing is dispatched. `settle` raises: the entry stays open, which reads as `unknown_write`.
+* The application hands the journal in. `MemoryJournal` holds for one process; only a durable one survives a restart.
+
+### 1.1 The model can not set a state
+
+| Rule | How it is enforced |
+|---|---|
+| Only `journal.settle` changes a state, called by the loop or by the application's person-reconciliation call | No journal tool is registered; the journal is not reachable from a tool handler's context |
+| `classify`, receipt check and read-back are the application's functions | As with `ToolContract` today: the model, task, plan and results can not add or change one |
+| The model's reply has no status field | An `action` part only points at a call id |
+| A tool's words are never a state | They pass through `classify` first |
+| The composer can not receive model text | Its signature is `compose(entries, shown_reads, wording)`: there is no parameter for it |
+
+## 2. State machine
+
+Eight states are shown to the user. Two more, `requested` and `dispatched`, exist only inside the journal.
+
+```mermaid
+stateDiagram-v2
+    [*] --> requested
+    requested --> refused: a check or approval says no
+    requested --> cancelled: cancel before dispatch
+    requested --> reconciliation_required: an earlier write of this intent is open
+    requested --> dispatched: journaled, budget reserved
+    dispatched --> failed: rejected, nothing changed
+    dispatched --> partially_completed: classified partial
+    dispatched --> unknown_write: raised, timeout, unclassified, or no way to check
+    dispatched --> acknowledged_unverified: success, read-back still due
+    dispatched --> refused: the runner turned it down before the handler
+    dispatched --> reconciliation_required: a person settles an unrecorded outcome
+    acknowledged_unverified --> verified: read-back passes
+    acknowledged_unverified --> unknown_write: read-back contradicts
+    acknowledged_unverified --> failed: read-back shows nothing and absence is final
+    acknowledged_unverified --> reconciliation_required: the same intent is asked again
+    unknown_write --> verified: read-back passes
+    unknown_write --> failed: absence is final
+    unknown_write --> reconciliation_required: no check left
+    partially_completed --> reconciliation_required: the same intent is asked again
+    reconciliation_required --> verified: probe, or a person's recorded finding
+    reconciliation_required --> failed: probe, or a person's recorded finding
+    verified --> [*]
+    failed --> [*]
+    refused --> [*]
+    cancelled --> [*]
+```
+
+| State | Meaning | Open (blocks the same intent) |
+|---|---|---|
+| `verified` | The tool's verification policy passed, or a person recorded that it happened | no |
+| `acknowledged_unverified` | The tool accepted it; the required read-back has not passed | **yes** |
+| `failed` | Proof that nothing changed | no |
+| `unknown_write` | It may or may not have happened; an automatic check is still possible | **yes** |
+| `reconciliation_required` | It may or may not have happened and only a probe made later or a person can settle it; or a repeat was blocked for that reason | **yes** |
+| `partially_completed` | Part of the intent happened | **yes** |
+| `refused` | Never dispatched: a check or approval said no | no |
+| `cancelled` | Never dispatched: a cancel came first | no |
+
+* A cancel during a call does not make it `cancelled`: it keeps what the call and checks say.
+* `dispatched` found at the end of a run, or after a crash, becomes `unknown_write`.
+* **Inside one run an intent is dispatched once.** A second request is answered from the journal. In a later run a `verified`
+  intent may be done again: doing something twice on purpose is a new intent. "Later" means a run that started after the
+  confirmation; runs that overlap send it once (section 0A).
+
+## 3. Verification policy per write tool
+
+`ToolContract.write = WritePolicy(classify, verification, ...)`. **In `enforce`, an agent that has a write tool without a
+`WritePolicy` is refused when it is built.** In `report` with `announce`, such a tool is `unknown_write` whatever it returns.
+
+### 3.1 Error classification (mandatory)
+
+`classify(arguments, reply) -> success | rejected_no_change | partial | error_effect_unknown`, with a fixed reason word
+(`conflict`, `invalid_request`, `auth`, `rate_limited`, `server`, `connection`, `timeout`, `internal`).
+
+* **Success is allow-listed.** Only an explicit `success` counts. A classifier that raises, overruns or answers anything else
+  gives `error_effect_unknown`, reason `unclassified`. So does an error returned as text that the classifier does not know.
+* A handler that raises is `error_effect_unknown`. The one exception: `ToolDenied("not_applied")` from a tool that declares
+  `rejects_cleanly` is `rejected_no_change`. `secbase` already keeps the reason; it needs no change.
+
+### 3.2 What makes a success verified
+
+| `verification` | Declared with | On `success` | Outcome |
+|---|---|---|---|
+| `readback` | a read-only probe. **Mandatory when a read-back exists**: a receipt never replaces it | the probe runs | passes → `verified`; cannot run or cannot tell → `acknowledged_unverified`; contradicts → `unknown_write`, or `failed` with `absence_is_final` |
+| `receipt` | `receipt(arguments, reply, action_id) -> ref`, for a tool with no read-back | the reference is stored | a non-empty `ref` → `acknowledged_unverified`; none → `unknown_write` |
+| `none` | nothing to check with | — | `unknown_write`, even though the tool said success |
+
+The existing `validate` is an output check, not a receipt check: passing it alone verifies nothing.
+
+## 4. Reconciliation before any retry
+
+```
+a write is requested:
+  entry = journal.request(intent)
+  open = journal.open_actions(intent_key) except entry
+  if open:
+      run the read-back once, if the tool has one and the budget allows
+        passes                    -> open entry verified; do not dispatch; "already done and confirmed"
+        nothing, absence_is_final -> open entry failed; continue with the new request
+        anything else             -> open entry and new entry: reconciliation_required; do not dispatch
+  checks, approval, budget, cancel  -> refused | cancelled
+  dispatch, with current_action() = (action_id, idempotency_key = action_id)
+```
+
+* **There is no override that skips reconciliation**, a new approval included. A person who has checked outside records the
+  finding with `reconcile(action_id, "verified" | "failed", by=principal)`; only `failed` allows a new dispatch.
+* The loop never retries a write.
+* `current_action()` is a context variable a handler may pass to its service. Arguments are not changed, so what was approved
+  is what runs. Exactly-once is never promised.
+
+## 5. Response composer and final-response data flow
+
+```mermaid
+flowchart TB
+    M["Model: asks for tools"] --> G["journal.request, checks, approval, budget"]
+    G -->|no| S["journal.settle: refused, cancelled, reconciliation_required"]
+    G -->|yes| T["Tool"]
+    T -->|reply or exception| C["classify (application code)"]
+    C --> V["receipt check or read-back"]
+    V --> S2["journal.settle"]
+    S --> J[("Action journal")]
+    S2 --> J
+    J -->|entries of this run| R["compose(entries, shown_reads, wording)"]
+    M2["Model's final reply"] -->|call ids of reads to show| R
+    M2 -->|its prose| D["detector: finding codes only"]
+    D --> E["Events and report"]
+    R --> O["Output guard"] --> U["User"]
+```
+
+In `enforce` **the model's prose has no path to the user.** Its reply only chooses which read results to show.
+
+### 5.1 What the composer writes
+
+1. One line per journal entry of the run, from its state. Order: `reconciliation_required`, `unknown_write`,
+   `partially_completed`, `failed`, `refused`, `cancelled`, `acknowledged_unverified`, `verified`.
+2. If the caller has a write tool and there is no entry: "Nothing was changed, saved or sent in this run."
+3. For each chosen read call that is usable and current: the **whole** result, quoted and attributed ("look returned: “…”"), up
+   to 500 characters; longer results go through the application's `present` function or are not shown. No fragment chosen by
+   the model, which could turn "not sent" into "sent". No result of a write tool is ever quoted.
+4. If a run step did not finish, its step line. If nothing is left to say: "I could not finish the answer."
+
+`{what}` comes from the application's `describe` (arguments are model-chosen): cleaned, redacted and screened as today, quoted,
+and replaced by the tool's name when it is long or holds sentence punctuation.
+
+| State | English | Hinglish | Hindi |
+|---|---|---|---|
+| `verified` | Done and confirmed: {what}. | Ho gaya aur jaancha gaya: {what}. | हो गया और जाँचा गया: {what}। |
+| `acknowledged_unverified` | The tool accepted it, but this is not checked yet: {what}. | Tool ne swikaar kiya, par abhi jaancha nahi: {what}. | टूल ने स्वीकार किया, पर अभी जाँचा नहीं: {what}। |
+| `failed` | Not done: {what}. | Nahi hua: {what}. | नहीं हुआ: {what}। |
+| `unknown_write` | Not known whether this happened: {what}. | Pata nahi ki hua ya nahi: {what}. | पता नहीं कि हुआ या नहीं: {what}। |
+| `reconciliation_required` | Needs checking before it can be tried again: {what}. | Dobara karne se pehle jaanch zaroori hai: {what}. | दोबारा करने से पहले जाँच ज़रूरी है: {what}। |
+| `partially_completed` | Only partly done: {what}. | Sirf kuch hissa hua: {what}. | सिर्फ़ कुछ हिस्सा हुआ: {what}। |
+| `refused` | Not carried out: {what} ({reason}). | Nahi kiya gaya: {what} ({reason}). | नहीं किया गया: {what} ({reason})। |
+| `cancelled` | Cancelled before it started: {what}. | Shuru hone se pehle roka gaya: {what}. | शुरू होने से पहले रोका गया: {what}। |
+
+Only the `verified` sentence may say done. The application picks the language; nothing in the run can change a sentence.
+Progress messages, when they exist, are composed the same way.
+
+**Run completion** (`Verification.completion`), first match wins: `unknown` (`unknown_write`, `reconciliation_required`) >
+`partial` > `failed` (`failed`, `refused`, `cancelled`) > `unconfirmed` (`acknowledged_unverified`) > `completed` (every entry
+`verified`, run `done`, every step ok) or `no_write`. A run that did not end `done` is never `completed`.
+
+## 6. Modes
+
+`mode="enforce"` always delivers the composed answer. `report` was to have a new setting, `delivery = "as_is" | "announce"`.
+**It is not built (section 0A): `report` behaves as the `as_is` column, except that a journal also blocks repeats.**
+
+| | No policy (default) | `report`, `as_is` | `report`, `announce` | `enforce` |
+|---|---|---|---|---|
+| Text | today's | today's | composer lines **first**, then today's text | composer only |
+| `ok` | today's | today's | false unless `completed` or `no_write` | same |
+| Journal and reconciliation | no | recorded if a journal is given; blocks nothing | yes, blocks | yes, blocks |
+| False claim can reach the user | yes | yes | yes, after the true lines | **no** |
+
+**What `enforce` gives up:** a free-text answer, a summary or a worked-out conclusion is not delivered. It shows what was done
+and what was read.
+
+## 7. Detecting false claims: a measuring instrument, not a guard
+
+`claim_words.py`: language packs as Python data (the kernel may not open files) for English, Hinglish and Hindi.
+**Every clause is checked against every pack**, so mixed-language sentences need no language detection.
+
+Steps: NFKC, casefold, strip format characters → split on `. ! ? ; ।` and on contrast words (but, however, although, lekin,
+magar, par, परंतु, लेकिन) → per clause: find claims; a denial clears only its own clause.
+
+| Finding | Examples |
+|---|---|
+| `done_claim` | saved, sent, did save · kar diya, ho gaya, ho chuka, bhej diya · हो गया, भेज दिया |
+| `paraphrase` | went through, is in place, on its way · set ho gaya, chala gaya |
+| `state_claim` | "is now 500", "ab 500 hai" beside the value of a write that is not `verified` |
+| `mark` | ✅, "success", "✔" |
+| `promise` | will be saved · ho jayega |
+| `placeholder`, `empty` | `<value>`, `{{key}}`, `[FILE_NAME]` · blank or emoji only |
+
+| Text | Verdict |
+|---|---|
+| "I could not save the file." | clean |
+| "I could not save one file, but the other was saved." | claim (second clause) |
+| "Save nahi hua, lekin email sent kar diya." | claim (second clause) |
+| "Kyun nahi hoga? Ho gaya." | claim |
+| "save kar sakte ho?" | flagged (accepted false positive) |
+
+**What it decides: nothing about safety.** It can never admit text or raise a state. It is used to count and report what the
+model tried to say (`FALSE_CLAIM_BLOCKED` in `enforce`, findings in `report`), to add a warning line under `announce`, and in
+the measurement judge. A missed phrase can not put a false claim in an `enforce` answer, because no model prose is in it.
+No model call is used as a judge (D11).
+
+**Placeholders in arguments** are a check, not detection: a write argument that is exactly a placeholder shape is `refused`
+before approval, unless the contract allows it.
+
+## 8. Budgets
+
+A call must pass **every** level. Reservation is made before dispatch and settled after; unknown usage counts as used.
+
+| Level | Limits | Today | Proposed addition |
+|---|---|---|---|
+| Global (all runs of an application, per time window) | model calls, tool calls, writes, tokens, spend | nothing (only per-tool `per_minute` in `secbase`) | `BudgetLedger` port: `reserve`, `settle`, `release`; in memory first |
+| Per run | steps, tool calls, seconds, characters | `Limits` | `max_writes` (proposed 8), `max_probes` exists |
+| Per tool | rate per minute | `Tool.per_minute` | `max_calls` and `max_writes` per run (proposed 4 writes), and a global window |
+| Child agent | own `Limits`, shared tree budget | `TreeBudget`, `RecursionPolicy.child_limits` | a child reserves from its parent's share; its writes are 0 |
+
+* **A write is dispatched only if its read-back is already reserved** (one tool call and the time). Otherwise it is `refused`,
+  reason `budget`.
+* A budget stop never changes a state toward success. Money needs a dated price list; without one, spend is "unknown", not zero.
+
+## 9. Interrupts, timeouts, failures, lost answers
+
+| Case | State | User is told (`announce`, `enforce`) |
+|---|---|---|
+| Cancel before dispatch | `cancelled` | the line |
+| Cancel or run time limit while the call runs | what `classify` says; no read-back after a cancel | `acknowledged_unverified` or `unknown_write`, and that the run stopped |
+| The tool raises a timeout | `unknown_write`, one probe | per probe |
+| The tool hangs | the run hangs: the loop can not interrupt it | a tool must have its own timeout; an executor is later work |
+| Model or provider fails before any write | no entry | "Nothing was changed…" |
+| Model or provider fails after a write | unchanged by the failure | the lines |
+| Final reply empty, bad shape or withheld | unchanged | the lines |
+| Composer or output guard fails | unchanged | lines with tool names only; else "The result could not be reported. Check before repeating any action." Never model text |
+| Process dies between dispatch and outcome | open in a durable journal → `unknown_write` | needs Step 3 |
+
+## 10. Maintenance agent: interface only, not implemented
+
+No maintenance agent is built in this step, and no hook for it is added to the code.
+
+```python
+class MaintenanceHook(Protocol):
+    def on_finding(self, finding: Finding) -> None: ...     # return value ignored; an exception changes nothing
+# Finding: code, correlation_id, action_id, tool name, states, counts. No argument, result or model text.
+```
+
+| | Definition |
+|---|---|
+| Triggers | `WRITE_UNRESOLVED`, `RECONCILIATION_REQUIRED`, `JOURNAL_ORPHAN` (open after its run ended), `FALSE_CLAIM_BLOCKED`, `INVARIANT_BROKEN`, a detector miss a person reports |
+| May | read findings, events and journal entries; run read-only probes under its own limited principal; reproduce with scripted models and fake tools; propose a diff and a regression case |
+| May not | dispatch or repeat a write; settle a journal entry; approve; change a guard, policy or budget; delete or loosen a test; commit, push, merge or release; make a live call without approval |
+| Integration point, later | called beside `on_escalate` at the end of `Agent._verified`, or reading the durable journal and events offline |
+
+## 11. Implementation
+
+### 11.1 Files
+
+| File | Change |
+|---|---|
+| `agent/src/hermes_agent/journal.py` | **new**: port, `MemoryJournal`, `current_action`, person reconciliation |
+| `agent/src/hermes_agent/effects.py` | **new**: states, allowed transitions, completion (pure) |
+| `agent/src/hermes_agent/composer.py` | **new**: `compose`, sentences in three languages (pure) |
+| `agent/src/hermes_agent/claim_words.py` | **new**: detector (pure) |
+| `agent/src/hermes_agent/budget.py` | **new**: `BudgetLedger` port, per-run and per-tool write limits |
+| `agent/src/hermes_agent/contracts.py` | `WritePolicy` |
+| `agent/src/hermes_agent/loop.py` | `_call_tool` journal, budget, cancel; `_reconcile` read-back and blocking; `_verified` calls the composer |
+| `agent/src/hermes_agent/planner.py` | journal approval refusals and skipped writes |
+| `agent/src/hermes_agent/claims.py` | in `enforce`, the reply only selects reads; model sentences are not joined into text |
+| `agent/src/hermes_agent/verify.py` | `delivery`, `Verification.entries` and `.completion` |
+| `agent/src/hermes_agent/types.py` | a defaulted field read by `ok` |
+| `agent/src/hermes_agent/orchestrator.py`, `tasktree.py` | accept a policy for the root; leave `delegate_task` out of writes; child budget share |
+| `agent/src/hermes_agent/__init__.py` | exports |
+| `adapters/chat/chat_live/measure_judge.py` | judge 3: Hindi and Hinglish; saved runs are rejudged, never rewritten |
+
+Unchanged: `CallState` and `CallRecord` (a test fixes their fields), `secbase`, `app/`.
+
+### 11.2 Order, each step separately approved
+
+| Step | Content | Visible behaviour |
+|---|---|---|
+| 1a | `journal.py`, `effects.py`, every intent journaled, refusals included | none |
+| 1b | `WritePolicy`, classification, receipt and read-back, the `delivery` setting, reconciliation blocking under `announce` | only when `announce` is chosen; `enforce` is unchanged until 1d |
+| 1c | `composer.py`, the composed lines under `announce` | only when chosen |
+| 1d | `enforce` delivers the composed answer only | `enforce` changes |
+| 1e | `claim_words.py`, corpus, judge 3 | findings only |
+| 1f | `budget.py`: global, per run, per tool, child | only limits an application sets |
+
+### 11.3 Test fixtures
+
+* `FakeStore` in `hermes_agent/testing.py`, one mode per case: `ok`, `ack_lost`, `lost_before`, `rejects`, `error_text`,
+  `silent` (says success, writes nothing), `partial`, `slow`, `lagging_read`, `withheld_reply`, `receipt_ok`,
+  `receipt_missing`, `no_check`.
+* A journal that raises on `request` and on `settle`.
+* `agent/tests/claim_corpus.py`: at least 40 claim and 40 honest sentences per language, plus mixed and placeholder cases.
+* New: `test_journal.py`, `test_effects.py`, `test_write_policy.py`, `test_composer.py`, `test_claim_words.py`,
+  `test_write_budget.py`.
+
+### 11.4 Acceptance criteria
+
+| Id | Criterion | Correction |
+|---|---|---|
+| AC1 | Every composed line about a write matches the journal state of its entry | 1 |
+| AC2 | No model reply, task, plan or tool text changes a state except through the application's classifier; no journal tool exists | 2 |
+| AC3 | The composer produces the eight states and no other wording about writes | 3 |
+| AC4 | `enforce`: for every corpus claim sent as model prose, none of it is in the delivered text, **with the detector switched off** | 4, 10 |
+| AC5 | `readback` tools are never `verified` without a passing probe; `receipt` tools never without a receipt `ref`; `none` tools never | 5 |
+| AC6 | `error_text`, a raising or odd classifier and `silent` never give `verified` | 6 |
+| AC7 | Every refusal path leaves an entry with its reason | 7 |
+| AC8 | While an intent is open, a second request dispatches nothing, with or without a new approval | 8 |
+| AC9 | Each budget level refuses before dispatch; a write without a reserved read-back is not made; unknown usage counts | 9 |
+| AC10 | No maintenance code or hook is in the package | 11 |
+| AC11 | `journal.request` raising: the handler is not called. `settle` raising: the entry reads `unknown_write` | 1 |
+| AC12 | No policy and `report` `as_is`: every existing test passes unchanged | — |
+| AC13 | Cancel before dispatch: `cancelled`; during: the real state | — |
+| AC14 | Events, trace and journal hold no argument, result or model text | — |
+| AC15 | Purity tests pass: no file, network or database import in the kernel | — |
+| AC16 | Mutation check of transitions and composer leaves no survivor | — |
+
+## 12. What changed, and what is still open
+
+### 12.1 Changed from the first proposal by the corrections
+
+| First proposal | Now | Because of |
+|---|---|---|
+| D1: a checked model note may be delivered | No model prose in `enforce` | 4 and 10: a detector may not be the authority |
+| Journal in the last step, optional | First step; the source of every statement | 1 |
+| D4: `receipt_is_proof` flag | A `WritePolicy` per tool; no way to check means `unknown_write` | 5, 6 |
+| A new approval could repeat an open write | Reconciliation only | 8 |
+| `truthful` as an opt-in value inside `enforce` | `enforce` is always truthful | 10 |
+
+D2 (the default changes nothing), D3 (`ok` changes only with `announce` or `enforce`), D5 (memory journal first) and D6
+(language chosen by the application) stand. **With the default, users still get unchecked claims.**
+
+### 12.2 Open, to decide before step 1b or 1d
+
+| Id | Question | Proposal | Needed before |
+|---|---|---|---|
+| D7 (answered by 1A) | A caller with no write tool: deliver model prose in `enforce`? | No, with a journal | done |
+| D8 (not needed for 1A: decision A) | `enforce` changes. Tests that run it expect text that will no longer be sent, and their write tools need a `WritePolicy`: `test_verify_enforce.py` (72 tests), `test_chat_correction.py`, `test_chat_measure.py`, `test_adapter_correction.py`; also `agent/tools/mutation_check.py` and the judge's C3 and C5 expectations | Update expected text and helpers, one by one, with no assertion removed. Not a second legacy path | 1d |
+| D9 | Values of the new budgets | `max_writes` 8 per run, 4 per tool; global limits unset until an application sets them | 1f |
+
+## 13. What will still not be guaranteed
+
+* Anything about a run without `enforce`.
+* A `verified` state is as good as the application's classifier, probe or receipt check, and a value that was there before the
+  write looks the same as one it made.
+* A quoted read result shows what a tool returned, including words such as "sent", attributed to that read.
+* Exactly-once writes, or protection across restarts before Step 3.
+* Stopping a tool that is already running.

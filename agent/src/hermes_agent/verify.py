@@ -19,8 +19,9 @@ The records hold numbers, fixed words and registered tool names: no task, argume
 """
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
+from .composer import LANGUAGES
 from .contracts import ProbeOutcome, ToolContract, Verdict
 from .execution import CallState
 from .types import Stop
@@ -124,6 +125,10 @@ class VerificationPolicy:
     wording: Wording = Wording()
     max_corrections: int = 1                              # read in `enforce` only
     on_escalate: Optional[Callable] = None                # `enforce` only: (principal, Escalation). It can approve nothing
+    # an ActionJournal (journal.py): every write is journaled, verified by its WritePolicy, and in `enforce` the answer is
+    # composed from the journal, none of it from the model's words
+    journal: Any = field(default=None, hash=False, compare=False)
+    language: str = "en"                                  # the composed answer's: "en" | "hinglish" | "hi"
 
     def __post_init__(self):
         if self.mode not in ("report", "enforce"):
@@ -155,6 +160,12 @@ class VerificationPolicy:
             raise ValueError(f"max_claims must be a whole number from 1 to {MAX_CLAIMS}")
         if not isinstance(self.wording, Wording):
             raise ValueError("wording is a Wording")
+        if self.journal is not None and not all(
+                callable(getattr(self.journal, name, None))
+                for name in ("open_run", "close_run", "request", "dispatch", "settle", "claim", "open_actions", "entries")):
+            raise ValueError("journal is an ActionJournal or None")
+        if self.language not in LANGUAGES:
+            raise ValueError(f"language is one of {', '.join(LANGUAGES)}")
 
 
 @dataclass(frozen=True)
@@ -206,6 +217,9 @@ class Verification:
     advice: str = Advice.NONE              # one of Advice
     rejections: tuple = ()                 # Rejection, in order: `enforce` only
     corrections: int = 0                   # further model calls made for a rejected reply
+    entries: tuple = ()                    # journal.ActionRecord of this run, when there is an action journal
+    completion: str = ""                   # an effects.Completion, then; "" without a journal
+    claim_signals: tuple = ()           # claim_words codes of the final reply: a signal, nothing more
 
 
 @dataclass

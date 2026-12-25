@@ -49,6 +49,42 @@ class Probe:
             raise ValueError("args_from and expect are functions")
 
 
+class ReplyClass:
+    """What a write tool's reply means, as the application's `classify` reads it. An error that a tool returns as text is not
+    a success."""
+    SUCCESS = "success"
+    REJECTED = "rejected_no_change"      # turned down, and nothing changed
+    PARTIAL = "partial"
+    ERROR = "error_effect_unknown"
+    ALL = (SUCCESS, REJECTED, PARTIAL, ERROR)
+
+
+@dataclass(frozen=True)
+class WritePolicy:
+    """For a tool with effects, when the agent keeps an action journal. The read-back is the contract's `probe`: when there is
+    one, a write is verified only by it. A receipt is kept as evidence and verifies nothing by itself.
+
+    `classify(arguments, reply_text)` gives a ReplyClass; anything else, or a raise, is ERROR. `receipt(arguments, reply_text,
+    action_id)` gives the service's reference for this write, or "". `rejects_cleanly`: a handler that raises
+    ToolDenied("not_applied") has changed nothing. `absence_is_final`: a read-back that does not find the effect proves that it
+    did not happen and will not happen."""
+    classify: Callable
+    receipt: Optional[Callable] = None
+    operation: str = ""                  # a fixed word for the journal: create, update, send; "" means the tool's name
+    rejects_cleanly: bool = False
+    absence_is_final: bool = False
+
+    def __post_init__(self):
+        if not callable(self.classify):
+            raise ValueError("classify is a function")
+        if self.receipt is not None and not callable(self.receipt):
+            raise ValueError("receipt is a function or None")
+        if not isinstance(self.operation, str) or len(self.operation) > 40:
+            raise ValueError("operation is a short word")
+        if not isinstance(self.rejects_cleanly, bool) or not isinstance(self.absence_is_final, bool):
+            raise ValueError("rejects_cleanly and absence_is_final are True or False")
+
+
 @dataclass(frozen=True)
 class ToolContract:
     """What the application knows about one tool. Every part is optional."""
@@ -58,6 +94,7 @@ class ToolContract:
     probe: Optional[Probe] = None                  # for a tool with effects
     max_age_seconds: Optional[float] = None        # how long a read stays usable
     describe: Optional[Callable] = None            # (arguments) -> a short phrase for the server's sentence about a write
+    write: Optional[WritePolicy] = None            # for a tool with effects, read when there is an action journal
 
     def __post_init__(self):
         for name in ("resources", "precheck", "validate", "describe"):
@@ -65,6 +102,8 @@ class ToolContract:
                 raise ValueError(f"{name} is a function or None")
         if self.probe is not None and not isinstance(self.probe, Probe):
             raise ValueError("probe is a Probe or None")
+        if self.write is not None and not isinstance(self.write, WritePolicy):
+            raise ValueError("write is a WritePolicy or None")
         age = self.max_age_seconds
         if age is None:
             return
@@ -172,5 +211,5 @@ class Freshness:
         return frozenset(out)
 
 
-__all__ = ["ToolContract", "Probe", "ProbeOutcome", "RunView", "Verdict", "Freshness", "bounded", "verdict_of", "resources_of",
+__all__ = ["ToolContract", "WritePolicy", "ReplyClass", "Probe", "ProbeOutcome", "RunView", "Verdict", "Freshness", "bounded", "verdict_of", "resources_of",
            "copy_of", "CUT_MARK", "MAX_AGE_SECONDS", "MAX_RESOURCES", "MAX_RESOURCE_CHARS"]

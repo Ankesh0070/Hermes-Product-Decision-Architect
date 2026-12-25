@@ -40,7 +40,7 @@ flowchart TB
 | `baseline/` (`secbase`) | Screening, redaction, tool allow-list, output guard, security events | Standard library | Built |
 | `agent/` (`hermes_agent`) | The kernel: loop, plan, approval, budgets, verification, delegation, and the **ports** below | Standard library, `secbase` | Built, ports planned |
 | `adapters/claude`, `adapters/chat` | A model provider behind the model contract | The kernel | Built |
-| A store package | Durable implementations of the ports | The kernel | Planned |
+| `agent/` (`hermes_store`) | Durable implementations of the ports; today the action journal in one file | The kernel | Started |
 | Tool packages | File, code and application tools | The kernel | Planned |
 | An interface package | Intake, progress, approval, delivery | The kernel | Planned |
 | Domain modules | Workflows such as product decisions | The kernel | Planned (`app/` does not use the kernel today) |
@@ -99,7 +99,8 @@ A terminal state is never rewritten. A resumed run is a new run that links to th
 
 ## 5. One action with an effect
 
-This path is the centre of the design. Steps marked (new) do not exist yet.
+This path is the centre of the design. Steps marked (new) were added by Step 1A, and happen only when the application gives the
+agent an action journal ([STEP1_WRITE_TRUTH_DESIGN.md](STEP1_WRITE_TRUTH_DESIGN.md) section 0A). Project identity is not built.
 
 ```mermaid
 sequenceDiagram
@@ -126,9 +127,9 @@ Rules:
 * **No intent record, no dispatch.** If the journal can not be written, the action is not made.
 * **An intent without an outcome is unknown.** After a crash it is probed before anything like it is made again; without a
   probe the run stops and says so.
-* **Repeats across runs.** An unresolved action blocks the same action (project, tool, canonical arguments) until it is
-  reconciled or the person approves it again knowing that. A confirmed action does not block: doing something twice on purpose
-  is a new intent.
+* **Repeats across runs.** An open action blocks the same action (caller, tool, canonical arguments; later also project) until
+  it is read back or a person records what happened. A new approval does not skip this. A confirmed action does not block a run that starts after it: doing
+  something twice on purpose is a new intent. Runs that overlap send it once.
 * **Idempotency key** is passed on where the tool supports one. Exactly-once is not assumed anywhere.
 * **The final text is built from the records** for every effect. What the model says about an action is not evidence.
 
@@ -136,11 +137,19 @@ Rules:
 
 Proposed shapes; names and fields are settled by the design of the increment that builds them.
 
+`ActionJournal` is built (`journal.py`, with a `MemoryJournal`, and `hermes_store.FileJournal` on disk); the others are
+proposals.
+
 ```python
 class ActionJournal(Protocol):
-    def intend(self, intent: ActionIntent) -> str: ...                    # returns action_id; raising stops the call
-    def settle(self, action_id: str, state: str, receipt_ref: str = "") -> None: ...
-    def open_actions(self, project_id: str) -> tuple: ...                 # intended or unknown, not yet reconciled
+    def open_run(self, run_id, *, kind="run", parent_run_id="", principal_id="") -> RunRecord: ...
+    def close_run(self, run_id, *, stop, steps_ok=True, unrecorded=False) -> RunRecord: ...   # completion is derived
+    def request(self, *, intent_key, run_id, principal_id, tool_name, operation, target, call_n=0) -> ActionRecord: ...
+    def dispatch(self, action_id, *, approval_state="not_required") -> ActionRecord: ...   # raising stops the call
+    def settle(self, action_id, state, *, error_class="", receipt="", readback="", evidence=(), approval_state="") -> ActionRecord: ...
+    def claim(self, action_id, sentence) -> None: ...
+    def open_actions(self, intent_key) -> tuple: ...                      # sent and not settled
+    def entries(self, run_id) -> tuple: ...
 
 class RecordStore(Protocol):
     def save(self, project_id: str, record: Record) -> int: ...           # returns the new version; history is kept
@@ -161,7 +170,7 @@ class ProgressSink(Protocol):
 | GoalContract | `Plan.goal` | Deliverables, constraints, acceptance criteria, assumptions, authority |
 | Run | `RunResult`, `TreeResult` | Run id, project, state, plan version, provider, checkpoint |
 | PlanStep | `plan.PlanStep` | Expected output, verification rule, side-effect class, estimate |
-| Action | `CallRecord` | Action id, target, approval reference, idempotency key, receipt |
+| Action | `CallRecord`, and `ActionRecord` when there is a journal | Approval reference, project |
 | Observation | `CallRecord`, `TraceStep` | Timestamps, error class, evidence references |
 | Verification | `verify.CheckRecord` | Verifier version, kept beyond the run |
 | Approval | `ApprovalRequest` and its hash | Scope, validity, limits, the decision, kept |
@@ -176,16 +185,17 @@ Arguments, results and model text stay out of events and traces, as today. A sto
 
 | Level (V-02) | How it is shown |
 |---|---|
-| Planned, attempted, acknowledged | New states of an action record |
+| Planned, attempted, acknowledged | States of an action record (`effects.WriteState`) |
 | Observed | A read in this run that is still current |
 | Verified | A write its contract or probe confirms: "Done and confirmed" |
 | Unresolved | "Not known whether this happened", never upgraded by inference |
 
 * **Report** (the default when a policy is given) records findings and delivers the reply as before. **Enforce** is opt-in and
   never delivers a reply that fails a check. With no policy nothing is checked.
-* **Open problem.** Outside enforce a false or missing statement about a write reaches the user. The proposal is a separate,
-  explicit delivery option that appends the server's lines about effects and sets `ok` to false while a write is unknown. It is
-  off by default, so report mode does not change silently.
+* **With an action journal**, `enforce` composes the answer from the journal and sends none of the model's words, and `ok` is
+  false unless every write is verified.
+* **Open problem.** Without a journal, and in report mode, a false or missing statement about a write still reaches the user.
+  The proposal is an explicit delivery option that puts the server's lines first; it is not built.
 
 ## 9. Models and providers
 
@@ -256,7 +266,7 @@ Each increment needs its own design and approval, and keeps the invariants of se
 |---|---|---|
 | 1 | Say what happened: effects and unknown writes told to the user | A-03, R-03, R-04 |
 | 2 | Retry by kind; placeholder check in approval | R-01, A-02 |
-| 3 | Action journal port and first store; resume; audit of effects | R-02, A-04, S-04 |
+| 3 | Resume and audit of effects (the journal port and a one-file disk store came with step 1A) | R-02, A-04, S-04 |
 | 4 | Project identity and memory | M-01 to M-05 |
 | 5 | Goal contract and replanning | U-01, U-03 |
 | 6 | File tools and artifacts; then a sandbox and code execution | T-02, T-03 |
@@ -267,8 +277,8 @@ Each increment needs its own design and approval, and keeps the invariants of se
 
 | Decision | Proposal | Needed before |
 |---|---|---|
-| Delivery option of section 8 | A new option, off by default | Step 1 |
-| Where the journal and records live | SQLite from the standard library, in the store package; no new dependency | Step 3 |
+| Delivery option of section 8 for report mode | A new option, off by default | The next part of step 1 |
+| Where records live (the journal is one JSON file in `hermes_store` today) | SQLite from the standard library, in the store package; no new dependency | Step 3 |
 | What is kept, and for how long | No raw arguments or results until decided | Step 3 |
 | Remembered approvals (A-01) | Keep "ask every time" until a scope format is designed | Step 3 |
 | First interface | A command line | Before interface work |

@@ -119,8 +119,11 @@ class RunResult:
     plan_hash: str = ""                    # planned runs: the fingerprint of the accepted plan
     call_records: tuple = ()               # execution.CallRecord, one per attempt, in order
     verification: Any = None               # verify.Verification, when the agent was given a VerificationPolicy
+    completion: str = ""                   # effects.Completion of the run's writes, when there is an action journal
 
     @property
     def ok(self) -> bool:
-        """A final answer, and - for a planned run - every step of the plan carried out."""
-        return self.stop == Stop.DONE and all(status == "ok" for _step, status in self.outcomes)
+        """A final answer, and - for a planned run - every step of the plan carried out. With an action journal, also every
+        write verified: one that failed, was refused or cancelled, or is not known is no success."""
+        return (self.stop == Stop.DONE and self.completion in ("", "completed", "no_write")
+                and all(status == "ok" for _step, status in self.outcomes))

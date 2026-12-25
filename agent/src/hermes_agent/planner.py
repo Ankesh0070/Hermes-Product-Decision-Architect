@@ -23,6 +23,7 @@ from secbase.core import envelope, events, outputguard, redaction, screening
 from secbase.core.tools import ToolRunner
 
 from .approval import ApprovalRequest, Approver, PlanPolicy, approval_payload, binding_of
+from .effects import WriteState
 from .loop import BASE_PROMPT, CLAIMS_PROMPT, Agent, _State
 from .plan import Plan, PlanError, PlanStep, arguments_fit, bound_paths, build_plan, parse_document
 from .types import Message, RunResult, Stop, Turn
@@ -82,8 +83,7 @@ class PlannedAgent(Agent):
     def run(self, principal: Any, task: Any, *, correlation_id: str = "", cancel: Optional[Callable[[], bool]] = None) -> RunResult:
         cid = correlation_id or events.new_correlation_id()
         pid = None if principal is None else str(getattr(principal, "id", principal))[:64]
-        st = _State(self.clock())
-        st.principal = principal
+        st = self._begin(principal, cid, pid)
         safe, why = self._prepare_task(task, cid, pid)
         if safe is None:
             return self._verified(st, self._finish(st, Stop.REFUSED, why, cid, pid), cid, pid)
@@ -104,6 +104,7 @@ class PlannedAgent(Agent):
         def ended(result: RunResult) -> RunResult:
             st.unfinished = unfinished()
             result = dataclasses.replace(result, outcomes=tuple(outcomes), plan_hash=plan.hash)
+            self._journal_unsent(st, plan, dict(outcomes), result.stop, cid, pid)
             return self._verified(st, result, cid, pid, plan.order)
 
         for step in plan.order:
@@ -144,6 +145,26 @@ class PlannedAgent(Agent):
         if answer.stop == Stop.DONE and any(status != "ok" for _id, status in outcomes):
             answer = dataclasses.replace(answer, detail="incomplete")
         return answer
+
+    def _journal_unsent(self, st: _State, plan: Plan, status: dict, stop: str, cid: str, pid: Optional[str]) -> None:
+        """A write the plan asked for that never reached the loop's one call (no approval, a step skipped, a run that ended)
+        is journaled too, as refused or cancelled, so the answer says that it was not carried out."""
+        if self._journal is None:
+            return
+        for step in plan.order:
+            if step.kind != "fixed_call" or step.number in st.journaled or not self._journals(step.call_name):
+                continue
+            action = self._request_write(st, step.call_name, step.arguments(), step.number, cid, pid)
+            if action is None:
+                continue
+            asked = st.approvals.get(step.number, "")
+            if asked and asked != "granted":
+                self._settle(action, WriteState.REFUSED, cid, pid, error_class=asked,
+                             approval_state="denied" if asked == "denied" else asked)
+                continue
+            state = WriteState.CANCELLED if stop == Stop.CANCELLED else WriteState.REFUSED
+            why = "cancelled" if state == WriteState.CANCELLED else status.get(step.id, "stopped")
+            self._settle(action, state, cid, pid, error_class=why if why != "ok" else "stopped", approval_state="not_asked")
 
     @staticmethod
     def _evidence(st: _State, plan: Plan, report: list) -> set:
@@ -217,6 +238,7 @@ class PlannedAgent(Agent):
         unmet: set = set()                                  # tools of this step whose last call was refused
         broken: set = set()                                 # read-only tools of this step whose last call failed
         unknown = False                                     # a call may or may not have happened: never a success after it
+        unconfirmed = False                                 # a journaled write was accepted and is not read back
         while True:
             over = self._before_model(st, cancel)
             if over:
@@ -231,6 +253,8 @@ class PlannedAgent(Agent):
                     return not_done("call_refused")
                 if unmet:                                              # part of what it needed was refused and never made good
                     return not_done("call_refused")
+                if unconfirmed:                                        # nothing that depends on it may take it as done
+                    return not_done("not_confirmed")
                 result = self._step_result(text, cid, pid)
                 if withheld or result is None:                         # it ran, but what came of it can not be relied on
                     return not_done("withheld")
@@ -256,6 +280,8 @@ class PlannedAgent(Agent):
                     broken.add(name)
                 elif outcome == "unknown":
                     unknown = True
+                elif outcome == "unconfirmed":
+                    unconfirmed = True
                 else:
                     succeeded += 1
                     withheld += outcome == "withheld"
@@ -290,7 +316,8 @@ class PlannedAgent(Agent):
         # deciding takes time and the caller may have given up: _call_tool looks at cancel and the clock again before it runs
         stop, _message, outcome, result = self._call_tool(st, principal, step.call_name, step.arguments(), sig, cancel, cid, pid,
                                                           step.number, (step.call_name,), refuse)
-        not_done = {"failed": "call_failed", "unknown": "call_failed", "denied": "call_refused"}
+        not_done = {"failed": "call_failed", "unknown": "call_failed", "denied": "call_refused",
+                    "unconfirmed": "not_confirmed"}
         status = {**not_done, "withheld": "withheld", "": "stopped"}.get(outcome, "ok")
         return status, result[: self.limits.max_step_result_chars], stop
 
@@ -331,6 +358,7 @@ class PlannedAgent(Agent):
         else:
             self._event(APPROVAL_GRANTED if answer else APPROVAL_DENIED, cid, pid, step=step.number, tool=step.call_name)
         outcome = "stale" if stale else "granted" if answer else "denied"
+        st.approvals[step.number] = outcome if self.approver is not None else "no_approver"
         self._trace(st, "approval", step.call_name, outcome, 0, began, step.number)
         return answer
 
