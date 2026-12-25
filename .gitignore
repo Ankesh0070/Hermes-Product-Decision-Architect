@@ -37,3 +37,6 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .venv/
+
+# --- live measurement results: model text, kept local (agent/docs/V3B_LIVE_MEASUREMENT_PLAN.md) ---
+measure-results/
