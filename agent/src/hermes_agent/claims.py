@@ -1,7 +1,8 @@
 """What the final answer says, checked against what the run did. Plain data and fixed rules: no I/O, no model call, no tool call.
 
-docs/SELF_VERIFICATION_V3_DESIGN.md is the design; this is its step V3a, which only reports. The reply is typed parts, and the
-answer is built from them: there is no text beside the parts that goes unread.
+docs/SELF_VERIFICATION_V3_DESIGN.md is the design; this is its step V3a, and what V3b adds (docs/V3B_ENFORCE_DESIGN.md). The
+reply is typed parts, and the answer is built from them: there is no text beside the parts that goes unread. Nothing here acts:
+in `enforce` it is the loop that refuses a reply this finds fault with.
 
   * `action` - the model only points at a call; the sentence is written here, from the records. It is about the write, not the
     attempt: every call that asked for the same thing is read together, and anything open makes it "not known".
@@ -26,11 +27,12 @@ from .contracts import ProbeOutcome, Verdict, bounded
 from .execution import CallState
 from .plan import PlanError, parse_document
 from .unambiguous import _mixed_word
-from .verify import ClaimsState, Wording, _doubt
+from .verify import ClaimsState, PartState, Wording, _doubt
 
 MAX_EVIDENCE = 8                         # evidence ids, and values, of one part
 MAX_VALUE_CHARS = 200
 MAX_PHRASE_CHARS = 200
+MAX_LINES = 20                           # the server's own lines in one answer of `enforce`; the rest are only counted
 _KEYS = {"observed": {"kind", "text", "evidence", "values"}, "action": {"kind", "evidence", "text"},
          "derived": {"kind", "text", "evidence", "values"}, "unverified": {"kind", "text"}}
 
@@ -52,6 +54,10 @@ class WriteOutcome:
     REPORTED = "reported"                # the tool said so and nothing checked it
     NOT_DONE = "not_done"
     NOT_KNOWN = "not_known"
+
+
+# what is not known first: the limit on the server's lines must never drop it for something that is settled
+_ORDER = (WriteOutcome.NOT_KNOWN, WriteOutcome.NOT_DONE, WriteOutcome.REPORTED, WriteOutcome.CONFIRMED)
 
 
 @dataclass(frozen=True)
@@ -225,14 +231,60 @@ def writes(records: tuple, signatures: tuple, notes: tuple, effectful: Callable[
             outcome = WriteOutcome.NOT_DONE
         last = calls[-1][0]
         out[signature] = (outcome, what(last.tool, signature), last)
-    # two different writes that would be described alike are told apart by the call: "done" must not read as being about both
-    said_by = [said for _o, said, _r in out.values()]
+    return _apart(out)
+
+
+def _apart(rows: Mapping) -> dict:
+    """Two different writes that would be described alike are told apart by the call: "done" must not read as being about both."""
+    said_by = [said for _o, said, _r in rows.values()]
     return {signature: (outcome, f"{said} (call {last.n})" if said_by.count(said) > 1 else said, last)
-            for signature, (outcome, said, last) in out.items()}
+            for signature, (outcome, said, last) in rows.items()}
 
 
 def sentence(wording: Wording, outcome: str, what: str) -> str:
     return getattr(wording, outcome).format(what=what)
+
+
+def effect_lines(done: Mapping, named: frozenset, unfinished: tuple, wording: Wording, plain: bool = False) -> list:
+    """What `enforce` says itself: every write that `named` does not hold, whatever became of it, and every plan step that did
+    not finish. `plain` names each call by its tool, for when the described phrases can not be sent."""
+    if plain:
+        done = _apart({signature: (outcome, last.tool, last) for signature, (outcome, _said, last) in done.items()})
+    lines = [sentence(wording, outcome, said) for wanted in _ORDER for signature, (outcome, said, _r) in done.items()
+             if outcome == wanted and signature not in named]
+    lines += [wording.step.format(n=n, why=status.replace("_", " ")) for n, status in unfinished]
+    if len(lines) > MAX_LINES:
+        lines = lines[:MAX_LINES] + [wording.more.format(n=len(lines) - MAX_LINES)]
+    return lines
+
+
+# ------------------------------------------------------------------------------------------------ what a review found
+def part_state(codes) -> str:
+    """The PartState of one part, from all of its codes."""
+    found = set(codes)
+    if found & set(_CONTRADICTING):
+        return PartState.CONTRADICTED
+    if "stale" in found:
+        return PartState.STALE
+    if "incomplete_evidence" in found:
+        return PartState.INCOMPLETE
+    for state, passing in ((PartState.REPORTED, {"backed", "reported"}), (PartState.DECLARED, {"derived", "unverified"}),
+                           (PartState.VERIFIED, {"confirmed", "not_done", "not_known"})):
+        if found and found <= passing:
+            return state
+    return PartState.UNSUPPORTED
+
+
+def failures(checks: tuple) -> tuple:
+    """(part number, code, PartState) of each check that did not pass."""
+    bad = [(number, code) for number, verdict, code in checks if verdict == Verdict.FAILED or code == "check_error"]
+    return tuple((number, code, part_state(c for n, c in bad if n == number)) for number, code in bad)
+
+
+def violation(review: "Review") -> bool:
+    """Is this a reply that `enforce` may not deliver? A check that broke has shown nothing, so it is one."""
+    return (review.state in (ClaimsState.CONTRADICTED, ClaimsState.UNSUPPORTED)
+            or any(code == "check_error" for _n, _v, code in review.checks))
 
 
 # ------------------------------------------------------------------------------------------------ the checks
@@ -257,13 +309,16 @@ def _left_out(done: Mapping, named: set, unfinished: tuple, wording: Wording) ->
 
 def review(reply: str, *, records: tuple, signatures: tuple, notes: tuple, given: frozenset, stale: Callable[[int], str],
            effectful: Callable[[str], bool], what: Callable[[str, str], str], task: str, wording: Wording, max_chars: int,
-           max_parts: int, unfinished: tuple = ()) -> Review:
+           max_parts: int, unfinished: tuple = (), enforce: bool = False) -> Review:
     """Check one final reply. `records`, `signatures` and `notes` are the run's, in one order; `given` the numbers of the calls
     this reply was told about; `stale(n)` why a result is no longer current, or ""; `unfinished` (number, status) of each plan
     step that did not finish.
 
     One thing is not only reported: while a write is not done or not known, or a step did not finish, a sentence of the model's
-    that announces an action or a check is not delivered. Only an `observed` sentence that passed may still say that it looked."""
+    that announces an action or a check is not delivered. Only an `observed` sentence that passed may still say that it looked.
+
+    With `enforce` the answer also labels what the model says it has not checked, says every write no part spoke of, and a reply
+    with no parts fails."""
     done = writes(records, signatures, notes, effectful, what)
     pending = bool(unfinished) or any(o in (WriteOutcome.NOT_DONE, WriteOutcome.NOT_KNOWN) for o, _w, _r in done.values())
     parts = parse_reply(reply, max_chars, max_parts)
@@ -276,6 +331,9 @@ def review(reply: str, *, records: tuple, signatures: tuple, notes: tuple, given
             return Review(" ".join(_left_out(done, set(), unfinished, wording)), ClaimsState.UNSUPPORTED, tuple(checks),
                           writes=done)
         return Review(reply, ClaimsState.UNSUPPORTED, tuple(checks), writes=done)
+
+    if enforce and not parts:                               # an answer that says nothing has not been checked
+        return Review("", ClaimsState.UNSUPPORTED, ((0, Verdict.FAILED, "no_parts"),), writes=done)
 
     by_id = {f"call_{r.n}": (r, s, n) for r, s, n in zip(records, signatures, notes) if r.n in given}
     task_text = _norm(task, "NFKC")
@@ -345,7 +403,8 @@ def review(reply: str, *, records: tuple, signatures: tuple, notes: tuple, given
             if hold:
                 held = True
             else:
-                sentences.append(part.text.strip())
+                label = f"{wording.label} " if enforce and part.kind != "observed" else ""
+                sentences.append(label + part.text.strip())
 
         codes = list(dict.fromkeys(codes))
         if codes:
@@ -369,7 +428,9 @@ def review(reply: str, *, records: tuple, signatures: tuple, notes: tuple, given
         state = ClaimsState.SUPPORTED
     else:
         state = ClaimsState.UNCHECKED
-    if held:
+    if enforce:
+        sentences += effect_lines(done, frozenset(named), unfinished, wording)
+    elif held:
         sentences += _left_out(done, named, unfinished, wording)
     return Review(" ".join(sentences) or wording.nothing, state, tuple(checks), frozenset(named), done)
 
@@ -392,4 +453,5 @@ def notices(*, done: Mapping, named: frozenset, read_failures: tuple, steps: tup
 
 
 __all__ = ["Notice", "Part", "Review", "WriteOutcome", "parse_reply", "review", "notices", "writes", "phrase", "holds", "unchecked",
+           "effect_lines", "part_state", "failures", "violation", "MAX_LINES",
            "ACTION_WORDS", "CHECK_WORDS", "SERVER_WORDS"]

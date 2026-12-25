@@ -56,10 +56,27 @@ Agent(model, runner, execution=ExecutionPolicy(read_only_tools=frozenset({"read_
 checks each one ([the V3 design](docs/SELF_VERIFICATION_V3_DESIGN.md)). The sentence about a write is written by the server from
 the records. A sentence the model wrote is checked against its evidence and is never `verified`, however well it is backed.
 
-It **reports**; it is not a gate. An answer with a wrong figure is still delivered, with `claims` `contradicted` and `ok` `True`:
-read `verification.claims`, `advice` and `notices` and decide what to show. The one exception: while a write is not done or not
+By default it **reports**; it is not a gate. An answer with a wrong figure is still delivered, with `claims` `contradicted` and
+`ok` `True`: read `verification.claims`, `advice` and `notices` and decide what to show. The one exception: while a write is not done or not
 known, or a plan step did not finish, a sentence of the model's that announces an action or a check is left out. That rests on
 a word list (English; add your own with `Wording`), so it can be passed by paraphrase.
+
+### Refusing an answer that fails (`enforce`)
+
+```python
+VerificationPolicy(mode="enforce", require_claims=True, contracts=contracts,
+                   max_corrections=1,          # 0 to 2 further model calls
+                   on_escalate=None)           # (principal, Escalation): told, never asked
+```
+
+Off unless asked for ([design](docs/V3B_ENFORCE_DESIGN.md)). A reply with a failed check is never delivered. The model may be
+asked again, and from then on only tools listed as read-only, needing no approval, are run. If it still fails, or a budget runs
+out, or a check breaks, the run stops `Stop.UNVERIFIED` and the text is a fixed sentence plus one line for every write and every
+unfinished plan step. A delivered answer labels the model's unchecked sentences "Not verified:" and says any write it left out.
+It checks evidence, not meaning, and a sentence the model wrote is still never `verified`.
+
+It has been tested with scripted and fake models only. Measure it on your own model before relying on it: a model that often
+misses the reply shape will have good runs stopped.
 
 ## Delegating to a child run
 

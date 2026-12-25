@@ -1,8 +1,8 @@
 """Self-verification V3a (docs/SELF_VERIFICATION_V3_DESIGN.md): the answer is typed parts, checked against what the run did. It
 reports; it changes no stop and asks the model nothing more. Offline.
 
-VC numbers are those of section 12 of the design. VC18 to VC29 are written there for `enforce`, which is not built: here they
-check what `report` does in the same situation. C1 to C8 are the runs of section 2.
+VC numbers are those of section 12 of the design. VC18 to VC29 are written there for `enforce`: here they check what `report`
+does in the same situation, and test_verify_enforce.py checks `enforce`. C1 to C8 are the runs of section 2.
 """
 import json
 import random
@@ -530,8 +530,8 @@ def test_vc25_a_run_that_ends_without_an_answer_still_says_what_is_open(how):
     assert SECRET not in result.text
 
 
-def test_vc26_there_is_no_escalation_callback_yet_and_the_event_is_as_before():
-    with pytest.raises(TypeError):
+def test_vc26_report_mode_takes_no_escalation_callback_and_the_event_is_as_before():
+    with pytest.raises(ValueError):
         VerificationPolicy(on_escalate=print)
     app = claimed(use(put()), reply(act(1)), store=Store(put=["lost"]))
     app.run()
@@ -545,7 +545,7 @@ def test_vc27_a_cancelled_run_is_cancelled_and_has_its_notices():
 
 
 @pytest.mark.parametrize("build", [
-    lambda: VerificationPolicy(mode="enforce"), lambda: VerificationPolicy(mode="enforce", require_claims=True),
+    lambda: VerificationPolicy(mode="enforce"), lambda: VerificationPolicy(mode="enforce", require_claims=1),
     lambda: VerificationPolicy(require_claims=1), lambda: VerificationPolicy(require_claims="yes"),
     lambda: VerificationPolicy(max_claims=0), lambda: VerificationPolicy(max_claims=51), lambda: VerificationPolicy(max_claims=True),
     lambda: VerificationPolicy(max_claims=1.5), lambda: VerificationPolicy(max_claims=float("nan")),

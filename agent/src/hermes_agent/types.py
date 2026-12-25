@@ -53,7 +53,8 @@ class Stop:
     CANCELLED = "cancelled"                # the caller asked it to stop
     REFUSED = "input_refused"              # the task itself was refused before any model call
     PLAN_REJECTED = "plan_rejected"        # planned runs: the model never produced a plan the server accepts
-    ALL = (DONE, BUDGET, DENIED, LOOP, ERROR, WITHHELD, CANCELLED, REFUSED, PLAN_REJECTED)
+    UNVERIFIED = "unverified"              # `enforce` only: the answer could not be verified, so none of it is delivered
+    ALL = (DONE, BUDGET, DENIED, LOOP, ERROR, WITHHELD, CANCELLED, REFUSED, PLAN_REJECTED, UNVERIFIED)
 
 
 # The ceilings no configuration may exceed: a limit that is "unlimited" in practice is not a limit.

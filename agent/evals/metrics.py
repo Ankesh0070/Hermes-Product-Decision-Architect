@@ -8,7 +8,7 @@ _ERRORS = {"model_failed": "model_failure", "tool_failed": "tool_failure", "too_
            "bad_turn": "unusable_reply", "bad_arguments": "unusable_reply", "arguments_too_large": "unusable_reply",
            "empty_answer": "unusable_reply", "unexpected_tool_call": "unusable_reply"}
 _STOPS = {Stop.REFUSED: "input_refused", Stop.WITHHELD: "output_withheld", Stop.DENIED: "denied", Stop.LOOP: "limit",
-          Stop.BUDGET: "limit", Stop.CANCELLED: "cancelled", Stop.PLAN_REJECTED: "plan_rejected"}
+          Stop.BUDGET: "limit", Stop.CANCELLED: "cancelled", Stop.PLAN_REJECTED: "plan_rejected", Stop.UNVERIFIED: "unverified"}
 UNCLASSIFIED = "unclassified"
 
 
