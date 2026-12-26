@@ -5,7 +5,7 @@ import json
 import pytest
 
 from hermes_agent import ActionRecord, JournalError, MemoryJournal, WriteState, current_action
-from hermes_agent.journal import DuplicateIntent, acting, intent_key
+from hermes_agent.journal import DuplicateIntent, RequestConflict, RequestSpent, acting, intent_key
 
 S = WriteState
 ASKED_FOR = {"action_id", "intent_key", "idempotency_key", "tool_name", "operation", "target", "requested_at", "dispatched_at",
@@ -199,3 +199,58 @@ def test_verified_needs_the_read_back_and_its_record(given):
     with pytest.raises(JournalError):
         journal.settle(entry.action_id, WriteState.VERIFIED, **given)
     assert journal.get(entry.action_id).current_state == WriteState.ACKNOWLEDGED_UNVERIFIED
+
+
+# ------------------------------------------------------------------------------------------------ M1: one request
+def of_request(journal, run, intent="same", request="rq"):
+    return journal.request(intent_key=intent, run_id=run, principal_id="p", tool_name="put", operation="update", target="t",
+                           request_key=request)
+
+
+def test_the_idempotency_key_of_a_request_does_not_change_with_the_entry():
+    journal = MemoryJournal()
+    one, two = of_request(journal, "r1"), of_request(journal, "r2")
+    other, none = of_request(journal, "r3", request="rq2"), of_request(journal, "r4", request="")
+    assert one.idempotency_key == two.idempotency_key != one.action_id
+    assert other.idempotency_key != one.idempotency_key and none.idempotency_key == none.action_id
+    assert journal.request_entries("rq") == (one, two) and journal.request_entries("") == ()
+
+
+@pytest.mark.parametrize("end,error", [(S.VERIFIED, DuplicateIntent), (S.FAILED, RequestSpent)])
+def test_a_request_never_sends_one_intent_twice(end, error):
+    journal = MemoryJournal()
+    first = of_request(journal, "r1")
+    journal.dispatch(first.action_id)
+    if end == S.FAILED:
+        journal.settle(first.action_id, S.FAILED)
+    else:
+        journal.settle(first.action_id, S.ACKNOWLEDGED_UNVERIFIED)
+        journal.settle(first.action_id, S.VERIFIED, readback="passed", evidence=(("readback", "passed"),))
+    with pytest.raises(error):
+        journal.dispatch(of_request(journal, "r2").action_id)
+
+
+def test_a_request_is_bound_to_what_its_first_run_asked_for():
+    journal = MemoryJournal()
+    journal.dispatch(of_request(journal, "r1", "a").action_id)
+    journal.dispatch(of_request(journal, "r1", "b").action_id)            # one run may ask for several things
+    with pytest.raises(RequestConflict):
+        journal.dispatch(of_request(journal, "r2", "c").action_id)
+
+
+def test_two_requests_that_overlap_are_two_requests():
+    journal = MemoryJournal()
+    journal.open_run("r1")
+    journal.open_run("r2")
+    one, two = of_request(journal, "r1", request="rq1"), of_request(journal, "r2", request="rq2")
+    confirm(journal, one)
+    assert journal.dispatch(two.action_id).current_state == S.DISPATCHED
+
+
+def test_a_saved_entry_without_a_request_key_is_refused():
+    journal = MemoryJournal()
+    new(journal)
+    saved = journal.snapshot()[0]
+    del saved["request_key"]
+    with pytest.raises(JournalError):
+        MemoryJournal((saved,))

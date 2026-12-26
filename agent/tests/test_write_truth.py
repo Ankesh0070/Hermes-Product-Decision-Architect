@@ -16,7 +16,7 @@ from hermes_agent import (Agent, Completion, ExecutionPolicy, Limits, MemoryJour
                           ReplyClass, Stop, ToolContract, Verdict, VerificationPolicy, VerificationStatus, WritePolicy, WriteState,
                           current_action)
 from hermes_agent import composer
-from hermes_agent.journal import JournalError, intent_key
+from hermes_agent.journal import JournalError
 from hermes_agent.testing import ScriptedApprover, ScriptedModel, call, plan_json, say, step_fixed, step_tool, use
 from secbase.core import events
 from secbase.core.tools import Param, Tool, ToolDenied, ToolRegistry, ToolRunner
@@ -360,15 +360,29 @@ def test_a_repeat_in_one_run_is_verified_by_reading_back_not_by_sending():
 
 
 def test_a_write_that_may_still_be_running_is_left_alone():
-    journal = MemoryJournal()
-    running = journal.request(intent_key=intent_key("writer", "put", {"key": "a", "text": "hello"}), run_id="other",
-                              principal_id="writer", tool_name="put", operation="update", target="note a")
-    journal.dispatch(running.action_id)
-    app = App(use(put()), DONE, journal=journal)
-    result = app.run()
-    assert app.store.puts == [] and app.store.gets == [] and journal.get(running.action_id).current_state == S.DISPATCHED
-    assert one(result).current_state == S.RECONCILIATION_REQUIRED
-    assert journal.reconcile(running.action_id, S.FAILED, by="ops").current_state == S.FAILED
+    journal, seen = MemoryJournal(), {}
+
+    class Died(BaseException):
+        """The process ends inside the call."""
+
+    class Running(Store):
+        def put(self, key, text):
+            if seen:                                          # another write, or this one sent a second time
+                return super().put(key, text)
+            self.puts.append((key, text))                     # this call is on its way and has not returned
+            seen["running"] = current_action()[0]
+            seen["same"] = App(use(put()), DONE, store=self, journal=journal).run()
+            seen["other"] = App(use(put("b")), DONE, store=self, journal=journal).run()
+            seen["state"] = journal.get(seen["running"]).current_state
+            raise Died                                        # and it never does
+
+    store = Running()
+    with pytest.raises(Died):
+        App(use(put()), DONE, store=store, journal=journal).run()
+    assert store.puts == [("a", "hello"), ("b", "hello")] and store.gets == ["b"]        # "a" went out once, and was left alone
+    assert seen["state"] == S.DISPATCHED and one(seen["same"]).current_state == S.RECONCILIATION_REQUIRED
+    assert not seen["same"].ok and seen["other"].ok
+    assert journal.reconcile(seen["running"], S.FAILED, by="ops").current_state == S.FAILED
 
 
 def test_a_write_refused_by_a_check_and_then_done_is_done():

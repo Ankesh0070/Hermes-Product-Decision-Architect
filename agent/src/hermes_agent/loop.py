@@ -49,7 +49,9 @@ from .contracts import (CUT_MARK, Freshness, ProbeOutcome, ReplyClass, RunView, 
                         resources_of, verdict_of)
 from .effects import Completion, WriteState
 from .execution import CallRecord, CallState, ExecutionPolicy, classify
-from .journal import DuplicateIntent, JournalError, acting, digest, intent_key
+from .journal import (DuplicateIntent, JournalError, RequestConflict, RequestSpent, acting, bound_elsewhere, digest,
+                      intent_key)
+from .plan import intent_arguments, target_arguments, tool_roots
 from .types import Limits, Message, RunResult, Stop, ToolCall, TraceStep, Turn
 from .verify import (ActionsState, Advice, CallNote, ClaimsState, Escalation, Rejection, Verdict, VerificationPolicy, check_run,
                      VerificationStatus, not_checked, with_claims)
@@ -117,7 +119,7 @@ class _State:
     __slots__ = ("start", "steps", "calls", "chars", "denials", "seen", "trace", "records", "unknown", "signatures", "notes",
                  "freshness", "unresolved", "unresolved_all", "held", "probes", "given", "task", "review", "unfinished",
                  "principal", "rejections", "corrections", "run_id", "principal_key", "approvals", "journaled", "unrecorded",
-                 "reason", "shown", "run_recorded", "signals", "missing")
+                 "reason", "shown", "run_recorded", "signals", "missing", "request_key", "reused", "caller")
 
     def __init__(self, start: float):
         self.start, self.steps, self.calls, self.chars, self.denials = start, 0, 0, 0, 0
@@ -142,6 +144,7 @@ class _State:
         # read only when there is an action journal
         self.run_id = secrets.token_hex(16)         # ours: a correlation id of the caller's may repeat
         self.principal_key = ""
+        self.caller = ""                            # the id and tenant, which the journal's keys are made from
         self.approvals: dict = {}                   # plan step number -> what came of asking
         self.journaled: set = set()                 # plan step numbers that have an entry
         self.unrecorded = False                     # a write could not be written down, so it was not sent
@@ -150,6 +153,34 @@ class _State:
         self.run_recorded = False                   # the run itself is in the journal: without that no write is sent
         self.signals: tuple = ()                    # claim_words codes of the final reply; no state comes from them
         self.missing = False                        # a plan step that only writes has no write on record
+        self.request_key = ""                       # of the application's request id, "" without one
+        self.reused = ""                            # the entry answered from what this request had already done
+
+
+_REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+ALREADY_TEXT = "not run again: this request has already done it"
+TENANT_FIELDS = ("tenant_id", "org_id")          # what secbase's presets call a caller's tenant
+
+
+def caller_key(principal: Any) -> str:
+    """Who is asking, as the journal's keys know it: the id, and the tenant where the principal names one. Two tenants may
+    use one user id."""
+    if principal is None:
+        return ""
+    tenant = [[name, str(getattr(principal, name))] for name in TENANT_FIELDS if getattr(principal, name, None) is not None]
+    return json.dumps([str(getattr(principal, "id", principal)), tenant])
+
+
+def request_key(principal: Any, request_id: Any, journal: Any) -> str:
+    """The journal's key of one request of one caller, "" without an id. Raises for an id that can not be used: a run that
+    was asked to guard against a retry must not go on unguarded."""
+    if request_id == "":
+        return ""
+    if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
+        raise ValueError("a request id is 1 to 128 letters, digits, '.', '_', ':' or '-'")
+    if journal is None:
+        raise ValueError("a request id needs a VerificationPolicy with an action journal")
+    return digest(json.dumps(["request/1", caller_key(principal), request_id]))
 
 
 class Agent:
@@ -209,11 +240,16 @@ class Agent:
                 raise ValueError(f"{name!r} can write and has no WritePolicy: what its replies mean can not be told")
 
     # ------------------------------------------------------------------------------------------------ the run
-    def run(self, principal: Any, task: Any, *, correlation_id: str = "", cancel: Optional[Callable[[], bool]] = None) -> RunResult:
+    def run(self, principal: Any, task: Any, *, correlation_id: str = "", cancel: Optional[Callable[[], bool]] = None,
+            request_id: str = "") -> RunResult:
+        """`request_id` names one thing the user asked for, the same for every retry of it: under one id and one journal a
+        write is sent once. Without it a later run may write the same thing again."""
         lim = self.limits
+        of_request = request_key(principal, request_id, self._journal)
         cid = correlation_id or secrets.token_hex(8)
         pid = None if principal is None else str(getattr(principal, "id", principal))[:64]
         st = self._begin(principal, cid, pid)
+        st.request_key = of_request
         safe, why = self._prepare_task(task, cid, pid)
         if safe is None:
             return self._verified(st, self._finish(st, Stop.REFUSED, why, cid, pid), cid, pid)
@@ -252,6 +288,7 @@ class Agent:
         st = _State(self.clock())
         st.principal = principal
         st.principal_key = "" if principal is None else str(getattr(principal, "id", principal))
+        st.caller = caller_key(principal)
         if self._journal is not None:
             st.run_id = self._run_id or st.run_id
             try:
@@ -358,9 +395,14 @@ class Agent:
                     word = effects.NOT_REPEATED
                     if st.calls < lim.max_tool_calls:       # room for the read besides this call, which is counted
                         st.calls -= 1                       # the read takes the earlier number, as in `_before_write`
-                        word = self._repeat(st, principal, contract, arguments, sig, False, cancel, cid, pid, step)
+                        ours = self._done_for_request(st, action)
+                        word = self._repeat(st, principal, contract, arguments, sig, ours, cancel, cid, pid, step)
+                        if ours and word == effects.ALREADY_DONE:
+                            st.reused = action.action_id
                         st.calls += 1
                         call_id = f"call_{st.calls}"
+            if action is not None and st.reused == action.action_id:
+                return self._reused(st, action, known, call_id, word, began, cid, pid, step)
             st.reason = ""
             with acting(None if word else action):
                 state, outcome, text = self._attempt(principal, name, arguments, word, known, read_only, cid, pid, st)
@@ -399,6 +441,16 @@ class Agent:
         if state != CallState.DONE and st.denials >= lim.max_denials:
             stop = (Stop.DENIED, "tool_denied") if state == CallState.REFUSED else (Stop.ERROR, "too_many_failures")
         return stop, Message("tool", content, call_id, known), outcome, text
+
+    def _reused(self, st: _State, action: Any, known: str, call_id: str, word: str, began: float, cid: str,
+                pid: Optional[str], step: int) -> tuple:
+        """A write this request has already done. No call is made, so there is no call record: it is no denial and no failed
+        step. The journal entry says what the answer is to say."""
+        self._settle(action, WriteState.REFUSED, cid, pid, error_class=word)
+        content = envelope.render({"tool": known, "call_id": call_id, "error": ALREADY_TEXT})
+        st.chars += len(content)
+        self._trace(st, "tool", known, "reused", len(content), began, step)
+        return None, Message("tool", content, call_id, known), "ok", ALREADY_TEXT
 
     def _attempt(self, principal: Any, name: str, arguments: dict, refuse: str, known: str, read_only: bool, cid: str,
                  pid: Optional[str], st: _State) -> tuple:
@@ -600,20 +652,35 @@ class Agent:
             st.unrecorded = True
             return None
         try:
-            key = intent_key(st.principal_key, name, arguments)
+            operation = (write.operation if write else "") or name
+            key = self._intent(st, name, arguments, contract, operation)
             signature = name + "\x00" + json.dumps(dict(arguments), sort_keys=True, separators=(",", ":"), allow_nan=False)
             target = self._what(name, signature)
             if len(target) > MAX_TARGET_CHARS or _SENTENCE.search(target):      # it must not read as a second sentence
                 target = name
             action = self._journal.request(
                 intent_key=key, run_id=st.run_id, principal_id=st.principal_key[:64], tool_name=name,
-                operation=(write.operation if write else "") or name, target=target, call_n=st.calls + 1)
+                operation=operation, target=target, call_n=st.calls + 1, request_key=st.request_key)
         except Exception:                                        # noqa: BLE001 - what is not on record is not sent
             self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
             st.unrecorded = True
             return None
         st.journaled.add(step)
         return action
+
+    def _intent(self, st: _State, name: str, arguments: dict, contract: Optional[ToolContract], operation: str) -> str:
+        """The key of what is asked for. Raises when the application declares what the call writes to and that can not be told:
+        a key without it might not match an earlier write of the same thing, so nothing is sent."""
+        tool = self.runner.registry.get(name)
+        canonical, roots = intent_arguments(tool, arguments), tuple(tool_roots(tool))
+        if canonical is None:                        # arguments that do not fit: journaled as asked, and refused further on
+            return intent_key(st.caller, name, {"?": dict(arguments)}, action=operation, roots=roots)
+        target: frozenset = frozenset()
+        if contract is not None and contract.resources is not None:
+            target = resources_of(contract, target_arguments(tool, canonical), self.clock, self.verification.max_check_seconds)
+            if target is None:
+                raise ValueError("what the call writes to can not be told")
+        return intent_key(st.caller, name, canonical, action=operation, target=tuple(target), roots=roots)
 
     def _settle(self, action: Any, state: str, cid: str, pid: Optional[str], **what) -> str:
         """The state now on record. A change that can not be written leaves a sent write open: that reads as not known."""
@@ -635,6 +702,10 @@ class Agent:
                                    approval_state="approved" if st.approvals.get(step) == "granted" else "not_required")
         except DuplicateIntent:                                  # another run sent it meanwhile, and it is confirmed
             return effects.ALREADY_DONE
+        except RequestConflict:
+            return "request_conflict"
+        except RequestSpent:
+            return effects.NOT_REPEATED
         except JournalError:                                     # the same intent is open: another run sent it meanwhile
             return "reconciliation_required"
         except Exception:                                        # noqa: BLE001
@@ -650,6 +721,7 @@ class Agent:
         calls it done."""
         try:
             key = action.intent_key
+            asked = self._journal.request_entries(st.request_key) if st.request_key else ()
             open_ = self._journal.open_actions(key)
             mine = [e for e in self._journal.entries(st.run_id)
                     if e.intent_key == key and e.action_id != action.action_id and e.dispatched_at is not None
@@ -657,6 +729,13 @@ class Agent:
         except Exception:                                        # noqa: BLE001 - what can not be read is not ruled out
             self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
             return "journal"
+        if asked:                                                # what the same request did in earlier runs comes first
+            if bound_elsewhere(asked, key, st.run_id):
+                return "request_conflict"
+            sent = [e for e in asked if e.intent_key == key and e.run_id != st.run_id and e.dispatched_at is not None
+                    and e.current_state != WriteState.REFUSED]
+            if sent:
+                return self._same_request(st, principal, contract, arguments, sig, action, sent, cancel, cid, pid, step)
         if not open_:                                            # inside one run an intent is sent once
             if any(e.current_state == WriteState.VERIFIED for e in mine):   # what was true then may not be now
                 return self._repeat(st, principal, contract, arguments, sig, True, cancel, cid, pid, step)
@@ -681,6 +760,32 @@ class Agent:
             if all(state == WriteState.FAILED for state in now):
                 return ""
         return "reconciliation_required"
+
+    def _same_request(self, st: _State, principal: Any, contract: ToolContract, arguments: dict, sig: str, action: Any,
+                      sent: list, cancel: Optional[Callable[[], bool]], cid: str, pid: Optional[str], step: int) -> str:
+        """The word for a write an earlier run of the same request sent. It is never sent again. Verified: said to be done,
+        after a fresh read-back where there is one to make. Anything else stays unsettled: the retry settles nothing itself."""
+        if any(e.current_state == WriteState.VERIFIED for e in sent):
+            # without a probe only a person's finding can have verified it, and that is what is reused
+            word = effects.ALREADY_DONE if contract.probe is None else self._repeat(
+                st, principal, contract, arguments, sig, True, cancel, cid, pid, step)
+            if word == effects.ALREADY_DONE:
+                st.reused = action.action_id
+            return word
+        if any(e.current_state == WriteState.DISPATCHED for e in sent):      # it may still be running
+            return "reconciliation_required"
+        unsettled = [e for e in sent if e.current_state in effects.OPEN]
+        for entry in unsettled:
+            if entry.current_state != WriteState.RECONCILIATION_REQUIRED:
+                self._settle(entry, WriteState.RECONCILIATION_REQUIRED, cid, pid)
+        return "reconciliation_required" if unsettled else effects.NOT_REPEATED
+
+    def _done_for_request(self, st: _State, action: Any) -> bool:
+        try:
+            return any(e.intent_key == action.intent_key and e.current_state == WriteState.VERIFIED
+                       for e in self._journal.request_entries(st.request_key))
+        except Exception:                                        # noqa: BLE001 - what can not be read is not ours to claim
+            return False
 
     def _repeat(self, st: _State, principal: Any, contract: ToolContract, arguments: dict, sig: str, sent: bool,
                 cancel: Optional[Callable[[], bool]], cid: str, pid: Optional[str], step: int) -> str:
@@ -1079,12 +1184,21 @@ class Agent:
             self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
             entries = None
         unwritten = st.unrecorded or st.missing                  # a write that was needed has no entry: never a success
+        carried: tuple = ()                                      # left open or unsent by earlier runs of this request
+        if st.request_key and st.run_recorded and entries is not None:
+            try:
+                carried = tuple(self._journal.carried(st.run_id, st.request_key))
+            except Exception:                                    # noqa: BLE001
+                self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
+                entries = None
         if not st.run_recorded:                                  # nothing was sent: no write is sent without the run
             completion = effects.completion([], run_done=result.stop == Stop.DONE, unrecorded=unwritten)
+            if st.request_key:                                   # what the request did before could not be looked at
+                completion = Completion.UNKNOWN
         else:
             try:                                                 # the journal works it out; the run only says why it ended
                 completion = self._journal.close_run(st.run_id, stop=result.stop, steps_ok=not st.unfinished,
-                                                     unrecorded=unwritten).completion
+                                                     unrecorded=unwritten, request_key=st.request_key).completion
             except Exception:                                    # noqa: BLE001
                 self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
                 completion = Completion.UNKNOWN
@@ -1095,7 +1209,7 @@ class Agent:
         if self._claims:
             report = self._with_claims(st, result.stop, report, steps, cid, pid)
         notices = tuple(claims.Notice("call", e.call_n, e.tool_name, e.current_state, composer.write_line(e, language))
-                        for e in effects.standing(entries or ()))
+                        for e in effects.standing(entries or ()) + carried)
         notices += tuple(n for n in report.notices if n.subject == "step" or not self._effectful(n.tool))
         status = report.status
         if completion not in Completion.GOOD:
@@ -1103,9 +1217,9 @@ class Agent:
         report = dataclasses.replace(report, status=status, notices=notices, entries=entries or (), completion=completion,
                                      claim_signals=st.signals)
         result = dataclasses.replace(result, completion=completion)
-        wrote = bool(entries) if entries is not None else any(self._journals(r.tool) for r in st.records)
+        wrote = bool(entries or carried) if entries is not None else any(self._journals(r.tool) for r in st.records)
         if self._enforce or wrote or unwritten:
-            said = self._say(st, None if entries is None else effects.standing(entries), result.stop, cid, pid)
+            said = self._say(st, None if entries is None else effects.standing(entries) + carried, result.stop, cid, pid)
             result = dataclasses.replace(result, text=said)
             if entries is not None:
                 try:                                             # now with the sentence each entry was given
@@ -1114,7 +1228,7 @@ class Agent:
                     self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
                 report = dataclasses.replace(report, entries=entries)
             if self._enforce:
-                self._escalate_journal(st, result.stop, completion, entries or (), cid, pid)
+                self._escalate_journal(st, result.stop, completion, (entries or ()) + carried, cid, pid)
         elif result.stop == Stop.DONE:
             result = dataclasses.replace(result, text=self._without_claims(result.text, cid, pid))
         return self._close(result, report, cid, pid)

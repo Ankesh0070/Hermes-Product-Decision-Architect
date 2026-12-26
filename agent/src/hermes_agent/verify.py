@@ -162,7 +162,8 @@ class VerificationPolicy:
             raise ValueError("wording is a Wording")
         if self.journal is not None and not all(
                 callable(getattr(self.journal, name, None))
-                for name in ("open_run", "close_run", "request", "dispatch", "settle", "claim", "open_actions", "entries")):
+                for name in ("open_run", "close_run", "request", "dispatch", "settle", "claim", "open_actions", "entries",
+                             "request_entries", "carried")):
             raise ValueError("journal is an ActionJournal or None")
         if self.language not in LANGUAGES:
             raise ValueError(f"language is one of {', '.join(LANGUAGES)}")

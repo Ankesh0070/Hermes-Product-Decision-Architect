@@ -35,7 +35,7 @@ from . import effects
 from .approval import PlanPolicy
 from .effects import Completion
 from .execution import ExecutionPolicy
-from .loop import BASE_PROMPT, Agent
+from .loop import BASE_PROMPT, Agent, request_key
 from .tasktree import (Ledger, RecursionPolicy, TaskState, TreeBudget, TreeResult, attempt_record, node_outcome, signature,
                        tree_stop)
 from .types import Limits, Stop, ToolCall, Turn
@@ -95,6 +95,7 @@ class _Tree:
         self.steps = self.tool_calls = self.chars = 0
         self.tokens = self.reports = 0
         self.stopped = ""                            # the word that stopped the whole tree
+        self.request_id = ""                         # the application's, for the root: only the root writes
 
     def left(self) -> float:
         return self.seconds - (self.clock() - self.start)
@@ -260,12 +261,14 @@ class Orchestrator:
 
     # ------------------------------------------------------------------------------------------------ the run
     def run(self, principal: Any, task: Any, *, correlation_id: str = "",
-            cancel: Optional[Callable[[], bool]] = None) -> TreeResult:
+            cancel: Optional[Callable[[], bool]] = None, request_id: str = "") -> TreeResult:
         if _TREE.get() is not None:
             raise RuntimeError("a task tree is already running here: there is no tree inside a tree")
+        request_key(principal, request_id, self._journal)        # a bad id is refused before anything is opened
         cid = correlation_id or secrets.token_hex(8)
         ledger = Ledger(self.policy, signature(task))
         tree = _Tree(self.budget, ledger, self.clock, min(self.limits.max_seconds, self.budget.max_seconds), cancel, cid)
+        tree.request_id = request_id
         run_id = self._open_run(tree, "orchestration", "", principal)
         token = _TREE.set(tree)
         try:
@@ -329,7 +332,7 @@ class Orchestrator:
         if self._journal is None or node.depth == 0:
             if self._journal is not None:
                 agent._parent_run = parent_run_id
-            return agent.run(principal, task, correlation_id=tree.cid, cancel=node.checkpoint)
+            return agent.run(principal, task, correlation_id=tree.cid, cancel=node.checkpoint, request_id=tree.request_id)
         self._open_run(tree, "task", parent_run_id, principal, node.run_id)
         stop = Stop.ERROR
         try:

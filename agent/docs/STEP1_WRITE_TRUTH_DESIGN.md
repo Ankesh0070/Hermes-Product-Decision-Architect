@@ -20,15 +20,15 @@ deliver a false claim.
 
 | Topic | As built |
 |---|---|
-| Files | New: `journal.py`, `effects.py`, `composer.py`, `claim_words.py`, and the package `hermes_store` (`FileJournal`). Changed: `contracts.py` (`WritePolicy`, `ReplyClass`), `loop.py`, `planner.py`, `orchestrator.py`, `tasktree.py`, `verify.py`, `types.py`, `__init__.py` |
+| Files | New: `journal.py`, `effects.py`, `composer.py`, `claim_words.py`, and the package `hermes_store` (`FileJournal`). Changed: `contracts.py` (`WritePolicy`, `ReplyClass`), `loop.py`, `plan.py`, `planner.py`, `orchestrator.py`, `tasktree.py`, `verify.py`, `types.py`, `__init__.py` |
 | `verified` | Only after the contract's `probe` passed, or `MemoryJournal.reconcile` by a person. The journal refuses it without a passed read-back **and** the record of it in `evidence`, or a person's finding. Application code that holds the journal is trusted: it can write that record itself |
 | A read-back that does not find the effect | `failed` with `absence_is_final`, else `reconciliation_required` |
 | Repeat of an open intent | The old entry goes to `reconciliation_required` and is read back once; nothing is sent. No approval skips this |
 | A call still `dispatched` elsewhere | Left alone; the new request is blocked |
-| Two runs that want the same thing at once | It is sent once. `dispatch` refuses while the other is open, and, when the other was confirmed after this run started (a task counts from its parent run), nothing is sent: the write is read back and the entry is `refused` as `in_place` or `not_repeated`. A run that starts after the confirmation means it anew |
+| Two runs that want the same thing at once | It is sent once. `dispatch` refuses while the other is open, and, when the other was confirmed after this run started (a task counts from its parent run), nothing is sent: the write is read back and the entry is `refused` as `in_place` or `not_repeated`. A run that starts after the confirmation means it anew. Two runs with two different request ids are two requests: a confirmation under one does not stop the other |
 | Holds in the same run | For unknown, partial and to-be-reconciled writes. An accepted write holds nothing but its own intent |
 | `ok` | False unless every write is verified, or there is none, in both modes |
-| Asked again for a verified write | Never sent. It is read back again first. Found, and this run sent it: `already_done` (counts as verified). Found, and this run did not send it: `in_place` (`unconfirmed`). Not found, or it can not be read (no probe, no budget): `not_repeated` (`failed`). So after A, B, A again, the third is `not_repeated` |
+| Asked again for a verified write | Not sent again **within one run**, when another run confirmed it while this one was going on, or **under the same request id**. A later run without that id sends it again. Where it is not sent, it is read back first. Found, and this run sent it: `already_done` (counts as verified). Found, and this run did not send it: `in_place` (`unconfirmed`). Not found, or it can not be read (no probe, no budget): `not_repeated` (`failed`). So after A, B, A again, the third is `not_repeated` |
 | A plan step that can only write | Ends `not_written` when no write was asked for, and the run is `failed`, also when the step was skipped or never reached. A step that may also read, and a run without a plan, say nothing about what had to be written |
 | `report` with a journal | A run that asked or needed to write gets the composed answer, the same as `enforce`. A run with no write gets the model's reply without the sentences `claim_words` reads as "done", followed by "Nothing was changed, saved or sent in this run."; a reply that claims nothing is delivered as it is |
 | `enforce` with a journal | The answer is composed; no correction call is made; the reply only chooses which reads to quote |
@@ -60,6 +60,67 @@ parent. Only the root can write (child tools only read), so actions hang under t
 actions. The root's answer is composed as for any run and a child's words are never part of it. `TreeResult.completion` is the
 worse of the journal's and the root's, and `ok` is false unless it is `completed` or `no_write`. The orchestrator opens and closes
 runs; it settles no action.
+
+### Intent identity and the request id
+
+**Intent key** = hash of: the key version (`intent/2`), the caller, the tool, its action word, the target (what the contract's
+`resources` names), the canonical arguments with the kind of each, and the directories the tool's `path` arguments are under. It
+is application-level duplicate detection and nothing more.
+
+The **caller** is the principal's `id`, with its `tenant_id` or `org_id` where it has one (what secbase's presets call a tenant).
+The same user id in two tenants is two callers, for the intent key and for the request id. The entry still stores the id alone.
+
+| Canonical argument | Rule |
+|---|---|
+| `path` | Its name under the tool's root, so `a.txt` and `./a.txt` are one |
+| `float` | `5` and `5.0` are one; a whole number too large to be the same as a float stays as it is |
+| An optional argument left out | Filled with the handler's own default, so leaving it out and writing that value are one, and a changed default is another write. A `path` or `url` default is kept apart from a written one |
+| Everything else | As it is. A space, a capital or another Unicode form is another write |
+| Arguments that do not fit the tool | No canonical form: journaled as asked, and refused |
+
+The handler and the approver are given the same arguments as before; only the key is normalised. `resources` must be a pure
+function of the arguments: where it is declared and can not tell, nothing is sent, with or without a request id. A write whose
+`resources` raised used to be sent.
+
+**`request_id`** (`run(..., request_id=...)` of `Agent`, `PlannedAgent` and `Orchestrator`) names one thing the user asked
+for. The application gives the same id to every retry of it, and another id to do it again on purpose. It needs a journal
+(`ValueError` without one), is 1 to 128 of `A-Z a-z 0-9 . _ : -`, is never shown to the model, and is stored only as a hash with
+the caller.
+
+| The same request id asks again, and the earlier send is | What happens |
+|---|---|
+| `verified` | Not sent. Read back first: found, `already_done` (the run can be `completed`); not found, `not_repeated` (`failed`). Where the tool has no read-back, a person's finding is reused |
+| `unknown_write`, `acknowledged_unverified`, `partially_completed`, `reconciliation_required`, `dispatched` (a crash after the send) | Not sent, and the retry settles nothing: `reconciliation_required`. A person settles it (`reconcile`) |
+| `failed` | Not sent: `not_repeated`. To try again, use a new request id |
+| Never sent (refused, cancelled) | Sent |
+| Anything, but the retry asks for another tool, action, target or arguments | `request_conflict`: not sent. A request id is what the **first run that asked for a write** under it asked for, so one run may ask for several writes, and a later run can not add to them |
+| Sent and not verified, and no entry of the retry speaks of it | The run takes it into its completion and its answer; it is not `completed` or `no_write` |
+| Never sent, one the first run asked for, and the retry does not ask for it | The run takes it in as not carried out (`failed`). While the run that asked for it is still going: `unknown` |
+
+The idempotency key a handler is given (`current_action()`) is the same for every entry of one request and intent.
+
+**What this does not do.**
+
+- **Provider-level deduplication is not solved.** A service may act twice on one delivery, ignore the key, or forget it. Whether
+  the handler passes the key on is the handler's.
+- **Nothing is exactly-once, and without a request id there is no retry protection at all:** a later run sends again.
+- The handler's own result is not kept. A retry is told only that the write is already done, so a later step that needed
+  something the handler returned (a new id) does not get it.
+- A retry whose model words the arguments differently is stopped as a conflict, not recognised as the same write.
+- A malformed attempt counts as one of the request's writes, and holds the id. If the model sent arguments that did not fit and
+  then corrected them, the first run is `failed` and so is every retry under that id, although the corrected write is done.
+- Only `tenant_id` and `org_id` are read as a tenant. Under any other name, two tenants with one user id are one caller.
+- Only the roots of `path` arguments are known. A tool that picks its workspace in its own code, or through a `str` argument,
+  has to name it in `resources`. A root reached through a link is the directory it resolves to, so moving the link is another
+  root, and an open write under the old one does not stop it.
+- A default is seen when it is a `str`, `int`, `float` or `bool` in the handler's signature. One set inside the body is not.
+- A retry made before the first run has put any write on record (a plan still waiting for approval) finds nothing, and says
+  `no_write`.
+- It holds for one journal. Another journal, a lost file or a second host knows nothing of it. A journal file written before
+  `request_key` existed is refused.
+- A run without the id still reads back an open write and, where `absence_is_final` shows it did not happen, sends it.
+- A retry may ask an approver before the write is found to be done, and it reads back at most `max_probes` writes; one that
+  can not be read is `not_repeated`.
 
 ### What the user is told in `enforce`
 
@@ -169,7 +230,7 @@ class ActionJournal(Protocol):
     def entries(self, run_id: str) -> tuple: ...                 # what the composer reads
 ```
 
-* `intent_key = sha256(principal id, tool, canonical arguments)`.
+* `intent_key = sha256(principal id, tool, canonical arguments)`. As built it holds more: section 0A, "Intent identity".
 * `Evidence` is a source (`runner`, `classifier`, `receipt`, `readback`, `approval`, `cancel`, `person`) and hashes. The journal
   holds no argument, result or model text.
 * `request` raises: nothing is dispatched. `settle` raises: the entry stays open, which reads as `unknown_write`.
@@ -233,7 +294,7 @@ stateDiagram-v2
 * `dispatched` found at the end of a run, or after a crash, becomes `unknown_write`.
 * **Inside one run an intent is dispatched once.** A second request is answered from the journal. In a later run a `verified`
   intent may be done again: doing something twice on purpose is a new intent. "Later" means a run that started after the
-  confirmation; runs that overlap send it once (section 0A).
+  confirmation; runs that overlap send it once. The same request id is never a new intent (section 0A).
 
 ## 3. Verification policy per write tool
 
@@ -272,7 +333,7 @@ a write is requested:
         nothing, absence_is_final -> open entry failed; continue with the new request
         anything else             -> open entry and new entry: reconciliation_required; do not dispatch
   checks, approval, budget, cancel  -> refused | cancelled
-  dispatch, with current_action() = (action_id, idempotency_key = action_id)
+  dispatch, with current_action() = (action_id, idempotency_key = action_id, or with a request id the one of section 0A)
 ```
 
 * **There is no override that skips reconciliation**, a new approval included. A person who has checked outside records the

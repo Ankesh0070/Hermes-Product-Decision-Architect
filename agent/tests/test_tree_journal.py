@@ -8,6 +8,7 @@ from test_write_truth import DONE, Store, classify, claim, put, shows
 
 from hermes_agent import (Completion, ExecutionPolicy, MemoryJournal, Orchestrator, PlanPolicy, Probe, RecursionPolicy, Stop,
                           ToolContract, VerificationPolicy, WritePolicy, WriteState)
+from hermes_agent.loop import request_key
 from hermes_agent.testing import ScriptedModel, call, say, use
 from secbase.core import events
 from secbase.core.tools import Param, Tool, ToolRegistry, ToolRunner
@@ -160,3 +161,53 @@ def test_a_write_the_root_could_not_record_shows_on_the_whole_tree():
     tree = Tree(use(put()), DONE, journal=NoTaskRuns())
     result = tree.run()
     assert tree.store.puts == [] and result.completion == Completion.FAILED and not result.ok
+
+
+def of_request(tree, request_id="req-1"):
+    return tree.orchestrator.run(BOSS, "Do the task and report.", request_id=request_id)
+
+
+def test_the_request_id_of_an_orchestrated_run_reaches_the_task_that_writes():
+    store, journal = Store(), MemoryJournal()
+    turns = delegate(), use(call("get", key="z")), "note z is empty", use(put()), DONE
+    first = of_request(Tree(*turns, store=store, journal=journal))
+    root, = journal.child_runs(first.run_id)                 # the task run under the orchestration's record
+    entry, = journal.tree_entries(first.run_id)
+    assert entry.run_id == root.run_id and entry.request_key == request_key(BOSS, "req-1", journal)
+    again = of_request(Tree(*turns, store=store, journal=journal))
+    assert len(store.puts) == 1 and again.completion == Completion.COMPLETED and again.ok
+    retried, = journal.tree_entries(again.run_id)
+    assert (retried.request_key, retried.intent_key, retried.error_class) == (entry.request_key, entry.intent_key,
+                                                                              "already_done")
+
+
+def test_one_request_id_is_one_boundary_for_the_whole_tree():
+    store, journal = Store(), MemoryJournal()
+    of_request(Tree(use(put()), DONE, store=store, journal=journal))
+    other = of_request(Tree(delegate(), "found", use(put("b")), DONE, store=store, journal=journal))
+    assert len(store.puts) == 1 and other.completion == Completion.FAILED and not other.ok
+    of_request(Tree(use(put("b")), DONE, store=store, journal=journal), "req-2")
+    assert len(store.puts) == 2
+
+
+def test_a_delegated_task_can_not_write_at_all():
+    store, journal = Store(), MemoryJournal()
+    result = of_request(Tree(delegate(), use(put()), "saved it", DONE, store=store, journal=journal))
+    root, = journal.child_runs(result.run_id)
+    child, = journal.child_runs(root.run_id)
+    assert store.puts == [] and journal.tree_entries(result.run_id) == () and child.completion == Completion.NO_WRITE
+
+
+def test_an_orchestrated_retry_that_writes_nothing_does_not_pass_over_the_unsettled_write():
+    store, journal = Store(put="ack_lost", get="crash"), MemoryJournal()
+    of_request(Tree(use(put()), DONE, store=store, journal=journal))
+    again = of_request(Tree(delegate(), "found", claim("Done."), store=store, journal=journal))
+    assert len(store.puts) == 1 and again.completion == Completion.UNKNOWN and not again.ok
+
+
+@pytest.mark.parametrize("request_id,verification", [("has space", True), ("req-1", False)])
+def test_an_orchestrated_run_refuses_an_id_it_can_not_use_before_it_starts(request_id, verification):
+    tree = Tree(use(put()), DONE, verification=verification)
+    with pytest.raises(ValueError):
+        of_request(tree, request_id)
+    assert tree.model.seen == [] and tree.journal.run_snapshot() == [] and tree.store.puts == []

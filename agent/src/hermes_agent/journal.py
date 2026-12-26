@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Protocol
 
-from .effects import OPEN, Completion, WriteState, allowed, completion, standing, worst
+from .effects import ALREADY_DONE, NOT_REPEATED, OPEN, Completion, WriteState, allowed, completion, standing, worst
 from .types import Stop
 
 _CURRENT: contextvars.ContextVar = contextvars.ContextVar("hermes_current_action", default=None)
@@ -33,7 +33,15 @@ class JournalError(ValueError):
 
 
 class DuplicateIntent(JournalError):
-    """Another entry of this intent was confirmed after this one's run had started: the same wish, already carried out."""
+    """The same wish, already carried out: confirmed after this entry's run had started, or confirmed for the same request."""
+
+
+class RequestConflict(JournalError):
+    """The request id is in use for something else: its first run did not ask for this intent."""
+
+
+class RequestSpent(JournalError):
+    """This request already sent this intent, and what came of it does not verify it. It is not sent a second time."""
 
 
 @dataclass(frozen=True)
@@ -59,6 +67,28 @@ class ActionRecord:
     run_id: str = ""
     principal_id: str = ""
     call_n: int = 0
+    request_key: str = ""                  # hash of the caller and the application's request id; "" when it gave none
+
+
+def _sent(record: ActionRecord) -> bool:
+    """Did it reach the tool, as far as is known? A call the runner turned down after dispatch did not."""
+    return record.dispatched_at is not None and record.current_state != WriteState.REFUSED
+
+
+def _speaks_of_it(record: ActionRecord) -> bool:
+    """Does this entry say what became of an earlier send of its intent? A refusal of its own (an approval, a check, a
+    limit) does not: it only says that this run sent nothing."""
+    if record.current_state in (WriteState.REFUSED, WriteState.CANCELLED, WriteState.REQUESTED):
+        return record.error_class in (ALREADY_DONE, NOT_REPEATED)
+    return True
+
+
+def bound_elsewhere(rows: tuple, intent: str, run_id: str) -> bool:
+    """`rows` are one request's entries, oldest first. Its first run says what the request is: a later run that asks for
+    something else is using the id for another thing."""
+    if not rows or rows[0].run_id == run_id:
+        return False
+    return not any(r.run_id == rows[0].run_id and r.intent_key == intent for r in rows)
 
 
 @dataclass(frozen=True)
@@ -77,10 +107,15 @@ class RunRecord:
 class ActionJournal(Protocol):
     def open_run(self, run_id: str, *, kind: str = "run", parent_run_id: str = "", principal_id: str = "") -> RunRecord: ...
 
-    def close_run(self, run_id: str, *, stop: str, steps_ok: bool = True, unrecorded: bool = False) -> RunRecord: ...
+    def close_run(self, run_id: str, *, stop: str, steps_ok: bool = True, unrecorded: bool = False,
+                  request_key: str = "") -> RunRecord: ...
 
     def request(self, *, intent_key: str, run_id: str, principal_id: str, tool_name: str, operation: str, target: str,
-                call_n: int = 0) -> ActionRecord: ...
+                call_n: int = 0, request_key: str = "") -> ActionRecord: ...
+
+    def request_entries(self, request_key: str) -> tuple: ...
+
+    def carried(self, run_id: str, request_key: str) -> tuple: ...
 
     def dispatch(self, action_id: str, *, approval_state: str = "not_required") -> ActionRecord: ...
 
@@ -94,9 +129,20 @@ class ActionJournal(Protocol):
     def entries(self, run_id: str) -> tuple: ...
 
 
-def intent_key(principal_id: str, tool: str, arguments: Mapping) -> str:
-    canonical = json.dumps([principal_id, tool, dict(arguments)], sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+INTENT_VERSION = "intent/2"             # how an intent is keyed; a change here makes every key another one
+
+
+def _hashed(*parts: Any) -> str:
+    text = json.dumps(parts, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def intent_key(principal_id: str, tool: str, arguments: Mapping, *, action: str = "", target: tuple = (),
+               roots: tuple = ()) -> str:
+    """One caller (`principal_id`, with the tenant where there is one), one tool and action, one target, one set of
+    arguments. `arguments` are the canonical ones (plan.intent_arguments), `roots` the directories its paths are under
+    (plan.tool_roots), and the target is what the application's `resources` names for them."""
+    return _hashed(INTENT_VERSION, principal_id, tool, action or tool, sorted(target), dict(arguments), sorted(roots))
 
 
 def digest(text: str) -> str:
@@ -197,16 +243,18 @@ class MemoryJournal:
             self._started[run_id] = self._started.get(parent_run_id, mark)
             return run
 
-    def close_run(self, run_id: str, *, stop: str, steps_ok: bool = True, unrecorded: bool = False) -> RunRecord:
+    def close_run(self, run_id: str, *, stop: str, steps_ok: bool = True, unrecorded: bool = False,
+                  request_key: str = "") -> RunRecord:
         """The caller says why the run ended and can only make the result worse. What the writes add up to is read from the
-        actions and the runs under this one."""
+        actions, the runs under this one, and what the same request left unverified (`carried`)."""
         with self._lock:
             run = self._runs.get(run_id)
             if run is None or run.status != "running":
                 raise JournalError("there is no open run of that id")
             done = stop == Stop.DONE
-            own = completion([(e.current_state, e.error_class) for e in standing(self.entries(run_id))], run_done=done,
-                             steps_ok=steps_ok, unrecorded=unrecorded)
+            counted = standing(self.entries(run_id)) + self.carried(run_id, request_key)
+            own = completion([(e.current_state, e.error_class) for e in counted], run_done=done, steps_ok=steps_ok,
+                             unrecorded=unrecorded)
             total = worst((own, *(child.completion if child.status == "ended" else Completion.UNKNOWN
                                   for child in self.child_runs(run_id))))
             if total == Completion.COMPLETED and not (done and steps_ok):
@@ -214,26 +262,38 @@ class MemoryJournal:
             return self._put_run(dataclasses.replace(run, status="ended", ended_at=self._now(), stop=stop, completion=total))
 
     def request(self, *, intent_key: str, run_id: str, principal_id: str, tool_name: str, operation: str, target: str,
-                call_n: int = 0) -> ActionRecord:
+                call_n: int = 0, request_key: str = "") -> ActionRecord:
         with self._lock:
             action_id = secrets.token_hex(16)
             earlier = sum(1 for r in self._rows.values() if r.intent_key == intent_key)
             self._asked[action_id] = next(self._order)
-            return self._put(ActionRecord(action_id, intent_key, action_id, tool_name, operation, target, self._now(),
-                                          retry_count=earlier, run_id=run_id, principal_id=principal_id, call_n=call_n))
+            idempotency = _hashed("idem/1", request_key, intent_key) if request_key else action_id
+            return self._put(ActionRecord(action_id, intent_key, idempotency, tool_name, operation, target, self._now(),
+                                          retry_count=earlier, run_id=run_id, principal_id=principal_id, call_n=call_n,
+                                          request_key=request_key))
 
     def dispatch(self, action_id: str, *, approval_state: str = "not_required") -> ActionRecord:
         """Written before the tool is called: two runs that want the same thing send it once. Refused while another entry of
         the same intent is open, and, with DuplicateIntent, when one was confirmed after this run started. A run that starts
-        after the confirmation means it anew, and it is sent."""
+        after the confirmation means it anew, and it is sent, unless it is of the same request id: that sends an intent once."""
         with self._lock:
             record = self._rows[action_id]
             if record.current_state != WriteState.REQUESTED:
                 raise JournalError("only a requested action is sent")
+            key = record.request_key
+            asked = self.request_entries(key)
+            if bound_elsewhere(asked, record.intent_key, record.run_id):
+                raise RequestConflict("this request id was used for something else")
             if any(other.action_id != action_id for other in self.open_actions(record.intent_key)):
                 raise JournalError("the same intent is open")
+            before = [r for r in asked if r.intent_key == record.intent_key and r.action_id != action_id and _sent(r)]
+            if any(r.current_state == WriteState.VERIFIED for r in before):
+                raise DuplicateIntent("this request already carried this intent out")
+            if before:
+                raise RequestSpent("this request already sent this intent")
             since = self._started.get(record.run_id, self._asked.get(action_id, 0))       # neither: an entry read from disk
-            if self._confirmed.get(record.intent_key, 0) > since:
+            if any(mark > since and (not key or not other or other == key)
+                   for other, mark in self._confirmed.get(record.intent_key, {}).items()):
                 raise DuplicateIntent("the same intent was confirmed while this run was going on")
             return self._put(dataclasses.replace(record, current_state=WriteState.DISPATCHED, dispatched_at=self._now(),
                                                  approval_state=approval_state, reconciliation_required=True))
@@ -263,7 +323,7 @@ class MemoryJournal:
                 readback=readback or record.readback, approval_state=approval_state or record.approval_state,
                 reconciliation_required=state in OPEN and record.dispatched_at is not None))
             if state == WriteState.VERIFIED:
-                self._confirmed[record.intent_key] = next(self._order)
+                self._confirmed.setdefault(record.intent_key, {})[record.request_key] = next(self._order)
             return changed
 
     def claim(self, action_id: str, sentence: str) -> None:
@@ -294,6 +354,39 @@ class MemoryJournal:
         with self._lock:
             return tuple(r for r in self._rows.values()
                          if r.intent_key == intent_key and r.dispatched_at is not None and r.current_state in OPEN)
+
+    def request_entries(self, request_key: str) -> tuple:
+        """Every entry of one request, oldest first; nothing for "" (no request id was given)."""
+        with self._lock:
+            return tuple(r for r in self._rows.values() if request_key and r.request_key == request_key)
+
+    def carried(self, run_id: str, request_key: str) -> tuple:
+        """What earlier runs of the same request left behind, where no entry of this run speaks of it: a write sent and never
+        verified is still unsettled, and a write the request is made of that was never sent is still not carried out. A run
+        that says nothing about either has not completed the request. A request is made of what its first run asked for."""
+        with self._lock:
+            rows = self.request_entries(request_key)
+            if not rows:
+                return ()
+            asked_for = {r.intent_key for r in rows if r.run_id == rows[0].run_id}
+            spoken = {r.intent_key for r in rows if r.run_id == run_id and _speaks_of_it(r)}
+            mine = {r.intent_key for r in rows if r.run_id == run_id}
+            sent = {r.intent_key for r in rows if _sent(r)}
+            done = {r.intent_key for r in rows if r.current_state == WriteState.VERIFIED}
+            left: dict = {}
+            for r in rows:
+                if r.run_id == run_id or r.intent_key in done:
+                    continue
+                if _sent(r):
+                    if r.intent_key not in spoken:
+                        left[r.intent_key] = r
+                elif r.intent_key in asked_for and r.intent_key not in sent | mine:
+                    run = self._runs.get(r.run_id)
+                    if r.current_state == WriteState.REQUESTED and run is not None and run.status == "running":
+                        # its run is still going and may yet send it: this is a view, nothing on record changes
+                        r = dataclasses.replace(r, current_state=WriteState.RECONCILIATION_REQUIRED)
+                    left[r.intent_key] = r
+            return tuple(left.values())
 
     def entries(self, run_id: str) -> tuple:
         with self._lock:
