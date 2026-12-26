@@ -312,6 +312,8 @@ class TreeResult:
     chars: int = 0
     tokens: int = 0
     seconds: float = 0.0
+    run_id: str = ""                       # with an action journal: the record of this orchestrated run
+    completion: str = ""                   # with an action journal: what the writes of the whole tree add up to
 
     @property
     def text(self) -> str:
@@ -319,8 +321,9 @@ class TreeResult:
 
     @property
     def ok(self) -> bool:
-        """A final answer, and every task that was asked for succeeded."""
-        return self.stop == Stop.DONE and bool(self.tasks) and all(task.state == TaskState.SUCCEEDED for task in self.tasks)
+        """A final answer, every task that was asked for succeeded and, with a journal, no write is left short of verified."""
+        return (self.stop == Stop.DONE and bool(self.tasks) and all(task.state == TaskState.SUCCEEDED for task in self.tasks)
+                and self.completion in ("", "completed", "no_write"))
 
 
 __all__ = ["TreeBudget", "RecursionPolicy", "TaskState", "TaskRecord", "AttemptRecord", "TreeResult", "Ledger", "LedgerError",

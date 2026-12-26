@@ -11,6 +11,11 @@ it as to any tool. Three things stand around every task of the tree, and none of
 The core can not measure tokens: the application reports them with `report_tokens`, from inside the model call. With a token budget
 set, a call that reports nothing stops the tree and its reply is not used.
 
+With a `VerificationPolicy` that has an action journal, the orchestrated run is a record in that journal and every task is a run
+under it. Only the root task can write (child tools only read), its writes are actions of its run, and the answer is the root's:
+composed from the journal in `enforce`. This module opens and closes run records; it never settles an action, and what the writes
+add up to is worked out by the journal.
+
 What it does not do: run children side by side, interrupt a call that is already running, notice that two differently worded tasks
 are the same, or check that a child's answer is true.
 """
@@ -26,12 +31,15 @@ from secbase.core import events, outputguard
 from secbase.core.tools import Param, Tool, ToolDenied, ToolRegistry, ToolRunner
 from secbase.profile import Profile
 
+from . import effects
 from .approval import PlanPolicy
+from .effects import Completion
 from .execution import ExecutionPolicy
-from .loop import BASE_PROMPT, Agent
+from .loop import BASE_PROMPT, Agent, request_key
 from .tasktree import (Ledger, RecursionPolicy, TaskState, TreeBudget, TreeResult, attempt_record, node_outcome, signature,
                        tree_stop)
 from .types import Limits, Stop, ToolCall, Turn
+from .verify import VerificationPolicy
 
 DELEGATE_TOOL = "delegate_task"
 DELEGATE_PERMISSION = "agent.delegate"
@@ -87,6 +95,7 @@ class _Tree:
         self.steps = self.tool_calls = self.chars = 0
         self.tokens = self.reports = 0
         self.stopped = ""                            # the word that stopped the whole tree
+        self.request_id = ""                         # the application's, for the root: only the root writes
 
     def left(self) -> float:
         return self.seconds - (self.clock() - self.start)
@@ -119,6 +128,7 @@ class _Node:
     def __init__(self, tree: _Tree, number: int, depth: int):
         self.tree, self.number, self.depth = tree, number, depth
         self.stopped = ""                            # the word the checkpoint gave this task
+        self.run_id = secrets.token_hex(16)          # this attempt's run in the journal, when there is one
 
     def checkpoint(self) -> bool:
         """The `cancel` of this task's run. One model call is kept back for every ancestor, so that each can still answer."""
@@ -128,6 +138,12 @@ class _Node:
         if why:
             self.stopped = why
         return bool(why)
+
+
+class _RootAgent(Agent):
+    """The root's loop when there is a journal. `delegate_task` starts a run of its own and writes nothing itself."""
+
+    _delegating = frozenset({DELEGATE_TOOL})
 
 
 class _Gate:
@@ -207,11 +223,16 @@ class Orchestrator:
                  delegate_permission: str = DELEGATE_PERMISSION, system_prompt: str = BASE_PROMPT,
                  guard_factory: Optional[Callable[[], outputguard.OutputGuard]] = None,
                  log: Optional[events.SecurityLog] = None, profile: Optional[Profile] = None,
-                 tool_help: Optional[Mapping[str, str]] = None, clock: Callable[[], float] = time.monotonic):
+                 tool_help: Optional[Mapping[str, str]] = None, clock: Callable[[], float] = time.monotonic,
+                 verification: Optional[VerificationPolicy] = None):
         if not isinstance(runner, ToolRunner):
             raise ValueError("runner is a ToolRunner")
         if not isinstance(budget, TreeBudget) or not isinstance(policy, RecursionPolicy) or not isinstance(limits, Limits):
             raise ValueError("budget is a TreeBudget, policy a RecursionPolicy and limits a Limits")
+        if verification is not None and (not isinstance(verification, VerificationPolicy) or verification.journal is None):
+            raise ValueError("an orchestrator takes a VerificationPolicy only with an action journal")
+        if verification is not None and DELEGATE_TOOL in verification.contracts:
+            raise ValueError(f"{DELEGATE_TOOL} can not have a contract")
         if not isinstance(delegate_permission, str) or not delegate_permission:
             raise ValueError("delegate_permission is a permission name")
         tools = {name: runner.registry.get(name) for name in runner.registry.names}
@@ -233,18 +254,25 @@ class Orchestrator:
         self.guard_factory, self.log, self.profile, self.clock = guard_factory, log, profile, clock
         self.tool_help = {**(tool_help or {}), DELEGATE_TOOL: DELEGATE_HELP}
         self._tools = tools
+        self.verification = verification
+        self._journal = None if verification is None else verification.journal
+        if verification is not None:                 # a policy that does not fit the tools is refused now, not at a run
+            self._agent(_Node(None, 0, 0), limits)
 
     # ------------------------------------------------------------------------------------------------ the run
     def run(self, principal: Any, task: Any, *, correlation_id: str = "",
-            cancel: Optional[Callable[[], bool]] = None) -> TreeResult:
+            cancel: Optional[Callable[[], bool]] = None, request_id: str = "") -> TreeResult:
         if _TREE.get() is not None:
             raise RuntimeError("a task tree is already running here: there is no tree inside a tree")
+        request_key(principal, request_id, self._journal)        # a bad id is refused before anything is opened
         cid = correlation_id or secrets.token_hex(8)
         ledger = Ledger(self.policy, signature(task))
         tree = _Tree(self.budget, ledger, self.clock, min(self.limits.max_seconds, self.budget.max_seconds), cancel, cid)
+        tree.request_id = request_id
+        run_id = self._open_run(tree, "orchestration", "", principal)
         token = _TREE.set(tree)
         try:
-            result, stopped = self._run_task(tree, 1, 0, principal, task)
+            result, stopped = self._run_task(tree, 1, 0, principal, task, run_id)
         finally:
             _TREE.reset(token)
         tasks = ledger.records()
@@ -252,17 +280,43 @@ class Orchestrator:
         why = tree.stopped or stopped                # a stop of the whole tree, or the one that ended the root
         if why:
             self._event(TREE_STOPPED, tree, principal, reason=why, steps=tree.steps, tool_calls=tree.tool_calls)
+        completion = ""
+        if self._journal is not None:
+            all_succeeded = all(task.state == TaskState.SUCCEEDED for task in tasks)
+            recorded = self._close_run(tree, run_id, stop, principal, steps_ok=all_succeeded)
+            completion = effects.worst((recorded, result.completion or Completion.NO_WRITE))
         return TreeResult(result, stop, detail, tasks, steps=tree.steps, tool_calls=tree.tool_calls, chars=tree.chars,
-                          tokens=tree.tokens, seconds=round(max(0.0, self.clock() - tree.start), 3))
+                          tokens=tree.tokens, seconds=round(max(0.0, self.clock() - tree.start), 3), run_id=run_id,
+                          completion=completion)
 
-    def _run_task(self, tree: _Tree, number: int, depth: int, principal: Any, task: Any) -> tuple:
+    # ------------------------------------------------------------------------------------------------ run records
+    def _open_run(self, tree: _Tree, kind: str, parent_run_id: str, principal: Any, run_id: str = "") -> str:
+        """The id of the run now on record, "" without a journal. A record that can not be written leaves the root unable to
+        write: its own run has no parent on record."""
+        if self._journal is None:
+            return ""
+        run_id = run_id or secrets.token_hex(16)
+        try:
+            self._journal.open_run(run_id, kind=kind, parent_run_id=parent_run_id, principal_id=_principal_id(principal) or "")
+        except Exception:                            # noqa: BLE001
+            self._event(events.INTERNAL_ERROR, tree, principal, stage="agent_journal")
+        return run_id
+
+    def _close_run(self, tree: _Tree, run_id: str, stop: str, principal: Any, steps_ok: bool = True) -> str:
+        """What the journal says the run's writes add up to; `unknown` when it can not say."""
+        try:
+            return self._journal.close_run(run_id, stop=stop, steps_ok=steps_ok).completion
+        except Exception:                            # noqa: BLE001
+            self._event(events.INTERNAL_ERROR, tree, principal, stage="agent_journal")
+            return Completion.UNKNOWN
+
+    def _run_task(self, tree: _Tree, number: int, depth: int, principal: Any, task: Any, parent_run_id: str) -> tuple:
         """One task's attempts, written into the ledger: (the last RunResult, the word the checkpoint stopped it with, or "").
         A child is tried again only when the ledger allows it and the checkpoint still allows a call; the root never."""
         attempt = 1
         while True:
             node = _Node(tree, number, depth)
-            result = self._agent(node, self._limits(tree, depth)).run(principal, task, correlation_id=tree.cid,
-                                                                      cancel=node.checkpoint)
+            result = self._one_attempt(node, principal, task, parent_run_id)
             stopped = node.stopped if result.stop == Stop.CANCELLED else ""
             state, reason = node_outcome(result, stopped, tree.ledger.children(number))
             tree.ledger.finish(number, state, reason, attempt_record(attempt, result))
@@ -270,6 +324,23 @@ class Orchestrator:
                 return result, stopped
             tree.ledger.retry(number)
             attempt += 1
+
+    def _one_attempt(self, node: _Node, principal: Any, task: Any, parent_run_id: str) -> Any:
+        """One run of one task. The root's agent records its own run; a child's, which writes nothing, is recorded here."""
+        tree = node.tree
+        agent = self._agent(node, self._limits(tree, node.depth))
+        if self._journal is None or node.depth == 0:
+            if self._journal is not None:
+                agent._parent_run = parent_run_id
+            return agent.run(principal, task, correlation_id=tree.cid, cancel=node.checkpoint, request_id=tree.request_id)
+        self._open_run(tree, "task", parent_run_id, principal, node.run_id)
+        stop = Stop.ERROR
+        try:
+            result = agent.run(principal, task, correlation_id=tree.cid, cancel=node.checkpoint)
+            stop = result.stop
+        finally:
+            self._close_run(tree, node.run_id, stop, principal)
+        return result
 
     def _limits(self, tree: _Tree, depth: int) -> Limits:
         """The root's are the application's. A child gets its own, and never more time than the tree has left."""
@@ -292,8 +363,13 @@ class Orchestrator:
         runner.registry = registry
         gate = _Gate(node, runner, self.delegate_permission, self.policy.max_task_chars, self.runner.log or self.log, self.log)
         guard = self.guard_factory() if self.guard_factory else None
-        return Agent(self._counted_model(node.tree), gate, system_prompt=self.system_prompt, limits=limits, guard=guard,
-                     log=self.log, profile=self.profile, tool_help=self.tool_help, clock=self.clock, execution=self.execution)
+        options = dict(system_prompt=self.system_prompt, limits=limits, guard=guard, log=self.log, profile=self.profile,
+                       tool_help=self.tool_help, clock=self.clock, execution=self.execution)
+        if node.depth or self.verification is None:
+            return Agent(self._counted_model(node.tree), gate, **options)
+        agent = _RootAgent(self._counted_model(node.tree), gate, verification=self.verification, **options)
+        agent._run_id, agent._run_kind = node.run_id, "task"
+        return agent
 
     def _counted_model(self, tree: _Tree) -> Callable[[str, tuple, tuple], Any]:
         def model(system: str, transcript: tuple, tools: tuple) -> Any:
@@ -316,7 +392,7 @@ class Orchestrator:
             child = tree.ledger.start(parent.number, signature(task))
             tree.chars += len(task)
             try:
-                result, _stopped = self._run_task(tree, child.node, child.depth, principal, task)
+                result, _stopped = self._run_task(tree, child.node, child.depth, principal, task, parent.run_id)
             except Exception:
                 tree.ledger.finish(child.node, TaskState.FAILED, "internal")
                 self._not_succeeded(tree, child.node, principal)
