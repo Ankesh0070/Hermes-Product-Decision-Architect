@@ -2,7 +2,7 @@
 
 No function here takes the model's words. What can be quoted is the whole result of a read, attributed to it.
 """
-from .effects import ALREADY_DONE, WriteState
+from .effects import ALREADY_DONE, IN_PLACE, NOT_REPEATED, WriteState
 
 LANGUAGES = ("en", "hinglish", "hi")
 MAX_WRITE_LINES = 20
@@ -23,6 +23,8 @@ _TEXT = {
         _S.REFUSED: "Not carried out: {what} ({why}).",
         _S.CANCELLED: "Cancelled before it started: {what} ({why}).",
         "already_done": "Already done and confirmed earlier, not repeated: {what}.",
+        "not_repeated": "Not sent again, and it could not be confirmed that it is in place now: {what}.",
+        "in_place": "Not sent by this run. A check just now shows it is in place: {what}.",
         "unrecorded": "An action was not carried out, because it could not be recorded.",
         "nothing": "Nothing was changed, saved or sent in this run.",
         "stopped": "I could not finish the answer.",
@@ -34,7 +36,7 @@ _TEXT = {
         "label": {_S.VERIFIED: "done and confirmed", _S.ACKNOWLEDGED_UNVERIFIED: "verification pending", _S.FAILED: "not done",
                   _S.UNKNOWN_WRITE: "not known", _S.RECONCILIATION_REQUIRED: "to be checked",
                   _S.PARTIALLY_COMPLETED: "partly done", _S.REFUSED: "not carried out", _S.CANCELLED: "cancelled",
-                  "already_done": "already done"},
+                  "already_done": "already done", "not_repeated": "not confirmed", "in_place": "in place, not sent"},
     },
     "hinglish": {
         _S.VERIFIED: "Ho gaya aur jaancha gaya: {what}.",
@@ -46,6 +48,8 @@ _TEXT = {
         _S.REFUSED: "Nahi kiya gaya: {what} ({why}).",
         _S.CANCELLED: "Shuru hone se pehle roka gaya: {what} ({why}).",
         "already_done": "Pehle hi ho chuka aur jaancha ja chuka hai, dobara nahi kiya: {what}.",
+        "not_repeated": "Dobara nahi bheja, aur yeh confirm nahi ho saka ki abhi maujood hai: {what}.",
+        "in_place": "Is run ne nahi bheja. Abhi ki jaanch mein yeh maujood hai: {what}.",
         "unrecorded": "Ek action nahi kiya gaya, kyunki use record nahi kiya ja saka.",
         "nothing": "Is run mein kuch badla, save ya bheja nahi gaya.",
         "stopped": "Main jawab poora nahi kar saka.",
@@ -57,7 +61,7 @@ _TEXT = {
         "label": {_S.VERIFIED: "ho gaye aur jaanche gaye", _S.ACKNOWLEDGED_UNVERIFIED: "jaanch baaki", _S.FAILED: "nahi hue",
                   _S.UNKNOWN_WRITE: "pata nahi", _S.RECONCILIATION_REQUIRED: "jaanch zaroori",
                   _S.PARTIALLY_COMPLETED: "kuch hissa hua", _S.REFUSED: "nahi kiye gaye", _S.CANCELLED: "roke gaye",
-                  "already_done": "pehle hi ho chuke"},
+                  "already_done": "pehle hi ho chuke", "not_repeated": "confirm nahi", "in_place": "maujood, bheje nahi"},
     },
     "hi": {
         _S.VERIFIED: "हो गया और जाँचा गया: {what}।",
@@ -69,6 +73,8 @@ _TEXT = {
         _S.REFUSED: "नहीं किया गया: {what} ({why})।",
         _S.CANCELLED: "शुरू होने से पहले रोका गया: {what} ({why})।",
         "already_done": "पहले ही हो चुका और जाँचा जा चुका है, दोबारा नहीं किया: {what}।",
+        "not_repeated": "दोबारा नहीं भेजा, और यह पक्का नहीं हो सका कि अभी मौजूद है: {what}।",
+        "in_place": "इस रन ने नहीं भेजा। अभी की जाँच में यह मौजूद है: {what}।",
         "unrecorded": "एक काम नहीं किया गया, क्योंकि उसे दर्ज नहीं किया जा सका।",
         "nothing": "इस रन में कुछ बदला, सहेजा या भेजा नहीं गया।",
         "stopped": "मैं जवाब पूरा नहीं कर सका।",
@@ -80,7 +86,7 @@ _TEXT = {
         "label": {_S.VERIFIED: "हो गए और जाँचे गए", _S.ACKNOWLEDGED_UNVERIFIED: "जाँच बाकी", _S.FAILED: "नहीं हुए",
                   _S.UNKNOWN_WRITE: "पता नहीं", _S.RECONCILIATION_REQUIRED: "जाँच ज़रूरी",
                   _S.PARTIALLY_COMPLETED: "कुछ हिस्सा हुआ", _S.REFUSED: "नहीं किए गए", _S.CANCELLED: "रोके गए",
-                  "already_done": "पहले ही हो चुके"},
+                  "already_done": "पहले ही हो चुके", "not_repeated": "पक्का नहीं", "in_place": "मौजूद, भेजे नहीं"},
     },
 }
 
@@ -93,7 +99,8 @@ _WHY = {
            "handler_failed": "the tool failed while running", "unclassified": "the tool's reply was not understood",
            "no_evidence": "there is no way to check it", "restart": "the program restarted while it was running",
            "already_asked": "it was already asked for in this run", "not_approved": "it was not approved",
-           "skipped": "an earlier step did not finish", "stopped": "the run ended first", "journal": "it could not be recorded"},
+           "skipped": "an earlier step did not finish", "stopped": "the run ended first", "journal": "it could not be recorded",
+           "not_written": "nothing was written"},
     "hinglish": {"denied": "approval nahi mili", "stale": "approval purani ho gayi thi", "no_approver": "approve karne wala koi nahi",
                  "precheck": "pehle ki jaanch fail hui", "precheck_inconclusive": "pehle ki jaanch nahi ho saki",
                  "cancelled": "run cancel kiya gaya", "tool_calls": "tool limit poori ho gayi", "seconds": "samay khatam ho gaya",
@@ -102,7 +109,7 @@ _WHY = {
                  "no_evidence": "jaanchne ka koi tareeka nahi", "restart": "chalte hue program restart hua",
                  "already_asked": "is run mein pehle hi maanga gaya tha", "not_approved": "approval nahi mili",
                  "skipped": "pehle wala step poora nahi hua", "stopped": "run pehle khatam ho gaya",
-                 "journal": "record nahi ho saka"},
+                 "journal": "record nahi ho saka", "not_written": "kuch likha nahi gaya"},
     "hi": {"denied": "मंज़ूरी नहीं मिली", "stale": "मंज़ूरी पुरानी हो गई थी", "no_approver": "मंज़ूरी देने वाला कोई नहीं",
            "precheck": "पहले की जाँच विफल रही", "precheck_inconclusive": "पहले की जाँच नहीं हो सकी",
            "cancelled": "रन रद्द किया गया", "tool_calls": "टूल सीमा पूरी हो गई", "seconds": "समय खत्म हो गया",
@@ -110,7 +117,7 @@ _WHY = {
            "unclassified": "टूल का जवाब समझ नहीं आया", "no_evidence": "जाँचने का कोई तरीका नहीं",
            "restart": "चलते हुए प्रोग्राम दोबारा शुरू हुआ", "already_asked": "इस रन में पहले ही माँगा गया था",
            "not_approved": "मंज़ूरी नहीं मिली", "skipped": "पहले वाला चरण पूरा नहीं हुआ", "stopped": "रन पहले खत्म हो गया",
-           "journal": "दर्ज नहीं हो सका"},
+           "journal": "दर्ज नहीं हो सका", "not_written": "कुछ लिखा नहीं गया"},
 }
 
 
@@ -126,8 +133,8 @@ def why(word: str, language: str) -> str:
 def _key(entry) -> str:
     """Which sentence an entry gets. It depends on the journal's state and reason and on nothing else."""
     state = entry.current_state
-    if state == _S.REFUSED and entry.error_class == ALREADY_DONE:
-        return "already_done"
+    if state == _S.REFUSED and entry.error_class in (ALREADY_DONE, NOT_REPEATED, IN_PLACE):
+        return entry.error_class
     return {_S.DISPATCHED: _S.UNKNOWN_WRITE, _S.REQUESTED: _S.REFUSED}.get(state, state)
 
 
@@ -147,7 +154,7 @@ def compose(entries: tuple, *, language: str = "en", reads: tuple = (), steps: t
     ordered = sorted(entries, key=lambda e: _ORDER.index(e.current_state))
     said: dict = {}                                      # (intent, state) once: a blocked repeat adds no second line
     for entry in ordered:
-        said.setdefault((entry.intent_key, entry.current_state, entry.error_class == ALREADY_DONE), entry)
+        said.setdefault((entry.intent_key, entry.current_state, _key(entry)), entry)
     lines, claimed, seen = [], {}, set()
     if len(said) > 1:                                    # counted from the same entries as the lines below
         counts: dict = {}

@@ -105,6 +105,7 @@ class PlannedAgent(Agent):
             st.unfinished = unfinished()
             result = dataclasses.replace(result, outcomes=tuple(outcomes), plan_hash=plan.hash)
             self._journal_unsent(st, plan, dict(outcomes), result.stop, cid, pid)
+            st.missing = any(self._only_writes(step) and step.number not in st.journaled for step in plan.order)
             return self._verified(st, result, cid, pid, plan.order)
 
         for step in plan.order:
@@ -145,6 +146,10 @@ class PlannedAgent(Agent):
         if answer.stop == Stop.DONE and any(status != "ok" for _id, status in outcomes):
             answer = dataclasses.replace(answer, detail="incomplete")
         return answer
+
+    def _only_writes(self, step: PlanStep) -> bool:
+        """Is this a step that can do nothing but write? Then it needs a write. A step that may also read does not say so."""
+        return step.kind == "tool" and bool(step.tools) and all(self._journals(name) for name in step.tools)
 
     def _journal_unsent(self, st: _State, plan: Plan, status: dict, stop: str, cid: str, pid: Optional[str]) -> None:
         """A write the plan asked for that never reached the loop's one call (no approval, a step skipped, a run that ended)
@@ -255,6 +260,8 @@ class PlannedAgent(Agent):
                     return not_done("call_refused")
                 if unconfirmed:                                        # nothing that depends on it may take it as done
                     return not_done("not_confirmed")
+                if self._only_writes(step) and step.number not in st.journaled:    # words are not a write
+                    return not_done("not_written")
                 result = self._step_result(text, cid, pid)
                 if withheld or result is None:                         # it ran, but what came of it can not be relied on
                     return not_done("withheld")

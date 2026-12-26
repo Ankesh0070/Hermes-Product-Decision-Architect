@@ -35,7 +35,9 @@ TRANSITIONS = {
     _S.VERIFIED: frozenset(), _S.FAILED: frozenset(), _S.REFUSED: frozenset(), _S.CANCELLED: frozenset(),
 }
 
-ALREADY_DONE = "already_done"            # the reason of a repeat that was not sent because the first one is verified
+ALREADY_DONE = "already_done"          # this run sent it, and reading it back again just now found it
+NOT_REPEATED = "not_repeated"          # not sent again, and it could not be read back as being in place
+IN_PLACE = "in_place"                  # read back just now as being in place, but this run did not send it
 
 
 class Completion:
@@ -57,7 +59,8 @@ def allowed(old: str, new: str) -> bool:
 def completion(rows, *, run_done: bool, steps_ok: bool = True, unrecorded: bool = False) -> str:
     """`rows` is (state, reason) of each journal entry of the run; `unrecorded` that a write was asked for and could not be
     written down, so it was not sent. The worst of them decides."""
-    states = {_S.VERIFIED if state == _S.REFUSED and why == ALREADY_DONE else state for state, why in rows}
+    counts_as = {ALREADY_DONE: _S.VERIFIED, IN_PLACE: _S.ACKNOWLEDGED_UNVERIFIED}      # any other refusal is one
+    states = {counts_as.get(why, state) if state == _S.REFUSED else state for state, why in rows}
     if states & {_S.DISPATCHED, _S.UNKNOWN_WRITE, _S.RECONCILIATION_REQUIRED}:
         return Completion.UNKNOWN
     if _S.PARTIALLY_COMPLETED in states:
@@ -86,11 +89,19 @@ def worst(values) -> str:
 
 
 def standing(entries: tuple) -> tuple:
-    """Without the attempts that were never sent and whose intent was verified afterwards: a check that refused a write until
-    something had been read is no failure of the write."""
-    done = {e.intent_key for e in entries if e.current_state == _S.VERIFIED}
-    return tuple(e for e in entries if not (
-        e.current_state == _S.REFUSED and e.dispatched_at is None and e.error_class != ALREADY_DONE and e.intent_key in done))
+    """Without the attempts that were never sent and whose intent was verified **afterwards**: a check that refused a write
+    until something had been read is no failure of the write. A refusal that comes after the verified write stays: it was
+    asked for again and not carried out. `entries` are in the order they were asked for."""
+    later: set = set()
+    kept = []
+    for e in reversed(entries):
+        if e.current_state == _S.VERIFIED:
+            later.add(e.intent_key)
+        if not (e.current_state == _S.REFUSED and e.dispatched_at is None and e.error_class != ALREADY_DONE
+                and e.intent_key in later):
+            kept.append(e)
+    return tuple(reversed(kept))
 
 
-__all__ = ["WriteState", "Completion", "OPEN", "TRANSITIONS", "ALREADY_DONE", "allowed", "completion", "worst", "standing"]
+__all__ = ["WriteState", "Completion", "OPEN", "TRANSITIONS", "ALREADY_DONE", "NOT_REPEATED", "IN_PLACE", "allowed",
+           "completion", "worst", "standing"]

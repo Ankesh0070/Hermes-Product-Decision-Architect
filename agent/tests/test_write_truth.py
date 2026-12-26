@@ -325,8 +325,9 @@ def test_the_same_intent_after_a_restart(tmp_path):
 
     store.how_get = "ok"                                                   # the read-back works now
     third = App(use(put()), DONE, store=store, journal=MemoryJournal(list(rows.values()))).run()
-    assert len(store.puts) == 1 and third.ok
-    assert third.text == "Already done and confirmed earlier, not repeated: “note a”."
+    assert len(store.puts) == 1 and (one(third).current_state, one(third).error_class) == (S.REFUSED, "in_place")
+    assert third.completion == Completion.UNCONFIRMED and not third.ok      # this run sent nothing
+    assert third.text == "Not sent by this run. A check just now shows it is in place: “note a”."
 
 
 def test_only_a_person_can_clear_an_open_write_without_a_read_back():
@@ -469,12 +470,13 @@ def test_the_application_picks_the_language(language, words):
     assert result.text.startswith(words)
 
 
-def test_report_mode_keeps_the_text_and_tells_the_truth_beside_it():
+def test_report_mode_answers_about_a_write_from_the_journal():
     app = App(use(put()), claim("Saved."), store=Store(put="error_text"), mode="report")
     result = app.run()
-    assert "Saved." in result.text and not result.ok and result.completion == Completion.UNKNOWN
-    assert [n.text for n in result.verification.notices] == ["Needs checking before it can be tried again: “note a”."]
-    assert one(result).user_visible_claim == ""
+    sentence = "Needs checking before it can be tried again: “note a”."
+    assert result.text == sentence and not result.ok and result.completion == Completion.UNKNOWN
+    assert [n.text for n in result.verification.notices] == [sentence]
+    assert one(result).user_visible_claim == sentence
 
 
 # ------------------------------------------------------------------------------------------------ plans and construction
@@ -711,8 +713,8 @@ def test_a_write_confirmed_while_the_same_one_waits_is_not_sent_again():
                  store=store, journal=journal).run()
     assert store.puts == [("a", "hello")]
     assert first[0].completion == Completion.COMPLETED
-    assert (one(second).current_state, one(second).error_class) == (S.REFUSED, "already_done")
-    assert "Done and confirmed" not in second.text
+    assert (one(second).current_state, one(second).error_class) == (S.REFUSED, "in_place")
+    assert second.completion == Completion.UNCONFIRMED and "Done and confirmed" not in second.text
 
 
 def test_runs_that_ask_at_once_send_once(tmp_path):

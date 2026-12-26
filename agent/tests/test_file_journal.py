@@ -81,7 +81,7 @@ def test_after_a_restart_the_open_write_is_read_back_and_not_sent(tmp_path):
     with FileJournal(path) as journal:
         second = App(use(put()), DONE, store=store, journal=journal).run()
     assert store.puts == [("a", "hello")] and store.gets == ["a", "a"]
-    assert second.text == "Already done and confirmed earlier, not repeated: “note a”."
+    assert second.text == "Not sent by this run. A check just now shows it is in place: “note a”."
 
 
 @pytest.mark.parametrize("broken", ["replace", "fsync"])

@@ -25,12 +25,14 @@ deliver a false claim.
 | A read-back that does not find the effect | `failed` with `absence_is_final`, else `reconciliation_required` |
 | Repeat of an open intent | The old entry goes to `reconciliation_required` and is read back once; nothing is sent. No approval skips this |
 | A call still `dispatched` elsewhere | Left alone; the new request is blocked |
-| Two runs that want the same thing at once | It is sent once. `dispatch` refuses while the other is open, and, when the other was confirmed after this run started (a task counts from its parent run), the entry is `refused` as `already_done`. A run that starts after the confirmation means it anew |
+| Two runs that want the same thing at once | It is sent once. `dispatch` refuses while the other is open, and, when the other was confirmed after this run started (a task counts from its parent run), nothing is sent: the write is read back and the entry is `refused` as `in_place` or `not_repeated`. A run that starts after the confirmation means it anew |
 | Holds in the same run | For unknown, partial and to-be-reconciled writes. An accepted write holds nothing but its own intent |
 | `ok` | False unless every write is verified, or there is none, in both modes |
-| `report` with a journal | Journals, verifies and blocks repeats; the model's text is delivered as before |
+| Asked again for a verified write | Never sent. It is read back again first. Found, and this run sent it: `already_done` (counts as verified). Found, and this run did not send it: `in_place` (`unconfirmed`). Not found, or it can not be read (no probe, no budget): `not_repeated` (`failed`). So after A, B, A again, the third is `not_repeated` |
+| A plan step that can only write | Ends `not_written` when no write was asked for, and the run is `failed`, also when the step was skipped or never reached. A step that may also read, and a run without a plan, say nothing about what had to be written |
+| `report` with a journal | A run that asked or needed to write gets the composed answer, the same as `enforce`. A run with no write gets the model's reply without the sentences `claim_words` reads as "done", followed by "Nothing was changed, saved or sent in this run."; a reply that claims nothing is delivered as it is |
 | `enforce` with a journal | The answer is composed; no correction call is made; the reply only chooses which reads to quote |
-| A refusal later followed by a verified write of the same intent | Left out of the answer and of completion (a check that asks for a read first is no failure) |
+| A refusal later followed by a verified write of the same intent | Left out of the answer and of completion (a check that asks for a read first is no failure). A refusal **after** the verified write stays and counts |
 | Restart | `hermes_store.FileJournal(path)` keeps the journal on disk (below); loading turns `dispatched` into `unknown_write` and a run still `running` into `interrupted` |
 | Entry field `retry_count` | Earlier entries of the same intent. The loop never repeats a write |
 | Plan steps | A step with a write that is not verified is `not_confirmed` or `call_failed`, so nothing that depends on it runs |
@@ -68,14 +70,15 @@ the server can not tell which those are.
 ### The claim signal
 
 `claim_words.signals(text)` marks a final reply that reads as "done" (English, Hinglish, Hindi, marks). It goes to
-`Verification.claim_signals` and, when the writes are not all verified, to a `CLAIM_UNBACKED` event. **It decides nothing**: text,
-state, completion and `ok` are the same whatever it returns. It misses paraphrases, and is not the judge of section 7.
+`Verification.claim_signals` and, when the writes are not all verified, to a `CLAIM_UNBACKED` event. **No state, completion or
+`ok` comes from it.** It decides one thing about text: in `report`, for a run with no write, a sentence it marks is left out. It
+misses paraphrases, so there such a claim is still delivered, and it can leave out a true sentence about the past ("the file was
+updated yesterday"). It is not the judge of section 7.
 
 ### `announce`: not built
 
-There is no `delivery` setting. **By default, `report` delivers the model's reply unchanged, a false claim included**, also with a
-journal; the truth is in `RunResult.ok`, `completion` and `verification.notices`, and an application that shows the text in that
-mode has to show those too. Without a journal nothing changes in either mode.
+There is no `delivery` setting. Without a journal nothing changes in either mode, and **`report` then delivers the model's reply
+unchanged, a false claim included**. With a journal, `report` delivers as the table in this section says.
 
 ### Budgets
 
@@ -91,7 +94,8 @@ mode has to show those too. Without a journal nothing changes in either mode.
 **Remaining gaps:** the file is rewritten whole and nothing is pruned; on Windows the rename itself can not be fsynced; one
 process per journal file; `max_probes` (4 by default) limits read-backs, so a fifth write in one run stays
 `acknowledged_unverified` unless it is raised; a read-back is only as good as the contract's `probe` (an effect that was already
-there reads as verified).
+there reads as verified); a run without a plan whose model never calls the write tool is `no_write` and `ok`, because nothing
+says a write was needed.
 
 ## 0. Audit of what exists
 
@@ -332,7 +336,7 @@ Progress messages, when they exist, are composed the same way.
 ## 6. Modes
 
 `mode="enforce"` always delivers the composed answer. `report` was to have a new setting, `delivery = "as_is" | "announce"`.
-**It is not built (section 0A): `report` behaves as the `as_is` column, except that a journal also blocks repeats.**
+**It is not built (section 0A): without a journal `report` behaves as the `as_is` column; with one, as 0A says.**
 
 | | No policy (default) | `report`, `as_is` | `report`, `announce` | `enforce` |
 |---|---|---|---|---|

@@ -120,10 +120,11 @@ def test_without_a_parent_record_the_root_can_not_write():
     assert tree.store.puts == [] and not result.ok and result.completion == Completion.UNKNOWN
 
 
-def test_report_mode_keeps_the_text_and_is_still_not_ok():
+def test_report_mode_answers_from_the_journal_and_is_not_ok():
     tree = Tree(use(put()), claim("Saved."), store=Store(put="error_text"), mode="report")
     result = tree.run()
-    assert "Saved." in result.text and not result.ok and result.stop == Stop.DONE
+    assert result.text == "Needs checking before it can be tried again: “note a”."
+    assert not result.ok and result.stop == Stop.DONE
 
 
 def test_a_policy_without_a_journal_is_refused():

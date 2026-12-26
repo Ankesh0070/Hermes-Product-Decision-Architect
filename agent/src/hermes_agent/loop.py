@@ -70,6 +70,7 @@ MAX_TARGET_CHARS = 120                     # the application's phrase for what a
 MAX_UNASKED_READS = 3                      # composed answer of a run with no write: reads quoted when the reply points at none
 CLAIM_UNBACKED = "CLAIM_UNBACKED"          # the reply reads as "done" and the journal does not say so (codes only; a signal)
 _SENTENCE = re.compile(r"[.!?\u0964;](?:\s|$)")            # a phrase that ends a sentence could be read as a second one
+_BETWEEN_SENTENCES = re.compile(r"((?<=[.!?\u0964])[ \t]+|\n+)")     # kept apart from the sentences by `split`
 _REASON = re.compile(r"[a-z_]{1,40}(?::[A-Za-z0-9_]{1,40})?")
 _CALL_ID = re.compile(r"call_[0-9]{1,4}")
 
@@ -116,7 +117,7 @@ class _State:
     __slots__ = ("start", "steps", "calls", "chars", "denials", "seen", "trace", "records", "unknown", "signatures", "notes",
                  "freshness", "unresolved", "unresolved_all", "held", "probes", "given", "task", "review", "unfinished",
                  "principal", "rejections", "corrections", "run_id", "principal_key", "approvals", "journaled", "unrecorded",
-                 "reason", "shown", "run_recorded", "signals")
+                 "reason", "shown", "run_recorded", "signals", "missing")
 
     def __init__(self, start: float):
         self.start, self.steps, self.calls, self.chars, self.denials = start, 0, 0, 0, 0
@@ -147,7 +148,8 @@ class _State:
         self.reason = ""                            # why the runner turned the last call down
         self.shown: tuple = ()                      # call numbers of the reads the answer is to quote
         self.run_recorded = False                   # the run itself is in the journal: without that no write is sent
-        self.signals: tuple = ()                    # claim_words codes of the final reply; they decide nothing
+        self.signals: tuple = ()                    # claim_words codes of the final reply; no state comes from them
+        self.missing = False                        # a plan step that only writes has no write on record
 
 
 class Agent:
@@ -352,6 +354,13 @@ class Agent:
             began = self.clock()
             if action is not None and not word:             # on record as sent before the handler can be reached
                 word = self._dispatch(st, action, step, cid, pid)
+                if word == effects.ALREADY_DONE:            # another run confirmed it meanwhile: read it before saying so
+                    word = effects.NOT_REPEATED
+                    if st.calls < lim.max_tool_calls:       # room for the read besides this call, which is counted
+                        st.calls -= 1                       # the read takes the earlier number, as in `_before_write`
+                        word = self._repeat(st, principal, contract, arguments, sig, False, cancel, cid, pid, step)
+                        st.calls += 1
+                        call_id = f"call_{st.calls}"
             st.reason = ""
             with acting(None if word else action):
                 state, outcome, text = self._attempt(principal, name, arguments, word, known, read_only, cid, pid, st)
@@ -637,7 +646,8 @@ class Agent:
     def _before_write(self, st: _State, principal: Any, contract: ToolContract, arguments: dict, sig: str, action: Any,
                       cancel: Optional[Callable[[], bool]], cid: str, pid: Optional[str], step: int) -> str:
         """What the journal already holds of the same intent, looked at before anything is sent. An open write is read back
-        once; it is never sent again while it is open, whoever approved."""
+        once; it is never sent again while it is open, whoever approved. A verified one is read back again before this run
+        calls it done."""
         try:
             key = action.intent_key
             open_ = self._journal.open_actions(key)
@@ -648,8 +658,8 @@ class Agent:
             self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
             return "journal"
         if not open_:                                            # inside one run an intent is sent once
-            if any(e.current_state == WriteState.VERIFIED for e in mine):
-                return effects.ALREADY_DONE
+            if any(e.current_state == WriteState.VERIFIED for e in mine):   # what was true then may not be now
+                return self._repeat(st, principal, contract, arguments, sig, True, cancel, cid, pid, step)
             return "already_asked" if mine else ""
         if any(e.current_state == WriteState.DISPATCHED for e in open_):     # it may still be running, in another run
             return "reconciliation_required"
@@ -664,13 +674,23 @@ class Agent:
             now = [self._settle(e, WriteState.VERIFIED, cid, pid, readback="passed", evidence=(("readback", "passed"),))
                    for e in open_]
             if all(state == WriteState.VERIFIED for state in now):
-                return effects.ALREADY_DONE
+                return effects.ALREADY_DONE if mine else effects.IN_PLACE       # in place is not the same as sent by us
         if seen == ProbeOutcome.CONFIRMED_NOT_DONE and contract.write.absence_is_final and not partly:
             now = [self._settle(e, WriteState.FAILED, cid, pid, readback="failed", evidence=(("readback", "absent"),))
                    for e in open_]
             if all(state == WriteState.FAILED for state in now):
                 return ""
         return "reconciliation_required"
+
+    def _repeat(self, st: _State, principal: Any, contract: ToolContract, arguments: dict, sig: str, sent: bool,
+                cancel: Optional[Callable[[], bool]], cid: str, pid: Optional[str], step: int) -> str:
+        """The word for a write that is on record as verified and is asked for again. `sent`: by this run."""
+        seen = ProbeOutcome.STILL_UNKNOWN
+        if contract.probe is not None:
+            seen = self._probe(st, principal, contract, arguments, cancel, cid, pid, step, before=sig)
+        if seen != ProbeOutcome.CONFIRMED_DONE:
+            return effects.NOT_REPEATED
+        return effects.ALREADY_DONE if sent else effects.IN_PLACE
 
     def _judge_write(self, contract: ToolContract, arguments: dict, action: Any, state: Optional[str], outcome: str, text: str,
                      reason: str, valid: str) -> tuple:
@@ -1050,19 +1070,21 @@ class Agent:
         return dataclasses.replace(result, trace=result.trace + (step,), verification=report)
 
     def _journaled(self, st: _State, result: RunResult, report, steps: tuple, cid: str, pid: Optional[str]) -> RunResult:
-        """The end of a run with an action journal: the writes are what the journal says, and in `enforce` so is the answer."""
+        """The end of a run with an action journal: the writes are what the journal says. The answer is composed from it in
+        `enforce`, and in `report` for a run that asked or needed to write."""
         language = self.verification.language
         try:
             entries: Optional[tuple] = tuple(self._journal.entries(st.run_id))
         except Exception:                                        # noqa: BLE001 - what can not be read is not known
             self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
             entries = None
+        unwritten = st.unrecorded or st.missing                  # a write that was needed has no entry: never a success
         if not st.run_recorded:                                  # nothing was sent: no write is sent without the run
-            completion = effects.completion([], run_done=result.stop == Stop.DONE, unrecorded=st.unrecorded)
+            completion = effects.completion([], run_done=result.stop == Stop.DONE, unrecorded=unwritten)
         else:
             try:                                                 # the journal works it out; the run only says why it ended
                 completion = self._journal.close_run(st.run_id, stop=result.stop, steps_ok=not st.unfinished,
-                                                     unrecorded=st.unrecorded).completion
+                                                     unrecorded=unwritten).completion
             except Exception:                                    # noqa: BLE001
                 self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
                 completion = Completion.UNKNOWN
@@ -1081,7 +1103,8 @@ class Agent:
         report = dataclasses.replace(report, status=status, notices=notices, entries=entries or (), completion=completion,
                                      claim_signals=st.signals)
         result = dataclasses.replace(result, completion=completion)
-        if self._enforce:
+        wrote = bool(entries) if entries is not None else any(self._journals(r.tool) for r in st.records)
+        if self._enforce or wrote or unwritten:
             said = self._say(st, None if entries is None else effects.standing(entries), result.stop, cid, pid)
             result = dataclasses.replace(result, text=said)
             if entries is not None:
@@ -1090,15 +1113,36 @@ class Agent:
                 except Exception:                                # noqa: BLE001 - what was read before stands
                     self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
                 report = dataclasses.replace(report, entries=entries)
-            self._escalate_journal(st, result.stop, completion, entries or (), cid, pid)
+            if self._enforce:
+                self._escalate_journal(st, result.stop, completion, entries or (), cid, pid)
+        elif result.stop == Stop.DONE:
+            result = dataclasses.replace(result, text=self._without_claims(result.text, cid, pid))
         return self._close(result, report, cid, pid)
+
+    def _without_claims(self, text: str, cid: str, pid: Optional[str]) -> str:
+        """In `report`, for a run with no write: the reply without the sentences that read as saying something was done, and
+        the journal's word that nothing was. A reply that claims nothing is delivered as it is."""
+        try:
+            pieces = _BETWEEN_SENTENCES.split(text)              # sentence, what follows it, sentence, ...
+            sentences = range(0, len(pieces), 2)
+            kept = [i for i in sentences if not claim_words.signals(pieces[i])]
+        except Exception:                                        # noqa: BLE001 - words that could not be read are not sent
+            self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_claims")
+            pieces, sentences, kept = [], range(1), []
+        if len(kept) == len(sentences):
+            return text
+        rest = "".join("".join(pieces[i:i + 2]) for i in kept).strip()
+        nothing = composer.compose((), language=self.verification.language)[0]
+        return f"{rest}\n{nothing}" if rest else nothing
 
     def _say(self, st: _State, entries: Optional[tuple], stop: str, cid: str, pid: Optional[str]) -> str:
         """The answer, composed from the journal and the reads, through the output guard."""
         language = self.verification.language
         if entries is None:
             return composer.broken(language)
-        reads = self._quotable_reads(st, unasked=not entries and not st.unrecorded) if stop == Stop.DONE else ()
+        reads = ()                                               # `report` quotes none: the reply pointed at none
+        if stop == Stop.DONE and self._enforce:
+            reads = self._quotable_reads(st, unasked=not entries and not st.unrecorded)
         # if the whole can not be sent: without the quoted reads and the described phrases
         for plain in (False, True):
             try:
