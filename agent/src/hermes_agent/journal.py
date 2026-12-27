@@ -112,10 +112,18 @@ def _speaks_of_it(record: ActionRecord) -> bool:
 _TURNED_DOWN = ("denied", "stale", "no_approver")     # the answer is in, and it was not a yes
 
 
+def _shadow(record: ActionRecord) -> bool:
+    """An entry put to nobody because another run was on the same write: it sent nothing and is no write of its own."""
+    return (record.dispatched_at is None and record.approval_state == "not_asked"
+            and record.current_state in (WriteState.REQUESTED, WriteState.RECONCILIATION_REQUIRED))
+
+
 def _keeps_the_id(record: ActionRecord) -> str:
     """Why this write keeps its request id for good, "" when it does not."""
     if record.dispatched_at is not None:
         return "dispatched"
+    if _shadow(record):                                  # the write it stood beside says for itself what became of it
+        return ""
     never_sent = record.current_state in (WriteState.REQUESTED, WriteState.REFUSED, WriteState.CANCELLED)
     if not never_sent or record.error_class in _MAY_EXIST:
         return "effect_may_exist"
@@ -194,6 +202,8 @@ class ActionJournal(Protocol):
     def request(self, *, intent_key: str, run_id: str, principal_id: str, tool_name: str, operation: str, target: str,
                 call_n: int = 0, request_key: str = "", payload_key: str = "", owner_key: str = "") -> ActionRecord: ...
 
+    # A person is asked only where `reserve` answers `pending_approval`. `not_asked` is refused with its `error_class`, or
+    # left to `dispatch` to refuse where that is "". A `not_asked` entry is never sent.
     def reserve(self, *, intent_key: str, run_id: str, principal_id: str, tool_name: str, operation: str, target: str,
                 call_n: int = 0, request_key: str = "", payload_key: str = "", owner_key: str = "") -> ActionRecord: ...
 
@@ -402,7 +412,7 @@ class MemoryJournal:
 
     def request(self, *, intent_key: str, run_id: str, principal_id: str, tool_name: str, operation: str, target: str,
                 call_n: int = 0, request_key: str = "", approval_state: str = "not_required",
-                payload_key: str = "", owner_key: str = "") -> ActionRecord:
+                payload_key: str = "", owner_key: str = "", error_class: str = "") -> ActionRecord:
         with self._lock:                                 # looked and written under one lock: the first tenant holds the id
             if self._of_another_tenant(request_key):
                 raise TenantConflict("this request id is held by another tenant")
@@ -414,19 +424,40 @@ class MemoryJournal:
                                           retry_count=earlier, run_id=run_id, principal_id=principal_id, call_n=call_n,
                                           request_key=request_key, approval_state=approval_state,
                                           payload_key=payload_key or intent_key,
-                                          owner_key=owner_key or owner_hash(principal_id)))
+                                          owner_key=owner_key or owner_hash(principal_id), error_class=error_class))
 
     def reserve(self, *, intent_key: str, run_id: str, principal_id: str, tool_name: str, operation: str, target: str,
                 call_n: int = 0, request_key: str = "", payload_key: str = "", owner_key: str = "") -> ActionRecord:
         """The entry written before a person is asked: from here on the request id is held for it, however its run ends.
-        `pending_approval`, or `not_asked` when the id is already held for something else. Decided and written under one lock."""
+
+        `pending_approval`: ask. `not_asked`: nobody is asked, and `error_class` is the word the write is refused with, ""
+        where the request already sent it and what became of that is the answer. Only the holder is asked, and only about a
+        write that was never sent and that no other run is on. Decided and written under one lock."""
         with self._lock:
             payload_key = payload_key or intent_key
-            held = bound_elsewhere(self.request_entries(request_key), payload_key, run_id)
+            rows = self.request_entries(request_key)
+            answer, word = "not_asked", ""
+            if bound_elsewhere(rows, payload_key, run_id):
+                word = "request_conflict"
+            elif any(r.payload_key == payload_key and _sent(r) for r in rows):
+                pass
+            elif any(r.payload_key == payload_key and r.run_id != run_id and self._on_its_way(r, rows) for r in rows):
+                word = "reconciliation_required"
+            elif rows and rows[0].owner_key != (owner_key or owner_hash(principal_id)):
+                word = "request_conflict"
+            else:
+                answer = "pending_approval"
             return self.request(intent_key=intent_key, run_id=run_id, principal_id=principal_id, tool_name=tool_name,
                                 operation=operation, target=target, call_n=call_n, request_key=request_key,
-                                payload_key=payload_key, owner_key=owner_key,
-                                approval_state="not_asked" if held else "pending_approval")
+                                payload_key=payload_key, owner_key=owner_key, approval_state=answer, error_class=word)
+
+    def _on_its_way(self, record: ActionRecord, rows: tuple) -> bool:
+        """Is a run that is still going about to send this entry, or asking a person whether it may? Only the holder of the
+        request, the user of its first entry, can have one."""
+        run = self._runs.get(record.run_id)
+        return (record.current_state == WriteState.REQUESTED and record.approval_state not in _TURNED_DOWN + ("not_asked",)
+                and record.owner_key == rows[0].owner_key and run is not None and run.status == "running"
+                and not bound_elsewhere(rows, record.payload_key, record.run_id))
 
     def answered(self, action_id: str, approval_state: str) -> ActionRecord:
         """What came of asking. The write itself stays as it is: not sent."""
@@ -439,7 +470,8 @@ class MemoryJournal:
     def dispatch(self, action_id: str, *, approval_state: str = "not_required") -> ActionRecord:
         """Written before the tool is called: two runs that want the same thing send it once. Refused while another entry of
         the same intent is open, and, with DuplicateIntent, when one was confirmed after this run started. A run that starts
-        after the confirmation means it anew, and it is sent, unless it is of the same request id: that sends an intent once."""
+        after the confirmation means it anew, and it is sent, unless it is of the same request id: that sends an intent once.
+        Under a request id only its holder sends, and no entry that was put to nobody is sent."""
         with self._lock:
             record = self._rows[action_id]
             if record.current_state != WriteState.REQUESTED:
@@ -460,6 +492,18 @@ class MemoryJournal:
             if any(mark > since and (not key or not other or other == key)
                    for other, mark in self._confirmed.get(record.intent_key, {}).items()):
                 raise DuplicateIntent("the same intent was confirmed while this run was going on")
+            if asked:
+                holder = record.owner_key == asked[0].owner_key
+                ahead = [r for r in asked if r.run_id != record.run_id and r.payload_key == record.payload_key
+                         and self._on_its_way(r, asked)]
+                # beside a write another run has put to a person, nothing goes: the answer may yet be no
+                if ahead and (not holder or any(r.approval_state in ("pending_approval", "approved") for r in ahead)):
+                    self._put(dataclasses.replace(record, approval_state="not_asked"))       # it stands beside that one
+                    raise JournalError("another run of this request is on this write")
+                if not holder:
+                    raise RequestConflict("this request id is held by another user")
+            if record.approval_state == "not_asked":
+                raise JournalError("nobody was asked about this write")
             return self._put(dataclasses.replace(record, current_state=WriteState.DISPATCHED, dispatched_at=self._now(),
                                                  approval_state=approval_state, reconciliation_required=True))
 
@@ -643,7 +687,9 @@ class MemoryJournal:
         other run takes in each write never sent under the id, one turned down as a conflict included.
 
         A run refused as a conflict says nothing of a write another run is still awaiting approval for, and beside a
-        conflict an unsettled write is shown as `reconciliation_required`. These are views: nothing on record changes."""
+        conflict an unsettled write is shown as `reconciliation_required`. A run by a user who does not hold the request is
+        shown a write it did not ask for as one entry that names nothing (`_unnamed`). These are views: nothing on record
+        changes."""
         with self._lock:
             rows = self.request_entries(request_key)
             if not rows:
@@ -656,9 +702,10 @@ class MemoryJournal:
             run = self._runs.get(run_id)
             who = self._owners.get(run_id) or ("" if run is None else owner_hash(run.principal_id))
             refused = any(r.run_id == run_id and r.error_class == "request_conflict" for r in rows)
+            put = {r.payload_key for r in rows if r.approval_state != "not_asked"}
             left: dict = {}
             for r in rows:
-                if r.run_id == run_id or r.payload_key in done:
+                if r.run_id == run_id or r.payload_key in done or (_shadow(r) and r.payload_key in put):
                     continue
                 if r.owner_key != who and r.payload_key not in mine:
                     continue                    # another user's write is shown only to a run that asked for that very write
@@ -674,10 +721,26 @@ class MemoryJournal:
                         # its run is still going and may yet send it: this is a view, nothing on record changes
                         r = dataclasses.replace(r, current_state=WriteState.RECONCILIATION_REQUIRED)
                     left[r.payload_key] = r
-            if refused or any(r.error_class == "request_conflict" for r in left.values()):
+            conflicted = refused or any(r.error_class == "request_conflict" for r in left.values())
+            if conflicted:
                 left = {key: dataclasses.replace(r, current_state=WriteState.RECONCILIATION_REQUIRED)
                         if _sent(r) and r.current_state in OPEN else r for key, r in left.items()}
-            return tuple(left.values())
+            if who == rows[0].owner_key:
+                return tuple(left.values())
+            return tuple(left.values()) + self._unnamed(rows, done | spoken | set(left), conflicted)
+
+    def _unnamed(self, rows: tuple, told: set, conflicted: bool) -> tuple:
+        """What a user who does not hold the request is told of the holder's writes not in `told`: that something is open,
+        or that something was not done. Not what: no tool, target, entry or run of the holder's is in it."""
+        theirs = [r for r in rows if r.owner_key == rows[0].owner_key and r.payload_key not in told and not _shadow(r)]
+        if any(r.current_state in OPEN or self._on_its_way(r, rows) for r in theirs):
+            state, word = WriteState.RECONCILIATION_REQUIRED, "reconciliation_required"
+        elif theirs and not conflicted:
+            state, word = WriteState.REFUSED, "request_conflict"
+        else:
+            return ()
+        return (ActionRecord("", "", "", "", "", "", 0.0, current_state=state, approval_state="not_asked",
+                             error_class=word),)
 
     def entries(self, run_id: str) -> tuple:
         """A run's actions in the order of their call numbers: one reserved and then given up counts from when it was given up."""

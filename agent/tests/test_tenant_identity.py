@@ -496,6 +496,16 @@ ENDS = {**{name: (how, "reconciliation_required", Completion.UNKNOWN) for name, 
         "verified": ({}, "already_done", Completion.COMPLETED),
         "failed": ({"put": "rejects"}, "not_repeated", Completion.FAILED)}
 
+# what the first run's own send comes to, when the run that came in was turned away
+OWN_SEND = {"unknown": ("handler_failed", Completion.UNKNOWN), "unconfirmed": ("", Completion.UNCONFIRMED),
+            "verified": ("", Completion.COMPLETED), "failed": ("rejected", Completion.FAILED)}
+
+
+def can_get_in(kind, who):
+    """Can a run that comes in as the first is about to send get a send of its own in? Only the holder's can, and only
+    where the first has nobody to ask: while an approval is taken or answered, the write is that run's to send."""
+    return kind != "planned" and who == NORTH
+
 
 @pytest.mark.parametrize("who", [NORTH, NORTH_TOO], ids=["same user", "another user"])
 @pytest.mark.parametrize("end", ENDS)
@@ -507,6 +517,10 @@ def test_a_run_overtaken_at_its_send_is_told_what_became_of_the_other_send(kind,
     site.journal.other = lambda: done.append(second.run(who))
     first = site.run(NORTH)
     assert len(site.store.puts) == 1 and len(done) == 1
+    if not can_get_in(kind, who):                       # the run that came in sent nothing and was told it is not settled
+        word, completion = OWN_SEND[end]
+        assert [e.error_class for e in inner(done[0]).verification.entries] == ["reconciliation_required"]
+        assert done[0].completion == Completion.UNKNOWN and not done[0].ok
     assert [e.error_class for e in inner(first).verification.entries] == [word]
     assert first.completion == completion
 
@@ -540,6 +554,15 @@ class Running(MemoryJournal):
 @pytest.mark.parametrize("who", [NORTH, NORTH_TOO], ids=["same user", "another user"])
 @pytest.mark.parametrize("kind", KINDS)
 def test_a_run_overtaken_by_a_send_still_going_is_not_told_it_failed(kind, who):
+    if not can_get_in(kind, who):           # no send of another run can be going: it is turned away before the handler
+        site, done = Site(kind, journal=Overtaken()), []
+        second = Site(kind, journal=site.journal, store=site.store)
+        site.journal.other = lambda: done.append((second.run(who), list(site.store.puts)))
+        first = site.run(NORTH)
+        (other, sent_by_then), = done
+        assert sent_by_then == [] and len(site.store.puts) == 1
+        assert other.completion == Completion.UNKNOWN and not other.ok and first.completion == Completion.COMPLETED
+        return
     journal, store = Running(), Held()
     journal.store = store
     site, second = Site(kind, journal=journal, store=store), Site(kind, journal=journal, store=store)

@@ -332,8 +332,8 @@ class PlannedAgent(Agent):
             if bound_paths(tool, step.arguments()) is None:           # a link may have appeared since the plan was accepted
                 refuse = "ambiguous_path"
             else:
-                refuse = self._reserve(st, step, cid, pid)
-                if not refuse:
+                refuse, ask = self._reserve(st, step, cid, pid)
+                if ask:
                     approved = self._approved(st, principal, plan, step, tool, cid, pid, run_id)
                     self._record_answer(st, step, cid, pid)
                     if not approved:
@@ -346,16 +346,19 @@ class PlannedAgent(Agent):
         status = {**not_done, "withheld": "withheld", "": "stopped"}.get(outcome, "ok")
         return status, result[: self.limits.max_step_result_chars], stop
 
-    def _reserve(self, st: _State, step: PlanStep, cid: str, pid: Optional[str]) -> str:
-        """Under a request id the write is on record before a person is asked about it: that holds the id for it. "" to go on
-        and ask, else the word the write is refused with, and nobody is asked."""
+    def _reserve(self, st: _State, step: PlanStep, cid: str, pid: Optional[str]) -> tuple:
+        """Under a request id the write is on record before a person is asked about it: that holds the id for it. (the word
+        the write is refused with or "", whether to ask a person). Nobody is asked about a write that is refused, or about
+        one this request already sent: the journal does not send it again and says what became of it."""
         if not st.request_key or not self._journals(step.call_name):
-            return ""
+            return "", True
         action = self._request_write(st, step.call_name, step.arguments(), step.number, cid, pid, reserve=True)
         if action is None:
-            return st.denied or "journal"
+            return st.denied or "journal", False
         st.ahead[step.number] = action
-        return "request_conflict" if action.approval_state == "not_asked" else ""
+        if action.approval_state == "not_asked":
+            return action.error_class, False
+        return "", True
 
     def _record_answer(self, st: _State, step: PlanStep, cid: str, pid: Optional[str]) -> None:
         """On the reserved entry, as soon as it is in. An answer that can not be written changes nothing that is sent."""

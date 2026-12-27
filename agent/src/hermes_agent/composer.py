@@ -27,6 +27,7 @@ _TEXT = {
         "in_place": "Not sent by this run. A check just now shows it is in place: {what}.",
         "unrecorded": "An action was not carried out, because it could not be recorded.",
         "turned_away": "Not carried out: this request id can not be used by this caller.",
+        "held_open": "Needs checking: an earlier action under this request id is not settled.",
         "nothing": "Nothing was changed, saved or sent in this run.",
         "stopped": "I could not finish the answer.",
         "read": "{tool} returned: “{text}”",
@@ -53,6 +54,7 @@ _TEXT = {
         "in_place": "Is run ne nahi bheja. Abhi ki jaanch mein yeh maujood hai: {what}.",
         "unrecorded": "Ek action nahi kiya gaya, kyunki use record nahi kiya ja saka.",
         "turned_away": "Nahi kiya gaya: yeh request id is caller ke liye istemal nahi ho sakta.",
+        "held_open": "Jaanch zaroori hai: is request id par pehle ka ek action abhi tay nahi hua hai.",
         "nothing": "Is run mein kuch badla, save ya bheja nahi gaya.",
         "stopped": "Main jawab poora nahi kar saka.",
         "read": "{tool} se mila: “{text}”",
@@ -79,6 +81,7 @@ _TEXT = {
         "in_place": "इस रन ने नहीं भेजा। अभी की जाँच में यह मौजूद है: {what}।",
         "unrecorded": "एक काम नहीं किया गया, क्योंकि उसे दर्ज नहीं किया जा सका।",
         "turned_away": "नहीं किया गया: यह request id इस caller के लिए इस्तेमाल नहीं हो सकती।",
+        "held_open": "जाँच ज़रूरी है: इस request id पर पहले का एक काम अभी तय नहीं हुआ है।",
         "nothing": "इस रन में कुछ बदला, सहेजा या भेजा नहीं गया।",
         "stopped": "मैं जवाब पूरा नहीं कर सका।",
         "read": "{tool} से मिला: “{text}”",
@@ -144,6 +147,8 @@ def _key(entry) -> str:
 def write_line(entry, language: str, plain: bool = False) -> str:
     """The sentence about one journal entry. `plain` names it by its tool, for when the described phrase can not be sent."""
     text = _TEXT[language]
+    if not entry.action_id:                  # for a user who does not hold the request id: nothing of the write is said
+        return text["held_open" if entry.current_state == _S.RECONCILIATION_REQUIRED else "turned_away"]
     key = _key(entry)
     what = "“" + _quotable(entry.tool_name if plain else entry.target) + "”"
     return text[key].format(what=what, why=why(entry.error_class or "stopped", language))
@@ -170,7 +175,8 @@ def compose(entries: tuple, *, language: str = "en", reads: tuple = (), steps: t
             line = f"{line} (call {entry.call_n})"
         seen.add(line)
         lines.append(line)
-        claimed[entry.action_id] = line
+        if entry.action_id:                              # a line that names no entry is on record under none
+            claimed[entry.action_id] = line
     if len(said) > MAX_WRITE_LINES:
         lines.append(text["more"].format(n=len(said) - MAX_WRITE_LINES))
     if turned_away:

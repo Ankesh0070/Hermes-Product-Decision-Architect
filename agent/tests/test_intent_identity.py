@@ -255,13 +255,17 @@ def test_a_refusal_in_the_retry_does_not_hide_that_the_earlier_write_is_unsettle
     store, journal, told = Store(put="ack_lost", get="crash"), MemoryJournal(), []
     steps = plan(step_fixed("s1", "put", key="a", text="hello"))
     App(steps, DONE, planned=True, store=store, journal=journal).run(request_id="req-1")
-    app = App(steps, DONE, planned=True, gate=True, approver=ScriptedApprover(False), store=store, journal=journal,
+    # Before: the retry put the unsettled write to the approver again, and the answer showed that "no" beside it.
+    # Now nobody is asked about a write the request has sent and not settled: it may already have happened, so no answer
+    # can decide anything about it, and no prompt may open the way to a second write. It stays one to be checked.
+    approver = ScriptedApprover(False)
+    app = App(steps, DONE, planned=True, gate=True, approver=approver, store=store, journal=journal,
               on_escalate=lambda principal, what: told.append(what))
     again = app.run(request_id="req-1")
+    assert approver.seen == []                                                          # no approval prompt
     assert len(store.puts) == 1 and again.completion == Completion.UNKNOWN and not again.ok
-    assert "Not carried out: “note a” (approval was refused)." in again.text
-    assert "Not known whether this happened: “note a”" in again.text
-    assert [state for _n, _tool, state in told[0].writes] == [S.REFUSED, S.UNKNOWN_WRITE]
+    assert "Needs checking before it can be tried again: “note a”." in again.text and "approval" not in again.text
+    assert [state for _n, _tool, state in told[0].writes] == [S.RECONCILIATION_REQUIRED]
 
 
 def test_after_a_restart_the_first_run_still_says_what_the_request_is(tmp_path):
@@ -324,19 +328,26 @@ def test_another_request_id_is_another_intent():
     assert first.intent_key == second.intent_key and first.idempotency_key != second.idempotency_key
 
 
-@pytest.mark.parametrize("inner,sends,reason", [("req-2", 2, ""), ("req-1", 1, "already_done"), ("", 1, "in_place")])
+@pytest.mark.parametrize("inner,sends,reason", [("req-2", 2, ""), ("req-1", 1, ""), ("", 1, "in_place")])
 def test_two_runs_that_overlap(inner, sends, reason):
-    store, journal = Store(), MemoryJournal()
+    # Before, under the same request id: the inner run, which needs no approval, sent the write while the outer one was
+    # still being approved, and the outer then read `already_done`. A "no" from the approver could no longer stop it.
+    # Now no other run of the request sends a write while its approval is open: the inner run sends nothing and is
+    # `unknown`, and the outer one, once it has its yes, is the one that sends.
+    store, journal, during = Store(), MemoryJournal(), {}
     outer = "req-1"
 
     def meanwhile(principal, request):
-        App(use(put()), DONE, store=store, journal=journal).run(request_id=inner)
+        run = App(use(put()), DONE, store=store, journal=journal).run(request_id=inner)
+        during.update(completion=run.completion, ok=run.ok, sent=len(store.puts))
         return True
 
     app = App(plan(step_fixed("s1", "put", key="a", text="hello")), DONE, planned=True, gate=True, approver=meanwhile,
               store=store, journal=journal)
     result = app.run(request_id=outer)
     assert len(store.puts) == sends and [why for _state, why in states(result)] == [reason]
+    if inner == outer:
+        assert during == {"completion": Completion.UNKNOWN, "ok": False, "sent": 0}
 
 
 def test_the_same_request_id_of_another_principal_of_the_tenant_is_the_same_request():
@@ -1023,21 +1034,21 @@ def test_a_changed_intent_while_the_first_write_is_in_flight_asks_nobody_and_is_
     assert shown(other) == [S.RECONCILIATION_REQUIRED, S.REFUSED] and first.completion == Completion.COMPLETED
 
 
-def test_the_same_verified_intent_is_asked_about_and_reused_as_before():
+def test_the_same_verified_intent_is_reused_and_nobody_is_asked_again():
     store, journal, approver = Store(), MemoryJournal(), ScriptedApprover(True)
     planned(store, journal, one_write()).run(request_id="req-1")
     again = planned(store, journal, one_write(), approver).run(request_id="req-1")
-    assert len(approver.seen) == 1 and len(store.puts) == 1
+    assert len(approver.seen) == 0 and len(store.puts) == 1
     assert states(again) == [(S.REFUSED, "already_done")] and again.completion == Completion.COMPLETED and again.ok
 
 
 @pytest.mark.parametrize("how_put,how_get", [("ack_lost", "crash"), ("ok", "crash")])
-def test_an_unsettled_write_of_the_same_intent_is_asked_about_and_not_sent(how_put, how_get):
+def test_an_unsettled_write_of_the_same_intent_is_put_to_nobody_and_not_sent(how_put, how_get):
     store, journal, approver = Store(put=how_put, get=how_get), MemoryJournal(), ScriptedApprover(True)
     planned(store, journal, one_write()).run(request_id="req-1")
     store.how_put, store.how_get = "ok", "ok"
     again = planned(store, journal, one_write(), approver).run(request_id="req-1")
-    assert len(approver.seen) == 1 and len(store.puts) == 1
+    assert len(approver.seen) == 0 and len(store.puts) == 1
     assert states(again) == [(S.RECONCILIATION_REQUIRED, "reconciliation_required")]
     assert again.completion == Completion.UNKNOWN and not again.ok
 
@@ -1137,8 +1148,9 @@ def test_a_second_run_during_a_two_write_plan_is_stopped_at_the_unrecorded_write
 
     first = planned(store, journal, TWO_WRITES, approve).run(request_id="req-1")
     other = seen["second"]
-    assert [why for _state, why in states(other)] == ["", "request_conflict"] and other.completion == Completion.FAILED
-    assert len(second.seen) == 1 and first.completion == Completion.COMPLETED
+    assert [why for _state, why in states(other)] == ["reconciliation_required", "request_conflict"]
+    assert other.completion == Completion.UNKNOWN and not other.ok    # the first write is being approved: put to nobody else
+    assert len(second.seen) == 0 and first.completion == Completion.COMPLETED
     later = planned(store, journal, TWO_WRITES).run(request_id="req-1")
     assert later.completion == Completion.COMPLETED and store.puts == [("a", "hello"), ("b", "hello")]
 
@@ -1212,13 +1224,19 @@ def test_a_journal_that_can_not_reserve_is_refused(missing):
 
 
 def test_a_write_approved_and_then_not_run_still_says_it_was_approved():
-    store, journal = Store(), MemoryJournal()
-    twice = plan(step_fixed("s1", "put", key="a", text="hello"), step_fixed("s2", "put", key="a", text="hello"))
-    result = App(twice, DONE, planned=True, gate=True, store=store, journal=journal,
-                 limits=Limits(max_steps=30, max_repeat=1)).run(request_id="req-1")        # the second is one call too many
-    assert result.stop == Stop.LOOP and len(store.puts) == 1
-    assert [(e["current_state"], e["approval_state"]) for e in journal.snapshot()] == [
-        (S.VERIFIED, "approved"), (S.REFUSED, "approved")]
+    # Before: the second step, the same write as the first, was put to the approver again after the first had been sent.
+    # Now a write that was approved and sent is put to nobody again and is not sent again, so a person can not be led
+    # into approving it a second time. What the test is named for is held with another write, "b", approved and then
+    # given up: that approval stays on record.
+    store, journal, approver = Store(), MemoryJournal(), ScriptedApprover(True)
+    steps = plan(step_fixed("s1", "put", key="a", text="hello"), step_fixed("s2", "put", key="a", text="hello"),
+                 step_fixed("s3", "put", key="b", text="hello"))
+    result = App(steps, DONE, planned=True, gate=True, approver=approver, store=store, journal=journal).run(
+        request_id="req-1", cancel=lambda: len(approver.seen) == 2)                     # given up once "b" is approved
+    assert [asked.step_number for asked in approver.seen] == [1, 3]                     # step 2 was put to nobody
+    assert result.stop == Stop.CANCELLED and [key for key, _text in store.puts] == ["a"]
+    assert [(e["target"], e["current_state"], e["approval_state"]) for e in journal.snapshot()] == [
+        ("note a", S.VERIFIED, "approved"), ("note a", S.REFUSED, "not_asked"), ("note b", S.CANCELLED, "approved")]
 
 
 @pytest.mark.parametrize("request_id", ["req-1", ""])

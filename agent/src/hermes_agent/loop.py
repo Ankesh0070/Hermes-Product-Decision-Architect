@@ -762,6 +762,8 @@ class Agent:
             self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
             st.unrecorded = True
             return "journal"
+        if action.approval_state == "not_asked":    # put to nobody: not sent, whatever an application's journal let by
+            return "reconciliation_required"
         return ""
 
     def _before_write(self, st: _State, principal: Any, contract: ToolContract, arguments: dict, sig: str, action: Any,

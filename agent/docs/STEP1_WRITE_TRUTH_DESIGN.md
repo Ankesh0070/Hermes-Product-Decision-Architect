@@ -97,15 +97,15 @@ for. The application gives the same id to every retry of it, and another id to d
 (`ValueError` without one), is 1 to 128 of `A-Z a-z 0-9 . _ : -`, is never shown to the model, and is stored only as two
 hashes, of the id and of the tenant.
 
-The table is about the user who asked first. What another user of the same tenant is told is under "Who a request id belongs
-to", below.
+The table is about the holder of the id, the user who asked first. What another user of the same tenant is told is under
+"Who a request id belongs to", below.
 
 | The same request id asks again, and the earlier send is | What happens |
 |---|---|
 | `verified` | Not sent. Read back first: found, `already_done` (the run can be `completed`); not found, `not_repeated` (`failed`). Where the tool has no read-back, a person's finding is reused |
 | `unknown_write`, `acknowledged_unverified`, `partially_completed`, `reconciliation_required`, `dispatched` (a crash after the send) | Not sent, and the retry settles nothing: `reconciliation_required`. A person settles it (`reconcile`) |
 | `failed` | Not sent: `not_repeated`. To try again, use a new request id |
-| Never sent (refused, cancelled), and one of the first run's writes | Sent |
+| Never sent (refused, cancelled), one of the first run's writes, and no run is on it | Sent, once it is approved where it needs approval |
 | Anything, but the retry asks for another tool, action, target or arguments | `request_conflict`: no person is asked, nothing is sent, and the run is `failed`; `unknown` beside a write that was sent and is not settled, which the answer then calls `reconciliation_required`. That is the reason on record whatever else would also have turned it down. A request id is what the **first run that asked for a write** under it asked for, so one run may ask for several writes, and a later run can not add to them |
 | Sent and not verified, and no entry of the retry speaks of it | The run takes it into its completion and its answer; it is not `completed` or `no_write`. It reads as the write stands: `unknown`, `unconfirmed` for `acknowledged_unverified`, `partial` for `partially_completed` |
 | Never sent, and the retry does not ask for it: **any write under the id, whichever run asked**, a conflict included | The run takes it in as not carried out; it is not `completed` or `no_write`. While the run that asked for it is still going and may yet send it: `unknown`, except that a run refused as a conflict says nothing of a write another run is still awaiting approval for |
@@ -122,6 +122,24 @@ The idempotency key a handler is given (`current_action()`) is the same for ever
 **Reserved before a person is asked.** Under a request id, a planned write that needs approval is put on record before the
 approver is called (`journal.reserve`): state `requested`, `approval_state` `pending_approval`. From then on the id is held for
 it, however that run ends. The journal decides whether the id is free, under its lock, in the same step as the record.
+
+**Who is asked.** `reserve` answers `pending_approval` only to the holder of the id, for a write that was never sent and that
+no other run is on. Every other answer is `not_asked`, with the word the write is refused with in `error_class`. So nobody
+is asked about a write the request has sent, or one another run of it is having approved or is about to send; a write that
+was never sent can be asked about again. A `not_asked` entry is never sent: `dispatch` refuses it, and the loop would not
+call the tool if a journal of the application's let it by. `dispatch` also refuses a user who does not hold the id, so a
+write that needs no approval is held to the same rule. And while one run has a write put to a person, or approved and not yet
+sent, `dispatch` refuses that write to every other run of the request, the holder's own run that needs no approval included:
+the answer may yet be no.
+
+| The same write A, which is | The holder asks again | Another user of the tenant asks |
+|---|---|---|
+| Awaiting approval, or about to be sent, its run going | Not asked, not sent: `unknown` | The same |
+| Sent | Not asked, not sent: as in the retry table | The same |
+| Never sent (denied, stale, no approver, cancelled, out of time, refused, crashed), no run on it | Asked; sent on a yes | Not asked: `request_conflict`, `failed` |
+
+The entry a turned-away run leaves beside a write that is on its way (`not_asked`, never sent) is no write of its own: it
+keeps no id from being released, and is left out of later runs where the write it stood beside is on record.
 
 Below, A is the first run's write and B is another intent under the same request id.
 
@@ -201,10 +219,10 @@ The path of a planned write:
 
     PlannedAgent._run_fixed
       checks, bound paths
-      _reserve -> journal.reserve          pending_approval, or not_asked when the id is held
-        held:      the approver is not called
-        not held:  _approved -> journal.answered     approved | denied | stale | no_approver
-      _call_tool -> _before_write -> journal.dispatch (the id is checked again) -> the handler
+      _reserve -> journal.reserve          pending_approval, or not_asked
+        not_asked:         the approver is not called
+        pending_approval:  _approved -> journal.answered     approved | denied | stale | no_approver
+      _call_tool -> _before_write -> journal.dispatch (the id and its holder are checked again) -> the handler
     end of run
       _journal_unsent (settles what was reserved and not sent) -> journal.carried -> journal.close_run
 
@@ -250,8 +268,11 @@ The path of a planned write:
 - It holds for one journal. Another journal, a lost file or a second host knows nothing of it. A journal file written before
   `request_key` existed is refused.
 - A run without the id still reads back an open write and, where `absence_is_final` shows it did not happen, sends it.
-- A retry may ask an approver before the write is found to be done, and it reads back at most `max_probes` writes; one that
-  can not be read is `not_repeated`.
+- A retry reads back at most `max_probes` writes; one that can not be read is `not_repeated`.
+- What another request, or a run without a request id, sent or left open is looked at after the approver's answer: a person
+  may be asked about a write that is then not sent.
+- While an approver does not return, every other run of that write is `unknown`. So is it after a run that ended on an
+  exception the loop does not catch, until the journal is opened again.
 
 ### Who a request id belongs to
 
@@ -274,8 +295,9 @@ An id is held from the first write asked for under it until a release. A run tha
 
 | A held id is asked for again by | What happens |
 |---|---|
-| the same tenant, the same write | As in the retry table above: `already_done`, `reconciliation_required`, `not_repeated`, or, for a write never sent, sent once it is approved |
-| the same tenant, another write | `request_conflict` |
+| the holder, the same write | As in the retry table above: `already_done`, `reconciliation_required`, `not_repeated`, or, for a write never sent, sent once it is approved. A new session, role or order of fields changes nothing |
+| another user of the tenant, the same write | What became of it: `already_done`, `reconciliation_required`, `not_repeated`; `request_conflict` for a write never sent. No person is asked and nothing is sent |
+| anyone of the tenant, another write | `request_conflict` |
 | another tenant | `tenant_identity_conflict`. No model, person or tool is asked, nothing is sent, and nothing of the other tenant's request is shown |
 | a caller whose tenant can not be told | `tenant_identity_required`, the same way |
 
@@ -284,11 +306,23 @@ logged with `reason="request"`. Two tenants that start on one free id at once bo
 for a write first. The other's write is turned down before anyone is asked to approve it, logged the same way, and its run is
 not `ok`.
 
-**Users of one tenant share its ids.** Another user with the same id and the same write is told what became of it, also when
-the two runs overlap: it is sent once, and while the send is going or unsettled the other reads `reconciliation_required`. One who
-asks for another write is told `request_conflict` and the run is `failed`: neither the first user's write nor where it stands
-is shown, so it does not read `unknown` for them. A user releases only a request they were the first to write under; an
-operator of the tenant releases any.
+**Users of one tenant share its ids, and the first user to write under one holds it.** The reservation stays the tenant's and
+the id's; the holder is that entry's `owner_key`, a hash of the whole user id. Only the holder is asked to approve a write
+under the id, sends one, or releases it with `release_permission`; an operator of the tenant releases any. After a release
+whoever writes next is the holder.
+
+Another user with the same id and the same write is told what became of it, also when the two runs overlap: it is sent once,
+and while the send is going or unsettled the other reads `reconciliation_required`. Of a write of the holder's that they did
+not ask for, they are told one of two lines and nothing else, no tool, target, receipt or entry:
+
+| The holder's writes under the id | What another user's run is told of them | Its completion |
+|---|---|---|
+| Something is sent and not settled, or on its way | "an earlier action under this request id is not settled" | `unknown` |
+| Something failed or was never sent | "this request id can not be used by this caller" | `failed` |
+| All verified | nothing | as for what it asked itself |
+
+Their own run changes nothing on the holder's record but what a retry of the same unsettled write always did: it is left
+`reconciliation_required`.
 
 **Limits.**
 
@@ -299,8 +333,10 @@ operator of the tenant releases any.
   made them one.
 - A run without a request id is as before: nothing here stops a retry that has lost its id from sending again.
 - A custom journal stores `payload_key` and `owner_key`, answers `held_by_another_tenant`, takes `holder` in `release`, and
-  raises `TenantConflict` from `request` and `reserve` under the lock it writes under. A policy refuses a journal that lacks
-  the method; what the method does is not checked.
+  raises `TenantConflict` from `request` and `reserve` under the lock it writes under. It also answers `reserve` and refuses
+  in `dispatch` as above; where it does not, only the rule that a `not_asked` entry is not sent is held for it. A policy
+  refuses a journal that lacks the method; what the method does is not checked.
+- The holder is a user id. Two people an application gives one user id are one holder.
 
 ### What the user is told in `enforce`
 
