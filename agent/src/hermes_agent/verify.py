@@ -19,10 +19,12 @@ The records hold numbers, fixed words and registered tool names: no task, argume
 """
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
+from .composer import LANGUAGES
 from .contracts import ProbeOutcome, ToolContract, Verdict
 from .execution import CallState
+from .identity import FIELD_NAME
 from .types import Stop
 
 MAX_PROBES = 32
@@ -124,6 +126,20 @@ class VerificationPolicy:
     wording: Wording = Wording()
     max_corrections: int = 1                              # read in `enforce` only
     on_escalate: Optional[Callable] = None                # `enforce` only: (principal, Escalation). It can approve nothing
+    # an ActionJournal (journal.py): every write is journaled, verified by its WritePolicy, and in `enforce` the answer is
+    # composed from the journal, none of it from the model's words
+    journal: Any = field(default=None, hash=False, compare=False)
+    language: str = "en"                                  # the composed answer's: "en" | "hinglish" | "hi"
+    # releasing a request id (Agent.release_request). Both are off until the application names a permission: the first lets a
+    # caller release their own request, the second lets an operator record a finding and release one in their tenant
+    release_permission: str = ""
+    operator_permission: str = ""
+    # the one field under which callers name their tenant (secbase's auth.tenant_key). It is read from the Guard that made
+    # the runner; an application that builds its runner another way names it here. A run with a request id needs it, or:
+    tenant_key: str = ""
+    # the tenant of an application that declares it has only one: a caller who names none is of this one, and a caller who
+    # names another is turned down. "" declares nothing
+    single_tenant: str = ""
 
     def __post_init__(self):
         if self.mode not in ("report", "enforce"):
@@ -155,6 +171,25 @@ class VerificationPolicy:
             raise ValueError(f"max_claims must be a whole number from 1 to {MAX_CLAIMS}")
         if not isinstance(self.wording, Wording):
             raise ValueError("wording is a Wording")
+        if self.journal is not None and not all(
+                callable(getattr(self.journal, name, None))
+                for name in ("open_run", "close_run", "request", "dispatch", "settle", "claim", "open_actions", "entries",
+                             "request_entries", "carried", "reserve", "answered", "held_by_another_tenant")):
+            raise ValueError("journal is an ActionJournal or None")
+        key = self.tenant_key
+        if not isinstance(key, str) or (key and (key == "id" or not FIELD_NAME.fullmatch(key))):
+            raise ValueError("tenant_key is the name of a field, or \"\"")
+        single = self.single_tenant
+        if not isinstance(single, str) or (single and not single.strip()):
+            raise ValueError("single_tenant is the name of the one tenant, or \"\"")
+        permissions = (self.release_permission, self.operator_permission)
+        if not all(isinstance(name, str) for name in permissions):
+            raise ValueError("release_permission and operator_permission are strings")
+        if any(permissions) and not all(callable(getattr(self.journal, name, None))
+                                        for name in ("reservation", "release", "releases", "confirm_not_sent")):
+            raise ValueError("releasing a request id needs an ActionJournal that can")
+        if self.language not in LANGUAGES:
+            raise ValueError(f"language is one of {', '.join(LANGUAGES)}")
 
 
 @dataclass(frozen=True)
@@ -206,6 +241,9 @@ class Verification:
     advice: str = Advice.NONE              # one of Advice
     rejections: tuple = ()                 # Rejection, in order: `enforce` only
     corrections: int = 0                   # further model calls made for a rejected reply
+    entries: tuple = ()                    # journal.ActionRecord of this run, when there is an action journal
+    completion: str = ""                   # an effects.Completion, then; "" without a journal
+    claim_signals: tuple = ()           # claim_words codes of the final reply: a signal, nothing more
 
 
 @dataclass

@@ -15,6 +15,7 @@ names, never from the plan.
 Every refusal is a `PlanError` carrying one fixed code. The code goes to the log and to the caller, never to the model.
 """
 import hashlib
+import inspect
 import json
 import math
 import re
@@ -180,6 +181,63 @@ def _plain_path(root: str, value: str) -> str:
     except Exception:                                                # noqa: BLE001 - ToolDenied, or the file system failed
         return ""
     return str(target) if str(target) == str(base.joinpath(*parts)) else ""
+
+
+def _canonical(spec: Any, value: Any) -> Any:
+    """One spelling of a value that has passed `_validate`: a path is its name under the root, a whole float is a float."""
+    if spec.kind == "path":
+        return value.relative_to(confine_path(spec.root, ".")).as_posix()
+    if spec.kind == "float" and type(value) in (int, float) and float(value) == value:      # a large int that is not stays
+        return float(value) + 0.0                                                          # -0.0 is 0.0
+    return value
+
+
+def _defaults(tool: Any) -> dict:
+    """{optional argument: the value the handler has for it when it is left out}, where that can be read off the handler."""
+    try:
+        parameters = inspect.signature(tool.handler).parameters
+    except (TypeError, ValueError):
+        return {}
+    return {name: parameters[name].default for name, spec in tool.params.items()
+            if not spec.required and name in parameters and type(parameters[name].default) in (str, int, float, bool)}
+
+
+def intent_arguments(tool: Any, arguments: Mapping) -> Optional[dict]:
+    """{argument: [kind, value]}: what a write is identified by, so that two spellings of one call read as one. None when the
+    call does not fit the tool. The call itself is not changed. An optional argument left out is filled with the handler's own
+    default: leaving it out and writing that value are one thing, and a handler whose default changes asks for another. The
+    default of a path or a url is kept apart from a written one: the handler is given those resolved, the default as it is.
+    Text is taken as it is: a space or a capital can be another write."""
+    if tool is None or set(arguments) - set(tool.params) or any(
+            spec.required and name not in arguments for name, spec in tool.params.items()):
+        return None
+    found = {}
+    try:
+        for name, usual in _defaults(tool).items():
+            if name not in arguments:
+                spec = tool.params[name]
+                if type(usual) is float and not math.isfinite(usual):           # inf and nan are no JSON numbers
+                    found[name] = ["default", repr(usual)]
+                else:
+                    found[name] = ["default", usual] if spec.kind in ("path", "url") else [spec.kind, _canonical(spec, usual)]
+        for name, value in arguments.items():
+            spec = tool.params[name]
+            found[name] = [spec.kind, _canonical(spec, _validate(name, spec, value))]
+    except Exception:                                                # noqa: BLE001 - ToolDenied, or the file system failed
+        return None
+    return found
+
+
+def tool_roots(tool: Any) -> list:
+    """[[argument, the directory its paths are under]] for the path arguments of a tool: one relative name under two roots is
+    two files. Also for an argument left out, whose default the handler reads under the same root."""
+    return sorted([name, confine_path(spec.root, ".").as_posix()] for name, spec in tool.params.items()
+                  if spec.kind == "path" and spec.root)
+
+
+def target_arguments(tool: Any, canonical: Mapping) -> dict:
+    """What the application's `resources` is asked about: the canonical values, with the handler's defaults for those left out."""
+    return {**_defaults(tool), **{name: value for name, (kind, value) in canonical.items() if kind != "default"}}
 
 
 def bound_paths(tool: Any, arguments: Mapping) -> Optional[dict]:
