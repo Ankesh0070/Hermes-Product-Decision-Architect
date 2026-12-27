@@ -67,8 +67,16 @@ runs; it settles no action.
 `resources` names), the canonical arguments with the kind of each, and the directories the tool's `path` arguments are under. It
 is application-level duplicate detection and nothing more.
 
-The **caller** is the principal's `id`, with its `tenant_id` or `org_id` where it has one (what secbase's presets call a tenant).
+The **caller** is the principal's `id` and the tenant it names, and nothing else about it: another session, role or order of
+fields is the same caller. A principal is an object or a mapping; a string or a number is its own id. The tenant is `tenant_id`,
+`org_id`, and the field secbase's `auth.tenant_key` names, read from the `Guard` that made the runner. An application that builds
+its runner another way names that field in `VerificationPolicy(tenant_key=...)`; a policy and a guard that differ are refused.
 The same user id in two tenants is two callers, for the intent key and for the request id. The entry still stores the id alone.
+
+**A caller who can not be told apart writes nothing.** That is a principal with no readable `id` (none, blank, a truth value, a
+container, a thing with no text of its own), or with a tenant named and not readable. With a `request_id` the run is refused
+before it starts (`ValueError`). Without one it reads and sends no write, and `INTERNAL_ERROR` with `stage="agent_identity"`
+is logged. A `Guard`'s own `principal_id` function is not used for this: the principal needs an `id`.
 
 | Canonical argument | Rule |
 |---|---|
@@ -94,7 +102,7 @@ the caller.
 | `failed` | Not sent: `not_repeated`. To try again, use a new request id |
 | Never sent (refused, cancelled), and one of the first run's writes | Sent |
 | Anything, but the retry asks for another tool, action, target or arguments | `request_conflict`: no person is asked, nothing is sent, and the run is `failed`; `unknown` beside a write that was sent and is not settled, which the answer then calls `reconciliation_required`. That is the reason on record whatever else would also have turned it down. A request id is what the **first run that asked for a write** under it asked for, so one run may ask for several writes, and a later run can not add to them |
-| Sent and not verified, and no entry of the retry speaks of it | The run takes it into its completion and its answer; it is not `completed` or `no_write` |
+| Sent and not verified, and no entry of the retry speaks of it | The run takes it into its completion and its answer; it is not `completed` or `no_write`. It reads as the write stands: `unknown`, `unconfirmed` for `acknowledged_unverified`, `partial` for `partially_completed` |
 | Never sent, and the retry does not ask for it: **any write under the id, whichever run asked**, a conflict included | The run takes it in as not carried out; it is not `completed` or `no_write`. While the run that asked for it is still going and may yet send it: `unknown`, except that a run refused as a conflict says nothing of a write another run is still awaiting approval for |
 
 **The first run answers for what it asked for itself.** A write that only another run asked for is not taken into its own
@@ -143,10 +151,20 @@ nothing, and is refused while any run of the request is open, an orchestrated on
 | `nothing_held` | nothing holds the id | none needed |
 | `unknown_generation` | the number is ahead of the releases on record | look again |
 | `bad_request` | no usable id, reason or number | correct the call |
-| `not_authorized` | the actor may not | |
+| `not_authorized` | the actor has no permission, the two do not name one same tenant, or one of them can not be told apart | |
 
 One write under the id that is refused refuses the whole release. `release_permission` lets a caller release their own request.
 `operator_permission` lets an operator record a finding, and release a request of anyone in the operator's own tenant.
+
+**Both name a tenant, and it is the same one**, for the caller's own request too. A missing tenant matches nobody, two missing
+ones included, and where a tenant key is configured both name it. **An application without tenants can not release** until its
+principals name one, for example the same `tenant_id` for all. A reservation is bound to its tenant through its key; the journal
+file has no new field.
+
+**Every refusal is on the security log**, the agent's `log` or else the runner's. Who may not is `AUTHZ_DENIED`; a release the
+journal does not do is `RELEASE_REFUSED`. Each carries the actor's id, the call (`op`), the owner's id and `why`: `permission`,
+`tenant_missing`, `tenant_mismatch`, `identity`, or the word in the table above. The actor is told only the table's word. A
+release that is done is on the journal's record, not on the log.
 `confirm_not_sent` records that a person says a write was not sent, turns a `requested` one into `cancelled`, and releases
 nothing.
 
@@ -189,7 +207,14 @@ The path of a planned write:
 
 - **Provider-level deduplication is not solved.** A service may act twice on one delivery, ignore the key, or forget it. Whether
   the handler passes the key on is the handler's.
-- **Nothing is exactly-once, and without a request id there is no retry protection at all:** a later run sends again.
+- **Nothing is exactly-once, and without a request id a retry is not safe.** What is still held back: a write of the same tool,
+  target and arguments while the earlier one is not settled. It is not sent, and reads `reconciliation_required`, or `in_place`
+  (`unconfirmed`) when the read-back finds it, never `verified`. What is not held back: a retry worded differently, which is
+  another write; the same write once the earlier one is `verified` or `failed`; and an unsettled one that the read-back does
+  not find, where the tool declares that absence final: it counts as `failed` and is sent again. An application that retries
+  passes a `request_id`.
+- **The application gives the same id and tenant for a user on every run.** A principal that names its tenant in one session
+  and not in the next is two callers, and the second sends again.
 - The handler's own result is not kept. A retry is told only that the write is already done, so a later step that needed
   something the handler returned (a new id) does not get it.
 - A retry whose model words the arguments differently is stopped as a conflict, not recognised as the same write.
@@ -202,7 +227,8 @@ The path of a planned write:
 - The journal knows only what a run asked for. A first run that stopped before asking for a write, or that only read, left no
   trace and holds nothing: a retry that does not ask for a write can be `completed` or `no_write`, and one that asks for a write
   is treated as the first to ask, so it is sent.
-- Only `tenant_id` and `org_id` are read as a tenant. Under any other name, two tenants with one user id are one caller.
+- A tenant under a name that is neither `tenant_id` nor `org_id`, that the runner's guard does not name and the policy does
+  not either, is not read: two such tenants with one user id are one caller, and neither can release.
 - Only the roots of `path` arguments are known. A tool that picks its workspace in its own code, or through a `str` argument,
   has to name it in `resources`. A root reached through a link is the directory it resolves to, so moving the link is another
   root, and an open write under the old one does not stop it.

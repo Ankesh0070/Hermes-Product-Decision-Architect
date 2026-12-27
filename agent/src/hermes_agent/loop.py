@@ -49,6 +49,7 @@ from .contracts import (CUT_MARK, Freshness, ProbeOutcome, ReplyClass, RunView, 
                         resources_of, verdict_of)
 from .effects import Completion, WriteState
 from .execution import CallRecord, CallState, ExecutionPolicy, classify
+from .identity import caller_key, caller_of, id_of, known_caller, log_id, tenant_key_of
 from .journal import (DuplicateIntent, JournalError, ReleaseRefused, RequestConflict, RequestSpent, acting, bound_elsewhere,
                       digest, intent_key)
 from .plan import intent_arguments, target_arguments, tool_roots
@@ -57,6 +58,7 @@ from .verify import (ActionsState, Advice, CallNote, ClaimsState, Escalation, Re
                      VerificationStatus, not_checked, with_claims)
 
 AGENT_STOPPED = "AGENT_STOPPED"            # a run ended for any reason other than a finished answer (kinds and counts only)
+RELEASE_REFUSED = "RELEASE_REFUSED"        # a release of a request id was not done; a caller who may not is AUTHZ_DENIED
 VERIFICATION_FAILED = "VERIFICATION_FAILED"  # the checks found an action that failed or is not known (counts only)
 VERIFICATION_ESCALATED = "VERIFICATION_ESCALATED"  # a probe could not confirm a write of unknown outcome (counts only)
 VERIFICATION_CORRECTION = "VERIFICATION_CORRECTION"  # `enforce`: a reply was not accepted and another is asked for (codes only)
@@ -160,19 +162,9 @@ class _State:
 
 _REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 ALREADY_TEXT = "not run again: this request has already done it"
-TENANT_FIELDS = ("tenant_id", "org_id")          # what secbase's presets call a caller's tenant
 
 
-def caller_key(principal: Any) -> str:
-    """Who is asking, as the journal's keys know it: the id, and the tenant where the principal names one. Two tenants may
-    use one user id."""
-    if principal is None:
-        return ""
-    tenant = [[name, str(getattr(principal, name))] for name in TENANT_FIELDS if getattr(principal, name, None) is not None]
-    return json.dumps([str(getattr(principal, "id", principal)), tenant])
-
-
-def request_key(principal: Any, request_id: Any, journal: Any) -> str:
+def request_key(principal: Any, request_id: Any, journal: Any, tenant_key: str = "") -> str:
     """The journal's key of one request of one caller, "" without an id. Raises for an id that can not be used: a run that
     was asked to guard against a retry must not go on unguarded."""
     if request_id == "":
@@ -181,7 +173,7 @@ def request_key(principal: Any, request_id: Any, journal: Any) -> str:
         raise ValueError("a request id is 1 to 128 letters, digits, '.', '_', ':' or '-'")
     if journal is None:
         raise ValueError("a request id needs a VerificationPolicy with an action journal")
-    return digest(json.dumps(["request/1", caller_key(principal), request_id]))
+    return digest(json.dumps(["request/1", caller_key(principal, tenant_key), request_id]))
 
 
 class Agent:
@@ -215,6 +207,7 @@ class Agent:
         self.execution = execution
         self._contracts: Mapping[str, ToolContract] = verification.contracts if verification is not None else {}
         self._journal = verification.journal if verification is not None else None
+        self._tenant_key = "" if verification is None else tenant_key_of(runner, verification.tenant_key)
         self._check_contracts()
 
     def _check_contracts(self) -> None:
@@ -246,9 +239,9 @@ class Agent:
         """`request_id` names one thing the user asked for, the same for every retry of it: under one id and one journal a
         write is sent once. Without it a later run may write the same thing again."""
         lim = self.limits
-        of_request = request_key(principal, request_id, self._journal)
+        of_request = request_key(principal, request_id, self._journal, self._tenant_key)
         cid = correlation_id or secrets.token_hex(8)
-        pid = None if principal is None else str(getattr(principal, "id", principal))[:64]
+        pid = log_id(principal)
         st = self._begin(principal, cid, pid, of_request)
         safe, why = self._prepare_task(task, cid, pid)
         if safe is None:
@@ -288,9 +281,11 @@ class Agent:
         st = _State(self.clock())
         st.request_key = of_request
         st.principal = principal
-        st.principal_key = "" if principal is None else str(getattr(principal, "id", principal))
-        st.caller = caller_key(principal)
+        st.principal_key = id_of(principal) or ""
+        st.caller = known_caller(principal, self._tenant_key)      # None: who is asking can not be told, so nothing is sent
         if self._journal is not None:
+            if st.caller is None:
+                self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_identity")
             st.run_id = self._run_id or st.run_id
             try:
                 self._journal.open_run(st.run_id, kind=self._run_kind, parent_run_id=self._parent_run,
@@ -652,7 +647,7 @@ class Agent:
         about to be asked about it."""
         contract = self._contracts.get(name)
         write = None if contract is None else contract.write
-        if not st.run_recorded:
+        if not st.run_recorded or st.caller is None:
             st.unrecorded = True
             return None
         try:
@@ -907,40 +902,64 @@ class Agent:
     # not write raises its own error, and nothing is released.
     def reservation(self, actor: Any, principal: Any, request_id: str):
         """What the request id holds, and whether it may be released (journal.Reservation)."""
-        return self._for_release(actor, principal, request_id, lambda key: self._journal.reservation(key))
+        return self._for_release("reservation", actor, principal, request_id,
+                                 lambda key, _by: self._journal.reservation(key))
 
     def release_request(self, actor: Any, principal: Any, request_id: str, *, generation: int, reason: str):
         """Free the id for another intent. A run that is going is cancelled by the application first: nothing is released while
         a run of the request is open. `generation` comes from `reservation`, and `reason` is one of RELEASE_REASONS."""
-        return self._for_release(actor, principal, request_id, lambda key: self._journal.release(
-            key, request_id=request_id, generation=generation, reason=reason, by=str(getattr(actor, "id", actor))))
+        return self._for_release("release", actor, principal, request_id, lambda key, by: self._journal.release(
+            key, request_id=request_id, generation=generation, reason=reason, by=by))
 
     def confirm_not_sent(self, actor: Any, principal: Any, request_id: str, action_id: str):
         """An operator has looked at what a run left behind, after a crash, and the write was not sent. It releases nothing."""
-        return self._for_release(actor, principal, request_id, lambda key: self._journal.confirm_not_sent(
-            action_id, request_key=key, by=str(getattr(actor, "id", actor))), operator_only=True)
+        return self._for_release("confirm_not_sent", actor, principal, request_id,
+                                 lambda key, by: self._journal.confirm_not_sent(action_id, request_key=key, by=by),
+                                 operator_only=True)
 
-    def _for_release(self, actor: Any, principal: Any, request_id: str, ask: Callable, operator_only: bool = False):
-        """`ask` the journal, once the actor may and the id can be used."""
-        cid = events.new_correlation_id()
-        if not self._may_release(actor, principal, operator_only):
-            who = None if actor is None else str(getattr(actor, "id", actor))[:64]
-            self._event(events.AUTHZ_DENIED, cid, who, reason="release_request")
-            raise ReleaseRefused("not_authorized")
+    def _for_release(self, op: str, actor: Any, principal: Any, request_id: str, ask: Callable,
+                     operator_only: bool = False):
+        """`ask` the journal, once the actor may and the id can be used. Whatever is refused is on the security log: the
+        agent's, or else the runner's."""
+        cid, by = events.new_correlation_id(), id_of(actor)
+        log = self.log or self.runner.log
+
+        def refused(event: str, why: str) -> None:
+            if log:
+                log.record(event, correlation_id=cid, principal_id=log_id(actor), reason="release_request", why=why, op=op,
+                           owner=log_id(principal))
+
+        why = self._may_release(actor, principal, operator_only)
+        if why:
+            refused(events.AUTHZ_DENIED, why)
+            raise ReleaseRefused("not_authorized")               # the asker is told one word; the log says which it was
         try:
-            key = request_key(principal, request_id, self._journal)
+            key = request_key(principal, request_id, self._journal, self._tenant_key)
         except ValueError:
             key = ""
-        if not key:
-            raise ReleaseRefused("bad_request")
-        return ask(key)
+        try:
+            if not key:
+                raise ReleaseRefused("bad_request")
+            return ask(key, by)
+        except ReleaseRefused as stop:
+            refused(RELEASE_REFUSED, stop.why)
+            raise
 
-    def _may_release(self, actor: Any, principal: Any, operator_only: bool) -> bool:
-        """The caller's own request with `release_permission`; anybody's in the actor's own tenant with `operator_permission`.
-        With neither named by the application, nobody."""
+    def _may_release(self, actor: Any, principal: Any, operator_only: bool) -> str:
+        """"" when the actor may, else why not. The caller's own request with `release_permission`; anybody's with
+        `operator_permission`. Either way both name a tenant and it is the same one: no tenant is nobody's match. With neither
+        permission named by the application, nobody may."""
         policy = self.verification
-        if policy is None or actor is None or principal is None:
-            return False
+        if policy is None:
+            return "permission"
+        mine, theirs = caller_of(actor, self._tenant_key), caller_of(principal, self._tenant_key)
+        if mine is None or theirs is None:
+            return "identity"
+        for _id, tenants in (mine, theirs):
+            if not tenants or (self._tenant_key and self._tenant_key not in dict(tenants)):
+                return "tenant_missing"
+        if mine[1] != theirs[1]:
+            return "tenant_mismatch"
 
         def holds(permission: str) -> bool:
             try:
@@ -948,12 +967,9 @@ class Agent:
             except Exception:                                    # noqa: BLE001 - an authorisation that fails is a refusal
                 return False
 
-        def tenant(someone: Any) -> list:                       # as caller_key reads it: none is not the word "None"
-            return [None if getattr(someone, name, None) is None else str(getattr(someone, name)) for name in TENANT_FIELDS]
-
-        if not operator_only and caller_key(actor) == caller_key(principal) and holds(policy.release_permission):
-            return True
-        return tenant(actor) == tenant(principal) and holds(policy.operator_permission)
+        if not operator_only and mine == theirs and holds(policy.release_permission):
+            return ""
+        return "" if holds(policy.operator_permission) else "permission"
 
     # ------------------------------------------------------------------------------------------------ pieces
     def _prepare_task(self, task: Any, cid: str, pid: Optional[str]) -> tuple:
@@ -1417,6 +1433,6 @@ class Agent:
             self.log.record(type_, correlation_id=cid, principal_id=pid, **detail)
 
 
-__all__ = ["Agent", "AGENT_STOPPED", "VERIFICATION_FAILED", "VERIFICATION_ESCALATED", "VERIFICATION_CORRECTION", "CLAIM_UNBACKED",
-           "FALLBACK",
+__all__ = ["Agent", "AGENT_STOPPED", "RELEASE_REFUSED", "VERIFICATION_FAILED", "VERIFICATION_ESCALATED",
+           "VERIFICATION_CORRECTION", "CLAIM_UNBACKED", "FALLBACK",
            "DENIED_TEXT", "FAILED_TEXT", "UNKNOWN_TEXT", "BASE_PROMPT", "CLAIMS_PROMPT", "CORRECTION_PROMPT", "correction_text"]

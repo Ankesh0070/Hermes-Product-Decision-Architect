@@ -24,6 +24,7 @@ from typing import Any, Callable, Mapping, Optional
 from .composer import LANGUAGES
 from .contracts import ProbeOutcome, ToolContract, Verdict
 from .execution import CallState
+from .identity import FIELD_NAME
 from .types import Stop
 
 MAX_PROBES = 32
@@ -133,6 +134,9 @@ class VerificationPolicy:
     # caller release their own request, the second lets an operator record a finding and release one in their tenant
     release_permission: str = ""
     operator_permission: str = ""
+    # the field, beside tenant_id and org_id, under which callers name their tenant (secbase's auth.tenant_key). It is read
+    # from the Guard that made the runner; an application that builds its runner another way names it here
+    tenant_key: str = ""
 
     def __post_init__(self):
         if self.mode not in ("report", "enforce"):
@@ -169,6 +173,9 @@ class VerificationPolicy:
                 for name in ("open_run", "close_run", "request", "dispatch", "settle", "claim", "open_actions", "entries",
                              "request_entries", "carried", "reserve", "answered")):
             raise ValueError("journal is an ActionJournal or None")
+        key = self.tenant_key
+        if not isinstance(key, str) or (key and (key == "id" or not FIELD_NAME.fullmatch(key))):
+            raise ValueError("tenant_key is the name of a field, or \"\"")
         permissions = (self.release_permission, self.operator_permission)
         if not all(isinstance(name, str) for name in permissions):
             raise ValueError("release_permission and operator_permission are strings")

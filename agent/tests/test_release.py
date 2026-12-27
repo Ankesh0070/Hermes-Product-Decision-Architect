@@ -13,9 +13,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from helpers import WRITER, Principal
+import test_write_truth
+from helpers import Principal
 from test_intent_identity import TWO_WRITES, _run_and_be_killed, one_write, replace_put
-from test_write_truth import DONE, App, Store, plan, put
+from test_write_truth import DONE, Store, plan, put
 
 from hermes_agent import (Completion, MemoryJournal, ReleaseRefused, VerificationPolicy, WriteState)
 from hermes_agent.journal import JournalError
@@ -26,10 +27,23 @@ from hermes_store.file_journal import JournalCorrupt, _canonical
 from secbase.core import events
 
 S = WriteState
-OWNER = Principal("writer", frozenset({"read", "write", "release"}))       # the caller whose request it is
-OPERATOR = Principal("ops", frozenset({"operate"}))
+
+
+@dataclass(frozen=True)
+class Member(Principal):
+    tenant_id: str = "t1"                                  # a release needs a tenant on both sides
+
+
+WRITER = Member("writer", frozenset({"read", "write"}))
+OWNER = Member("writer", frozenset({"read", "write", "release"}))          # the caller whose request it is
+OPERATOR = Member("ops", frozenset({"operate"}))
 POLICY = {"release_permission": "release", "operator_permission": "operate"}
 TASK = "Do the task and report."
+
+
+class App(test_write_truth.App):
+    def run(self, **kwargs):
+        return self.agent.run(WRITER, TASK, **kwargs)
 
 
 def app(store, journal, turns=None, approver=None, **extra):
@@ -265,7 +279,13 @@ def test_a_write_that_was_never_sent_but_may_exist_is_not_released(how):
 
 
 # ------------------------------------------------------------------------------------------------ after a crash
-def killed(path, *args, module="test_intent_identity", function="_run_and_be_killed"):
+def _run_and_be_killed_as_the_caller(path, marks, where):
+    """test_intent_identity's killed run, made by this file's caller."""
+    test_write_truth.WRITER = WRITER
+    _run_and_be_killed(path, marks, where)
+
+
+def killed(path, *args, module="test_release", function="_run_and_be_killed_as_the_caller"):
     code = f"import sys; from {module} import {function} as run; run(*sys.argv[1:])"
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(Path(__file__).parent), *(p for p in sys.path if p)]))
     done = subprocess.run([sys.executable, "-B", "-c", code, str(path), *args], env=env, capture_output=True, timeout=60)
@@ -508,8 +528,8 @@ def test_release_is_off_until_the_application_names_a_permission():
     assert why_not(release, closed) == "not_authorized" and why_not(release, closed, actor=OPERATOR) == "not_authorized"
 
 
-@pytest.mark.parametrize("actor", [None, WRITER, Principal("someone", frozenset({"release"})),
-                                   Principal("writer", frozenset())])
+@pytest.mark.parametrize("actor", [None, WRITER, Member("someone", frozenset({"release"})),
+                                   Member("writer", frozenset())])
 def test_release_is_refused_without_the_permission(actor):
     store, journal = Store(), MemoryJournal()
     run = app(store, journal, approver=ScriptedApprover(False))
@@ -520,10 +540,6 @@ def test_release_is_refused_without_the_permission(actor):
 
 
 def test_an_operator_may_release_another_callers_request_in_their_own_tenant_only():
-    @dataclass(frozen=True)
-    class Member(Principal):
-        tenant_id: str = "t1"
-
     store, journal = Store(), MemoryJournal()
     caller = Member("writer", frozenset({"read", "write"}))
     run = app(store, journal, approver=ScriptedApprover(False))
@@ -533,7 +549,8 @@ def test_an_operator_may_release_another_callers_request_in_their_own_tenant_onl
         return run.agent.release_request(actor, caller, "req-1", generation=0, reason="approval_denied")
 
     assert why_not(as_, Member("ops", frozenset({"operate"}), "t2")) == "not_authorized"
-    assert why_not(as_, OPERATOR) == "not_authorized"                                   # no tenant is not this tenant
+    untenanted = Principal("ops", frozenset({"operate"}))
+    assert why_not(as_, untenanted) == "not_authorized"                                 # no tenant is not this tenant
     assert why_not(as_, Member("writer", frozenset({"release"}), "t2")) == "not_authorized"
     assert as_(Member("ops", frozenset({"operate"}))).by == "ops"
 

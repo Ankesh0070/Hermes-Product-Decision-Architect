@@ -26,6 +26,7 @@ from secbase.core.tools import ToolRunner
 
 from .approval import ApprovalRequest, Approver, PlanPolicy, approval_payload, binding_of
 from .effects import WriteState
+from .identity import log_id
 from .loop import BASE_PROMPT, CLAIMS_PROMPT, Agent, _State, request_key
 from .plan import Plan, PlanError, PlanStep, arguments_fit, bound_paths, build_plan, parse_document
 from .types import Message, RunResult, Stop, Turn
@@ -84,9 +85,9 @@ class PlannedAgent(Agent):
     # ------------------------------------------------------------------------------------------------ the run
     def run(self, principal: Any, task: Any, *, correlation_id: str = "", cancel: Optional[Callable[[], bool]] = None,
             request_id: str = "") -> RunResult:
-        of_request = request_key(principal, request_id, self._journal)
+        of_request = request_key(principal, request_id, self._journal, self._tenant_key)
         cid = correlation_id or events.new_correlation_id()
-        pid = None if principal is None else str(getattr(principal, "id", principal))[:64]
+        pid = log_id(principal)
         st = self._begin(principal, cid, pid, of_request)
         safe, why = self._prepare_task(task, cid, pid)
         if safe is None:
