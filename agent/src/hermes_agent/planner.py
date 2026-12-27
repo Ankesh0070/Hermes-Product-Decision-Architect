@@ -8,6 +8,8 @@ same output guard, and one set of counters for the whole run. What the plan adds
   * inside a step only that step's tools are callable;
   * a tool that needs approval runs only as the literal call written in the plan, after the approver said True, and only if
     what is about to run is still the document the approver was asked about (approval.py);
+  * under a request id that write is reserved in the journal before the approver is asked, and one the id is not free for is
+    refused without asking;
   * a step runs only when every step it depends on succeeded, and sees only their results;
   * a step's result is cleaned, redacted and screened before another call may read it; one that is withheld is not handed on;
   * every copy of a result, a title or the goal into a later call counts against `max_chars`, before that call is made;
@@ -85,8 +87,7 @@ class PlannedAgent(Agent):
         of_request = request_key(principal, request_id, self._journal)
         cid = correlation_id or events.new_correlation_id()
         pid = None if principal is None else str(getattr(principal, "id", principal))[:64]
-        st = self._begin(principal, cid, pid)
-        st.request_key = of_request
+        st = self._begin(principal, cid, pid, of_request)
         safe, why = self._prepare_task(task, cid, pid)
         if safe is None:
             return self._verified(st, self._finish(st, Stop.REFUSED, why, cid, pid), cid, pid)
@@ -160,19 +161,24 @@ class PlannedAgent(Agent):
         if self._journal is None:
             return
         for step in plan.order:
-            if step.kind != "fixed_call" or step.number in st.journaled or not self._journals(step.call_name):
+            if step.kind != "fixed_call":
                 continue
+            held = step.number in st.ahead                 # reserved, and never reached the loop's one call
+            if not held and (step.number in st.journaled or not self._journals(step.call_name)):
+                continue
+            number = {"call_n": st.calls + 1} if held else {}
             action = self._request_write(st, step.call_name, step.arguments(), step.number, cid, pid)
             if action is None:
                 continue
             asked = st.approvals.get(step.number, "")
             if asked and asked != "granted":
                 self._settle(action, WriteState.REFUSED, cid, pid, error_class=asked,
-                             approval_state="denied" if asked == "denied" else asked)
+                             approval_state="denied" if asked == "denied" else asked, **number)
                 continue
             state = WriteState.CANCELLED if stop == Stop.CANCELLED else WriteState.REFUSED
             why = "cancelled" if state == WriteState.CANCELLED else status.get(step.id, "stopped")
-            self._settle(action, state, cid, pid, error_class=why if why != "ok" else "stopped", approval_state="not_asked")
+            self._settle(action, state, cid, pid, error_class=why if why != "ok" else "stopped",
+                         approval_state="" if held and asked == "granted" else "not_asked", **number)
 
     @staticmethod
     def _evidence(st: _State, plan: Plan, report: list) -> set:
@@ -321,8 +327,13 @@ class PlannedAgent(Agent):
         if not refuse and self.policy.needs_approval(tool.permission):
             if bound_paths(tool, step.arguments()) is None:           # a link may have appeared since the plan was accepted
                 refuse = "ambiguous_path"
-            elif not self._approved(st, principal, plan, step, tool, cid, pid, run_id):
-                return "not_approved", "", None
+            else:
+                refuse = self._reserve(st, step, cid, pid)
+                if not refuse:
+                    approved = self._approved(st, principal, plan, step, tool, cid, pid, run_id)
+                    self._record_answer(st, step, cid, pid)
+                    if not approved:
+                        return "not_approved", "", None
         # deciding takes time and the caller may have given up: _call_tool looks at cancel and the clock again before it runs
         stop, _message, outcome, result = self._call_tool(st, principal, step.call_name, step.arguments(), sig, cancel, cid, pid,
                                                           step.number, (step.call_name,), refuse)
@@ -330,6 +341,36 @@ class PlannedAgent(Agent):
                     "unconfirmed": "not_confirmed"}
         status = {**not_done, "withheld": "withheld", "": "stopped"}.get(outcome, "ok")
         return status, result[: self.limits.max_step_result_chars], stop
+
+    def _reserve(self, st: _State, step: PlanStep, cid: str, pid: Optional[str]) -> str:
+        """Under a request id the write is on record before a person is asked about it: that holds the id for it. "" to go on
+        and ask, else the word the write is refused with, and nobody is asked."""
+        if not st.request_key or not self._journals(step.call_name):
+            return ""
+        action = self._request_write(st, step.call_name, step.arguments(), step.number, cid, pid, reserve=True)
+        if action is None:
+            return "journal"
+        st.ahead[step.number] = action
+        return "request_conflict" if action.approval_state == "not_asked" else ""
+
+    def _record_answer(self, st: _State, step: PlanStep, cid: str, pid: Optional[str]) -> None:
+        """On the reserved entry, as soon as it is in. An answer that can not be written changes nothing that is sent."""
+        action = st.ahead.get(step.number)
+        if action is None:
+            return
+        answer = st.approvals[step.number]
+        try:
+            self._journal.answered(action.action_id, "approved" if answer == "granted" else answer)
+        except Exception:                                        # noqa: BLE001
+            self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
+
+    def _request_write(self, st: _State, name: str, arguments: dict, step: int, cid: str, pid: Optional[str],
+                       reserve: bool = False):
+        """The entry reserved for this step, when there is one."""
+        action = st.ahead.pop(step, None)
+        if action is not None:
+            return action
+        return super()._request_write(st, name, arguments, step, cid, pid, reserve)
 
     def _asked_about(self, principal: Any, plan: Plan, step: PlanStep, tool: Any, run_id: str) -> str:
         """The document an approval is bound to, built from what would run now; "" when it can not be built. The caller is named

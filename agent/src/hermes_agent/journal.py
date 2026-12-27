@@ -7,6 +7,9 @@ application call it. A change that can not be written does not happen: a journal
 Two levels, kept apart. An `ActionRecord` is one write and has a `WriteState`. A `RunRecord` is one run, or an orchestrated run
 with its tasks under it; its `completion` is worked out here from the actions and is never given by a caller.
 
+A `ReleaseRecord` is one release of a request id. It is only ever added: the entries it names stay as they are and stop holding
+the id. Nothing releases by itself.
+
 An entry holds ids, the tool's name, fixed words, hashes, and two short phrases that are cleaned and redacted before they arrive
 here (`target` and the server's own sentence). No argument, result or model text.
 """
@@ -22,7 +25,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Protocol
 
-from .effects import ALREADY_DONE, NOT_REPEATED, OPEN, Completion, WriteState, allowed, completion, standing, worst
+from .effects import ALREADY_DONE, IN_PLACE, NOT_REPEATED, OPEN, Completion, WriteState, allowed, completion, standing, worst
 from .types import Stop
 
 _CURRENT: contextvars.ContextVar = contextvars.ContextVar("hermes_current_action", default=None)
@@ -44,6 +47,20 @@ class RequestSpent(JournalError):
     """This request already sent this intent, and what came of it does not verify it. It is not sent a second time."""
 
 
+class ReleaseRefused(JournalError):
+    """Nothing was released or changed. `why` is one fixed word."""
+
+    def __init__(self, why: str):
+        self.why = why
+        super().__init__(f"the request id was not released: {why}")
+
+
+RELEASE_EVENT = "reservation_released"
+RELEASE_REASONS = ("user_cancelled", "approval_denied", "approval_expired", "not_sent_confirmed")
+# a write never sent whose effect may be there all the same: it keeps its request id
+_MAY_EXIST = (ALREADY_DONE, NOT_REPEATED, IN_PLACE, "reconciliation_required", "unknown_outcome")
+
+
 @dataclass(frozen=True)
 class ActionRecord:
     action_id: str
@@ -56,7 +73,7 @@ class ActionRecord:
     dispatched_at: Optional[float] = None
     completed_at: Optional[float] = None
     current_state: str = WriteState.REQUESTED
-    approval_state: str = "not_required"   # not_required | approved | denied | stale | no_approver | not_asked
+    approval_state: str = "not_required"   # not_required | pending_approval | approved | denied | stale | no_approver | not_asked
     receipt: str = ""
     readback: str = ""                     # "" | passed | failed | unclear
     evidence: tuple = ()                   # (source, hash or id) pairs
@@ -83,6 +100,24 @@ def _speaks_of_it(record: ActionRecord) -> bool:
     return True
 
 
+_TURNED_DOWN = ("denied", "stale", "no_approver")     # the answer is in, and it was not a yes
+
+
+def _keeps_the_id(record: ActionRecord) -> str:
+    """Why this write keeps its request id for good, "" when it does not."""
+    if record.dispatched_at is not None:
+        return "dispatched"
+    never_sent = record.current_state in (WriteState.REQUESTED, WriteState.REFUSED, WriteState.CANCELLED)
+    if not never_sent or record.error_class in _MAY_EXIST:
+        return "effect_may_exist"
+    return ""
+
+
+def _found_not_sent(record: ActionRecord) -> bool:
+    """A person has looked and says it was not sent."""
+    return any(pair[0] == "person" for pair in record.evidence)
+
+
 def bound_elsewhere(rows: tuple, intent: str, run_id: str) -> bool:
     """`rows` are one request's entries, oldest first. Its first run says what the request is: a later run that asks for
     something else is using the id for another thing."""
@@ -104,14 +139,46 @@ class RunRecord:
     completion: str = ""                   # what its writes added up to when it ended: derived, never passed in
 
 
+@dataclass(frozen=True)
+class ReleaseRecord:
+    """One release of a request id, for the record. It is added and never changed or removed."""
+    event: str                             # reservation_released
+    request_key: str
+    request_id: str                        # as the application gave it
+    generation: int                        # 0 for the first release of this key, then 1, 2, ...
+    intent_keys: tuple                     # what the id was held for
+    entries: tuple                         # (action_id, state, approval_state) of each entry that no longer holds it
+    reason: str                            # one of RELEASE_REASONS
+    by: str
+    released_at: float
+
+
+@dataclass(frozen=True)
+class Reservation:
+    """What one request id holds now."""
+    generation: int                        # how often it has been released: a release names this number
+    entries: tuple                         # the entries holding it, oldest first
+    why: str                               # "" when it may be released, else the word a release would be refused with
+
+    @property
+    def releasable(self) -> bool:
+        return not self.why
+
+
 class ActionJournal(Protocol):
-    def open_run(self, run_id: str, *, kind: str = "run", parent_run_id: str = "", principal_id: str = "") -> RunRecord: ...
+    def open_run(self, run_id: str, *, kind: str = "run", parent_run_id: str = "", principal_id: str = "",
+                 request_key: str = "") -> RunRecord: ...
 
     def close_run(self, run_id: str, *, stop: str, steps_ok: bool = True, unrecorded: bool = False,
                   request_key: str = "") -> RunRecord: ...
 
     def request(self, *, intent_key: str, run_id: str, principal_id: str, tool_name: str, operation: str, target: str,
                 call_n: int = 0, request_key: str = "") -> ActionRecord: ...
+
+    def reserve(self, *, intent_key: str, run_id: str, principal_id: str, tool_name: str, operation: str, target: str,
+                call_n: int = 0, request_key: str = "") -> ActionRecord: ...
+
+    def answered(self, action_id: str, approval_state: str) -> ActionRecord: ...
 
     def request_entries(self, request_key: str) -> tuple: ...
 
@@ -120,13 +187,22 @@ class ActionJournal(Protocol):
     def dispatch(self, action_id: str, *, approval_state: str = "not_required") -> ActionRecord: ...
 
     def settle(self, action_id: str, state: str, *, error_class: str = "", receipt: str = "", readback: str = "",
-               evidence: tuple = (), approval_state: str = "") -> ActionRecord: ...
+               evidence: tuple = (), approval_state: str = "", call_n: int = 0) -> ActionRecord: ...
 
     def claim(self, action_id: str, sentence: str) -> None: ...
 
     def open_actions(self, intent_key: str) -> tuple: ...
 
     def entries(self, run_id: str) -> tuple: ...
+
+    # these four are asked of a journal only where a VerificationPolicy names a permission to release
+    def reservation(self, request_key: str) -> Reservation: ...
+
+    def release(self, request_key: str, *, request_id: str, generation: int, reason: str, by: str) -> ReleaseRecord: ...
+
+    def releases(self, request_key: str = "") -> tuple: ...
+
+    def confirm_not_sent(self, action_id: str, *, request_key: str, by: str) -> ActionRecord: ...
 
 
 INTENT_VERSION = "intent/2"             # how an intent is keyed; a change here makes every key another one
@@ -191,13 +267,40 @@ def _load_run(raw: Mapping) -> RunRecord:
     return record
 
 
+def _load_release(raw: Mapping, rows: Mapping, before: tuple, released: frozenset) -> ReleaseRecord:
+    """A saved release has to fit the entries it names: one that does not would free an id something still holds."""
+    names = {f.name for f in dataclasses.fields(ReleaseRecord)}
+    if not isinstance(raw, Mapping) or set(raw) != names:
+        raise JournalError("a saved release does not have the fields of a ReleaseRecord")
+    record = ReleaseRecord(**{**raw, "intent_keys": tuple(raw["intent_keys"]),
+                              "entries": tuple(tuple(entry) for entry in raw["entries"])})
+    if record.event != RELEASE_EVENT or record.reason not in RELEASE_REASONS or not record.request_key:
+        raise JournalError("a saved release is of no known kind")
+    if record.generation != sum(1 for r in before if r.request_key == record.request_key):
+        raise JournalError("a saved release is out of order")
+    named = [action_id for action_id, _state, _approval in record.entries]
+    if not named or len(set(named)) != len(named) or released.intersection(named):
+        raise JournalError("a saved release names no entry, or one twice")
+    for action_id in named:
+        row = rows.get(action_id)
+        if (row is None or row.request_key != record.request_key or row.dispatched_at is not None
+                or row.current_state not in (WriteState.REFUSED, WriteState.CANCELLED)):
+            raise JournalError("a saved release does not fit its entries")
+    if record.intent_keys != tuple(dict.fromkeys(rows[action_id].intent_key for action_id in named)):
+        raise JournalError("a saved release does not fit its entries")
+    return record
+
+
 class MemoryJournal:
     """Safe to use from several threads. It remembers for as long as the process does: hermes_store.FileJournal keeps it."""
 
-    def __init__(self, records: tuple = (), *, runs: tuple = (), on_write: Optional[Callable] = None,
+    def __init__(self, records: tuple = (), *, runs: tuple = (), releases: tuple = (), on_write: Optional[Callable] = None,
                  now: Callable[[], float] = time.time):
         self._rows: dict = {}
         self._runs: dict = {}
+        self._releases: tuple = ()
+        self._released: frozenset = frozenset()       # action ids that no longer hold their request id
+        self._for: dict = {}                          # run_id -> request key, of the runs open in this process
         self._on_write, self._now = on_write, now
         self._lock = threading.RLock()
         # the order of things in this process: when each run started (a task counts from its parent) and each entry was asked
@@ -215,10 +318,15 @@ class MemoryJournal:
         for raw in runs:
             run = _load_run(raw)
             self._runs[run.run_id] = run
+        for raw in releases:
+            release = _load_release(raw, self._rows, self._releases, self._released)
+            self._releases += (release,)
+            self._released |= {action_id for action_id, _state, _approval in release.entries}
 
     # ------------------------------------------------------------------------------------------------ writing
-    def _commit(self, rows: Mapping, runs: Mapping) -> None:
-        """A journal that stores writes the whole of what is about to count. Raising keeps the change out."""
+    def _commit(self, rows: Mapping, runs: Mapping, releases: Optional[tuple] = None) -> None:
+        """A journal that stores writes the whole of what is about to count. Raising keeps the change out. `releases` is given
+        when a release is what changes."""
 
     def _put(self, record: ActionRecord) -> ActionRecord:
         if self._on_write is not None:
@@ -232,7 +340,9 @@ class MemoryJournal:
         self._runs[run.run_id] = run
         return run
 
-    def open_run(self, run_id: str, *, kind: str = "run", parent_run_id: str = "", principal_id: str = "") -> RunRecord:
+    def open_run(self, run_id: str, *, kind: str = "run", parent_run_id: str = "", principal_id: str = "",
+                 request_key: str = "") -> RunRecord:
+        """`request_key`: the request this run is of. While it is open, that request is not released."""
         with self._lock:
             if not run_id or run_id in self._runs:
                 raise JournalError("a run has an id of its own")
@@ -241,6 +351,8 @@ class MemoryJournal:
             run = self._put_run(RunRecord(run_id, parent_run_id, principal_id, kind, self._now()))
             mark = next(self._order)
             self._started[run_id] = self._started.get(parent_run_id, mark)
+            if request_key:
+                self._for[run_id] = request_key
             return run
 
     def close_run(self, run_id: str, *, stop: str, steps_ok: bool = True, unrecorded: bool = False,
@@ -259,10 +371,12 @@ class MemoryJournal:
                                   for child in self.child_runs(run_id))))
             if total == Completion.COMPLETED and not (done and steps_ok):
                 total = Completion.STOPPED if not done else Completion.PARTIAL
-            return self._put_run(dataclasses.replace(run, status="ended", ended_at=self._now(), stop=stop, completion=total))
+            ended = self._put_run(dataclasses.replace(run, status="ended", ended_at=self._now(), stop=stop, completion=total))
+            self._for.pop(run_id, None)
+            return ended
 
     def request(self, *, intent_key: str, run_id: str, principal_id: str, tool_name: str, operation: str, target: str,
-                call_n: int = 0, request_key: str = "") -> ActionRecord:
+                call_n: int = 0, request_key: str = "", approval_state: str = "not_required") -> ActionRecord:
         with self._lock:
             action_id = secrets.token_hex(16)
             earlier = sum(1 for r in self._rows.values() if r.intent_key == intent_key)
@@ -270,7 +384,25 @@ class MemoryJournal:
             idempotency = _hashed("idem/1", request_key, intent_key) if request_key else action_id
             return self._put(ActionRecord(action_id, intent_key, idempotency, tool_name, operation, target, self._now(),
                                           retry_count=earlier, run_id=run_id, principal_id=principal_id, call_n=call_n,
-                                          request_key=request_key))
+                                          request_key=request_key, approval_state=approval_state))
+
+    def reserve(self, *, intent_key: str, run_id: str, principal_id: str, tool_name: str, operation: str, target: str,
+                call_n: int = 0, request_key: str = "") -> ActionRecord:
+        """The entry written before a person is asked: from here on the request id is held for it, however its run ends.
+        `pending_approval`, or `not_asked` when the id is already held for something else. Decided and written under one lock."""
+        with self._lock:
+            held = bound_elsewhere(self.request_entries(request_key), intent_key, run_id)
+            return self.request(intent_key=intent_key, run_id=run_id, principal_id=principal_id, tool_name=tool_name,
+                                operation=operation, target=target, call_n=call_n, request_key=request_key,
+                                approval_state="not_asked" if held else "pending_approval")
+
+    def answered(self, action_id: str, approval_state: str) -> ActionRecord:
+        """What came of asking. The write itself stays as it is: not sent."""
+        with self._lock:
+            record = self._rows[action_id]
+            if record.current_state != WriteState.REQUESTED:
+                raise JournalError("only a write that has not been sent awaits an answer")
+            return self._put(dataclasses.replace(record, approval_state=approval_state))
 
     def dispatch(self, action_id: str, *, approval_state: str = "not_required") -> ActionRecord:
         """Written before the tool is called: two runs that want the same thing send it once. Refused while another entry of
@@ -299,7 +431,7 @@ class MemoryJournal:
                                                  approval_state=approval_state, reconciliation_required=True))
 
     def settle(self, action_id: str, state: str, *, error_class: str = "", receipt: str = "", readback: str = "",
-               evidence: tuple = (), approval_state: str = "") -> ActionRecord:
+               evidence: tuple = (), approval_state: str = "", call_n: int = 0) -> ActionRecord:
         with self._lock:
             if any(pair[0] == "person" for pair in evidence):
                 raise JournalError("a person's finding is recorded with reconcile")
@@ -307,6 +439,11 @@ class MemoryJournal:
             if state == WriteState.VERIFIED and not _proven(readback or record.readback,
                                                             tuple(record.evidence) + tuple(evidence)):
                 raise JournalError("nothing is verified without a read-back or a person's finding")
+            if state in (WriteState.REFUSED, WriteState.CANCELLED) and record.dispatched_at is None and bound_elsewhere(
+                    self.request_entries(record.request_key), record.intent_key, record.run_id):
+                error_class = "request_conflict"    # whatever else turned it down, the id was used for something else
+            if call_n and record.dispatched_at is None:     # on record before it was asked about: numbered by when given up
+                self._put(dataclasses.replace(record, call_n=call_n))
             return self._change(action_id, state, error_class=error_class, receipt=receipt, readback=readback,
                                 evidence=evidence, approval_state=approval_state)
 
@@ -356,23 +493,117 @@ class MemoryJournal:
                          if r.intent_key == intent_key and r.dispatched_at is not None and r.current_state in OPEN)
 
     def request_entries(self, request_key: str) -> tuple:
-        """Every entry of one request, oldest first; nothing for "" (no request id was given)."""
+        """The entries that hold one request, oldest first; nothing for "" (no request id was given). A released one is still
+        on record and holds nothing."""
         with self._lock:
-            return tuple(r for r in self._rows.values() if request_key and r.request_key == request_key)
+            return tuple(r for r in self._rows.values()
+                         if request_key and r.request_key == request_key and r.action_id not in self._released)
+
+    # ------------------------------------------------------------------------------------------------ releasing a request id
+    # For the application only, through Agent.release_request. Reserving, dispatching and releasing take the one lock, so each
+    # sees the other whole or not at all.
+    def _run_is_open(self, request_key: str) -> bool:
+        of_it = {r.run_id for r in self.request_entries(request_key)}
+        of_it.update(run_id for run_id, key in self._for.items() if key == request_key)
+        return any(run_id in self._runs and self._runs[run_id].status == "running" for run_id in of_it)
+
+    def _unproven(self, record: ActionRecord) -> bool:
+        """Nothing on record shows that its run ended without sending it, and nobody has said so."""
+        if record.current_state == WriteState.REQUESTED:      # a release only ever names a write that has been given up
+            return True
+        run = self._runs.get(record.run_id)
+        return (run is None or run.status == "interrupted") and not _found_not_sent(record)
+
+    def _held(self, request_key: str) -> tuple:
+        """(entries, the word a release is refused with or "")."""
+        entries = self.request_entries(request_key)
+        kept = {_keeps_the_id(r) for r in entries}
+        for word in ("dispatched", "effect_may_exist"):
+            if word in kept:
+                return entries, word
+        if self._run_is_open(request_key):
+            return entries, "run_still_running"
+        if not entries:
+            return entries, "nothing_held"
+        if any(self._unproven(r) for r in entries):
+            return entries, "reconciliation_required_first"
+        return entries, ""
+
+    def reservation(self, request_key: str) -> Reservation:
+        with self._lock:
+            entries, why = self._held(request_key)
+            return Reservation(len(self.releases(request_key)), entries, why)
+
+    def releases(self, request_key: str = "") -> tuple:
+        """Every release, oldest first; of one request when its key is given."""
+        with self._lock:
+            return tuple(r for r in self._releases if not request_key or r.request_key == request_key)
+
+    def release(self, request_key: str, *, request_id: str, generation: int, reason: str, by: str) -> ReleaseRecord:
+        """Free the id for another intent, when no run of the request is open and nothing of it can have had an effect.
+        `generation` is how often it had been released when the caller looked: asked again, the same release is given back and
+        what was reserved since is left alone."""
+        named = all(isinstance(value, str) and value.strip() for value in (request_key, request_id, by))
+        if not named or reason not in RELEASE_REASONS or type(generation) is not int or generation < 0:
+            raise ReleaseRefused("bad_request")
+        with self._lock:
+            done = self.releases(request_key)
+            if generation < len(done):
+                return done[generation]
+            if generation > len(done):
+                raise ReleaseRefused("unknown_generation")
+            entries, why = self._held(request_key)
+            if why:
+                raise ReleaseRefused(why)
+            record = ReleaseRecord(RELEASE_EVENT, request_key, request_id, generation,
+                                   tuple(dict.fromkeys(r.intent_key for r in entries)),
+                                   tuple((r.action_id, r.current_state, r.approval_state) for r in entries),
+                                   reason, by[:64], self._now())
+            releases = self._releases + (record,)
+            self._commit(self._rows, self._runs, releases)          # one write: all of it counts, or none
+            self._releases = releases
+            self._released |= {r.action_id for r in entries}
+            return record
+
+    def confirm_not_sent(self, action_id: str, *, request_key: str, by: str) -> ActionRecord:
+        """For the application, when a person has looked: the write a run left behind was not sent. It releases nothing."""
+        if not isinstance(by, str) or not by.strip():
+            raise ReleaseRefused("bad_request")
+        with self._lock:
+            record = next((r for r in self.request_entries(request_key) if r.action_id == action_id), None)
+            if record is None:
+                raise ReleaseRefused("not_held")
+            why = _keeps_the_id(record)
+            if why:
+                raise ReleaseRefused(why)
+            run = self._runs.get(record.run_id)
+            if run is not None and run.status == "running":
+                raise ReleaseRefused("run_still_running")
+            if _found_not_sent(record):
+                return record
+            finding = (("person", by[:64]),)
+            if record.current_state == WriteState.REQUESTED:
+                return self._change(action_id, WriteState.CANCELLED, error_class="interrupted", evidence=finding)
+            return self._put(dataclasses.replace(record, evidence=tuple(record.evidence) + finding))
 
     def carried(self, run_id: str, request_key: str) -> tuple:
-        """What earlier runs of the same request left behind, where no entry of this run speaks of it: a write sent and never
-        verified is still unsettled, and a write the request is made of that was never sent is still not carried out. A run
-        that says nothing about either has not completed the request. A request is made of what its first run asked for."""
+        """What other runs of the same request left behind, where no entry of this run speaks of it: a write sent and never
+        verified is still unsettled, and a write asked for and never sent is still not carried out. A run that says nothing
+        about either has not completed the request. The request's first run answers only for what it asked for itself; every
+        other run takes in each write never sent under the id, one turned down as a conflict included.
+
+        A run refused as a conflict says nothing of a write another run is still awaiting approval for, and beside a
+        conflict an unsettled write is shown as `reconciliation_required`. These are views: nothing on record changes."""
         with self._lock:
             rows = self.request_entries(request_key)
             if not rows:
                 return ()
-            asked_for = {r.intent_key for r in rows if r.run_id == rows[0].run_id}
+            first_run = rows[0].run_id == run_id
             spoken = {r.intent_key for r in rows if r.run_id == run_id and _speaks_of_it(r)}
             mine = {r.intent_key for r in rows if r.run_id == run_id}
             sent = {r.intent_key for r in rows if _sent(r)}
             done = {r.intent_key for r in rows if r.current_state == WriteState.VERIFIED}
+            refused = any(r.run_id == run_id and r.error_class == "request_conflict" for r in rows)
             left: dict = {}
             for r in rows:
                 if r.run_id == run_id or r.intent_key in done:
@@ -380,17 +611,24 @@ class MemoryJournal:
                 if _sent(r):
                     if r.intent_key not in spoken:
                         left[r.intent_key] = r
-                elif r.intent_key in asked_for and r.intent_key not in sent | mine:
+                elif not first_run and r.intent_key not in sent | mine:
                     run = self._runs.get(r.run_id)
-                    if r.current_state == WriteState.REQUESTED and run is not None and run.status == "running":
+                    going = r.current_state == WriteState.REQUESTED and run is not None and run.status == "running"
+                    if going and refused and r.approval_state == "pending_approval":
+                        continue
+                    if going and r.approval_state not in _TURNED_DOWN and not bound_elsewhere(rows, r.intent_key, r.run_id):
                         # its run is still going and may yet send it: this is a view, nothing on record changes
                         r = dataclasses.replace(r, current_state=WriteState.RECONCILIATION_REQUIRED)
                     left[r.intent_key] = r
+            if refused or any(r.error_class == "request_conflict" for r in left.values()):
+                left = {key: dataclasses.replace(r, current_state=WriteState.RECONCILIATION_REQUIRED)
+                        if _sent(r) and r.current_state in OPEN else r for key, r in left.items()}
             return tuple(left.values())
 
     def entries(self, run_id: str) -> tuple:
+        """A run's actions in the order of their call numbers: one reserved and then given up counts from when it was given up."""
         with self._lock:
-            return tuple(r for r in self._rows.values() if r.run_id == run_id)
+            return tuple(sorted((r for r in self._rows.values() if r.run_id == run_id), key=lambda r: r.call_n))
 
     def run_record(self, run_id: str) -> Optional[RunRecord]:
         with self._lock:
@@ -416,4 +654,4 @@ class MemoryJournal:
 
 
 __all__ = ["ActionRecord", "RunRecord", "ActionJournal", "MemoryJournal", "JournalError", "DuplicateIntent", "current_action", "intent_key",
-           "digest"]
+           "digest", "ReleaseRecord", "Reservation", "ReleaseRefused", "RELEASE_REASONS"]

@@ -264,12 +264,12 @@ class Orchestrator:
             cancel: Optional[Callable[[], bool]] = None, request_id: str = "") -> TreeResult:
         if _TREE.get() is not None:
             raise RuntimeError("a task tree is already running here: there is no tree inside a tree")
-        request_key(principal, request_id, self._journal)        # a bad id is refused before anything is opened
+        of_request = request_key(principal, request_id, self._journal)   # a bad id is refused before anything is opened
         cid = correlation_id or secrets.token_hex(8)
         ledger = Ledger(self.policy, signature(task))
         tree = _Tree(self.budget, ledger, self.clock, min(self.limits.max_seconds, self.budget.max_seconds), cancel, cid)
         tree.request_id = request_id
-        run_id = self._open_run(tree, "orchestration", "", principal)
+        run_id = self._open_run(tree, "orchestration", "", principal, of_request=of_request)   # open until the tree is closed
         token = _TREE.set(tree)
         try:
             result, stopped = self._run_task(tree, 1, 0, principal, task, run_id)
@@ -290,14 +290,16 @@ class Orchestrator:
                           completion=completion)
 
     # ------------------------------------------------------------------------------------------------ run records
-    def _open_run(self, tree: _Tree, kind: str, parent_run_id: str, principal: Any, run_id: str = "") -> str:
+    def _open_run(self, tree: _Tree, kind: str, parent_run_id: str, principal: Any, run_id: str = "",
+                  of_request: str = "") -> str:
         """The id of the run now on record, "" without a journal. A record that can not be written leaves the root unable to
         write: its own run has no parent on record."""
         if self._journal is None:
             return ""
         run_id = run_id or secrets.token_hex(16)
         try:
-            self._journal.open_run(run_id, kind=kind, parent_run_id=parent_run_id, principal_id=_principal_id(principal) or "")
+            self._journal.open_run(run_id, kind=kind, parent_run_id=parent_run_id, principal_id=_principal_id(principal) or "",
+                                   **({"request_key": of_request} if of_request else {}))
         except Exception:                            # noqa: BLE001
             self._event(events.INTERNAL_ERROR, tree, principal, stage="agent_journal")
         return run_id

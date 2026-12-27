@@ -3,17 +3,21 @@
 Offline: the scripted model and fake tools. Without a `request_id` nothing here promises that a write happens only once, and
 with one the promise stops at this journal: what a provider does with a second delivery is the provider's.
 """
+import os
+import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 from helpers import WRITER, Principal
 from test_write_truth import DONE, App, Store, classify, plan, put
 
-from hermes_agent import (Agent, Completion, ExecutionPolicy, MemoryJournal, Stop, ToolContract, VerificationPolicy,
+from hermes_agent import (Agent, Completion, ExecutionPolicy, Limits, MemoryJournal, Stop, ToolContract, VerificationPolicy,
                           WritePolicy, WriteState, current_action)
-from hermes_agent.journal import intent_key
+from hermes_agent.journal import JournalError, intent_key
 from hermes_agent.plan import intent_arguments
 from hermes_agent.testing import ScriptedApprover, ScriptedModel, call, say, step_fixed, use
 from hermes_store import FileJournal
@@ -200,6 +204,7 @@ def test_a_persons_finding_is_reused_where_there_is_nothing_to_read_back():
     ("ack_lost", "crash", S.UNKNOWN_WRITE),
     ("ok", "crash", S.ACKNOWLEDGED_UNVERIFIED),
     ("silent", "ok", S.RECONCILIATION_REQUIRED),
+    ("partial", "ok", S.PARTIALLY_COMPLETED),
 ])
 def test_an_unsettled_write_is_not_retried_under_the_same_request(how_put, how_get, first_state):
     store, journal = Store(put=how_put, get=how_get), MemoryJournal()
@@ -605,12 +610,13 @@ def test_once_a_later_run_has_carried_it_out_nothing_is_left_over():
     assert after.completion == Completion.NO_WRITE and after.ok
 
 
-def test_a_write_that_was_turned_down_as_a_conflict_is_not_left_over():
+def test_a_write_that_was_turned_down_as_a_conflict_stays_not_carried_out():
     store, journal = Store(), MemoryJournal()
     App(use(put()), DONE, store=store, journal=journal).run(request_id="req-1")
     App(use(put("z", "other")), DONE, store=store, journal=journal).run(request_id="req-1")
     again = App(use(put()), DONE, store=store, journal=journal).run(request_id="req-1")
-    assert again.completion == Completion.COMPLETED and again.ok and len(store.puts) == 1
+    assert again.completion == Completion.FAILED and not again.ok and len(store.puts) == 1
+    assert "Not carried out: “note z” (request conflict)." in again.text
 
 
 def test_a_write_another_run_has_asked_for_and_not_yet_sent_is_not_called_not_done():
@@ -728,3 +734,577 @@ def test_a_retry_whose_run_can_not_be_recorded_is_not_known_rather_than_nothing_
 
     again = App(DONE, journal=Down()).run(request_id="req-1")
     assert again.completion == Completion.UNKNOWN and not again.ok
+
+
+# ------------------------------------------------------------------------ 12. a conflict is never turned into a success
+def rows(result):
+    return [(e.target, e.current_state, e.error_class) for e in result.verification.entries]
+
+
+@pytest.mark.parametrize("mode", ["enforce", "report"])
+def test_a_conflict_is_still_reported_by_every_later_run(mode):
+    store, journal = Store(), MemoryJournal()
+
+    def run(*turns):
+        return App(*turns, store=store, journal=journal, mode=mode).run(request_id="req-1")
+
+    first = run(use(put()), DONE)
+    assert first.completion == Completion.COMPLETED and first.ok
+    conflicting = run(use(put("b")), DONE)
+    assert rows(conflicting) == [("note b", S.REFUSED, "request_conflict")]
+    right, nothing = run(use(put()), DONE), run(DONE)
+    assert rows(right) == [("note a", S.REFUSED, "already_done")] and rows(nothing) == []
+    for result in (conflicting, right, nothing):
+        assert result.completion == Completion.FAILED and not result.ok
+        assert "Not carried out: “note b” (request conflict)." in result.text
+    assert store.puts == [("a", "hello")]
+
+
+def test_a_conflict_after_a_cut_off_first_run_survives_a_restart(tmp_path):
+    file, store = tmp_path / "journal.json", Store()
+
+    def run(*turns, **kwargs):
+        with FileJournal(file) as journal:                                  # a new process every time
+            return App(*turns, store=store, journal=journal, **kwargs).run(request_id="req-1")
+
+    assert run(use(put()), DONE, limits=Limits(max_steps=1)).completion == Completion.STOPPED
+    for turns in ((use(put("b")), DONE), (use(put()), DONE), (DONE,)):
+        result = run(*turns)
+        assert result.completion == Completion.FAILED and not result.ok
+    assert store.puts == [("a", "hello")]
+
+
+def _cancelled_as_it_asks():
+    asked = []
+
+    def ask(*_):
+        asked.append(True)
+        return use(put("b"))
+
+    return (ask, DONE), {}, {"cancel": lambda: bool(asked)}, S.CANCELLED
+
+
+# a write of another intent that something else would turn down as well: (turns, app, run, the state it is left in)
+ALSO_REFUSED = {
+    "tool_limit": lambda: ((use(put()), use(put("b")), DONE), {"limits": Limits(max_tool_calls=1)}, {}, S.REFUSED),
+    "cancelled": _cancelled_as_it_asks,
+    "approval_denied": lambda: ((plan(step_fixed("s1", "put", key="b", text="hello")), DONE),
+                                {"planned": True, "gate": True, "approver": ScriptedApprover(False)}, {}, S.REFUSED),
+    "failed_check": lambda: ((use(put("b")), DONE), {"put_needs_a_read": True}, {}, S.REFUSED),
+    "bad_arguments": lambda: ((use(put("b", "x" * 300)), DONE), {}, {}, S.REFUSED),
+}
+
+
+@pytest.mark.parametrize("also", sorted(ALSO_REFUSED))
+def test_a_changed_intent_is_recorded_as_a_conflict_whatever_else_refuses_it(also):
+    store, journal = Store(), MemoryJournal()
+    App(use(put()), DONE, store=store, journal=journal).run(request_id="req-1")
+    turns, app, run, state = ALSO_REFUSED[also]()
+    result = App(*turns, store=store, journal=journal, **app).run(request_id="req-1", **run)
+    assert [row for row in rows(result) if row[0] == "note b"] == [("note b", state, "request_conflict")]
+    assert result.completion == Completion.FAILED and not result.ok and store.puts == [("a", "hello")]
+    later = App(DONE, store=store, journal=journal).run(request_id="req-1")
+    assert later.completion == Completion.FAILED and not later.ok
+
+
+def test_without_a_conflict_the_reason_of_a_refusal_is_what_it_was():
+    store, journal = Store(), MemoryJournal()
+    assert rows(refused_once(store, journal)) == [("note a", S.REFUSED, "denied")]
+
+
+def test_the_first_run_keeps_its_result_when_another_run_hits_a_conflict():
+    journal, seen = MemoryJournal(), {}
+
+    class Meanwhile(Store):
+        def put(self, key, text):
+            if not seen:                          # the first run's write is on its way: another intent comes in
+                seen["other"] = App(use(put("b")), DONE, store=self, journal=journal).run(request_id="req-1")
+            return super().put(key, text)
+
+    store = Meanwhile()
+    first = App(use(put()), DONE, store=store, journal=journal).run(request_id="req-1")
+    other = seen["other"]
+    assert rows(other) == [("note b", S.REFUSED, "request_conflict")]
+    assert other.completion == Completion.UNKNOWN and not other.ok          # the first write was still in flight
+    assert first.completion == Completion.COMPLETED and first.ok            # it answers for what it asked for
+    later = App(use(put()), DONE, store=store, journal=journal).run(request_id="req-1")
+    assert later.completion == Completion.FAILED and not later.ok and store.puts == [("a", "hello")]
+
+
+def test_a_malformed_attempt_in_a_later_run_holds_the_request_id():
+    store, journal = Store(), MemoryJournal()
+    App(use(put()), DONE, store=store, journal=journal).run(request_id="req-1")
+    mixed = App(use(put("a", "x" * 300)), use(put()), DONE, store=store, journal=journal).run(request_id="req-1")
+    assert rows(mixed) == [("note a", S.REFUSED, "request_conflict"), ("note a", S.REFUSED, "already_done")]
+    after = App(use(put()), DONE, store=store, journal=journal).run(request_id="req-1")
+    for result in (mixed, after):
+        assert result.completion == Completion.FAILED and not result.ok
+    assert store.puts == [("a", "hello")]
+
+
+def test_a_cut_off_retry_of_a_verified_write_is_stopped_not_completed():
+    store, journal = Store(), MemoryJournal()
+    App(use(put()), DONE, store=store, journal=journal).run(request_id="req-1")
+    cut = App(use(put()), DONE, store=store, journal=journal, limits=Limits(max_steps=1)).run(request_id="req-1")
+    assert rows(cut) == [("note a", S.REFUSED, "already_done")]
+    assert cut.completion == Completion.STOPPED and not cut.ok
+    full = App(use(put()), DONE, store=store, journal=journal).run(request_id="req-1")
+    assert full.completion == Completion.COMPLETED and full.ok and store.puts == [("a", "hello")]
+
+
+def test_no_write_only_when_nothing_was_asked_for_and_nothing_is_left_over():
+    def ask_nothing(store, journal, *turns, **kwargs):
+        return App(*(turns or (DONE,)), store=store, journal=journal, **kwargs).run(request_id="req-1")
+
+    def model_fails(*_):
+        raise RuntimeError("model")
+
+    for turns in ((DONE,), (use(call("get", key="a")), DONE)):              # nothing asked, or only a read
+        clean = ask_nothing(Store(), MemoryJournal(), *turns)
+        assert clean.completion == Completion.NO_WRITE and clean.ok
+    broken = ask_nothing(Store(), MemoryJournal(), model_fails)
+    assert broken.completion == Completion.NO_WRITE and not broken.ok       # no write, and no success either
+
+    for first, expected in (({}, Completion.NO_WRITE), ({"put": "ack_lost", "get": "crash"}, Completion.UNKNOWN),
+                            ({"put": "rejects"}, Completion.FAILED)):       # done, not known, not done
+        store, journal = Store(**first), MemoryJournal()
+        ask_nothing(store, journal, use(put()), DONE)
+        assert ask_nothing(store, journal).completion == expected
+
+    journal, seen = MemoryJournal(), {}
+
+    class Pending(Store):
+        def put(self, key, text):
+            if not seen:
+                seen["while"] = ask_nothing(self, journal)
+            return super().put(key, text)
+
+    ask_nothing(Pending(), journal, use(put()), DONE)
+    assert seen["while"].completion == Completion.UNKNOWN and not seen["while"].ok
+
+    store, journal = Store(), MemoryJournal()       # the journal knows only what a run asked for: cut off before the rest
+    ask_nothing(store, journal, use(put()), DONE, limits=Limits(max_steps=1))
+    assert ask_nothing(store, journal).completion == Completion.NO_WRITE
+
+
+def test_a_conflict_holds_only_its_own_request():
+    store, journal = Store(), MemoryJournal()
+
+    def run(request_id, *turns):
+        return App(*turns, store=store, journal=journal).run(request_id=request_id)
+
+    run("req-1", use(put()), DONE)
+    assert run("req-1", use(put("b")), DONE).completion == Completion.FAILED
+    assert run("req-2", use(put("c")), DONE).completion == Completion.COMPLETED
+    again = run("req-2", use(put("c")), DONE)
+    assert again.completion == Completion.COMPLETED and again.ok and "note b" not in again.text
+    for request_id in ("req-2", "req-3", ""):                               # nobody else's writes, done or not
+        other = run(request_id, DONE)
+        assert other.completion == Completion.NO_WRITE and other.ok
+    assert run("", use(put("d")), DONE).completion == Completion.COMPLETED
+    assert run("req-1", use(put()), DONE).completion == Completion.FAILED
+
+
+# ------------------------------------------------------------------------------ 13. the write is reserved before a person is asked
+def one_write(key="a", text="hello"):
+    return plan(step_fixed("s1", "put", key=key, text=text))
+
+
+TWO_WRITES = plan(step_fixed("s1", "put", key="a", text="hello"), step_fixed("s2", "put", key="b", text="hello"))
+
+
+def planned(store, journal, turns, approver=None):
+    """A planned run whose writes a person has to approve."""
+    return App(turns, DONE, planned=True, gate=True, approver=approver, store=store, journal=journal)
+
+
+def shown(result):
+    return sorted(n.outcome for n in result.verification.notices if n.subject == "call")
+
+
+def replace_put(app, store):
+    """What an approver was asked about is no longer what would run."""
+    params = {"key": Param("str", max_len=40), "text": Param("str", max_len=200)}
+    app.agent.runner.registry._tools["put"] = Tool("put", "write", params, store.put)
+
+
+def _verified(store, journal):
+    App(use(put()), DONE, store=store, journal=journal).run(request_id="req-1")
+
+
+def _failed(store, journal):
+    store.how_put = "rejects"
+    _verified(store, journal)
+    store.how_put = "ok"
+
+
+def _denied(store, journal):
+    planned(store, journal, one_write(), ScriptedApprover(False)).run(request_id="req-1")
+
+
+def _cancelled(store, journal):
+    asked = []
+
+    def approve(*_):
+        asked.append(True)
+        return True
+
+    planned(store, journal, one_write(), approve).run(request_id="req-1", cancel=lambda: bool(asked))
+
+
+@pytest.mark.parametrize("prior", [_verified, _failed, _denied, _cancelled])
+def test_a_changed_intent_with_nothing_unsettled_asks_nobody_and_fails(prior):
+    store, journal = Store(), MemoryJournal()
+    prior(store, journal)
+    sent, approver = list(store.puts), ScriptedApprover(True)
+    app = planned(store, journal, one_write("b"), approver)
+    again = app.run(request_id="req-1")
+    assert approver.seen == [] and app.sink.of_type("APPROVAL_REQUESTED") == [] and store.puts == sent
+    assert rows(again) == [("note b", S.REFUSED, "request_conflict")]
+    assert again.completion == Completion.FAILED and not again.ok
+
+
+@pytest.mark.parametrize("how_put,how_get,first_state", [
+    ("ack_lost", "crash", S.UNKNOWN_WRITE),
+    ("ok", "crash", S.ACKNOWLEDGED_UNVERIFIED),
+    ("silent", "ok", S.RECONCILIATION_REQUIRED),
+    ("partial", "ok", S.PARTIALLY_COMPLETED),
+])
+def test_a_changed_intent_beside_an_unsettled_write_asks_nobody_and_is_unknown(how_put, how_get, first_state):
+    store, journal = Store(put=how_put, get=how_get), MemoryJournal()
+    final = first_state != S.RECONCILIATION_REQUIRED
+    first = App(use(put()), DONE, store=store, journal=journal, final=final).run(request_id="req-1")
+    entry = first.verification.entries[0]
+    assert entry.current_state == first_state
+    store.how_put, store.how_get, approver = "ok", "ok", ScriptedApprover(True)
+    again = planned(store, journal, one_write("b"), approver).run(request_id="req-1")
+    assert approver.seen == [] and len(store.puts) == 1
+    assert rows(again) == [("note b", S.REFUSED, "request_conflict")]
+    assert shown(again) == [S.RECONCILIATION_REQUIRED, S.REFUSED]
+    assert again.completion == Completion.UNKNOWN and not again.ok
+    assert journal.get(entry.action_id).current_state == first_state              # how it is shown, not what is stored
+    later = App(DONE, store=store, journal=journal).run(request_id="req-1")
+    assert later.completion == Completion.UNKNOWN and not later.ok
+
+
+def test_a_changed_intent_while_the_first_write_is_in_flight_asks_nobody_and_is_unknown():
+    journal, approver, seen = MemoryJournal(), ScriptedApprover(True), {}
+
+    class Flying(Store):
+        def put(self, key, text):
+            if not seen:
+                seen["other"] = planned(self, journal, one_write("b"), approver).run(request_id="req-1")
+            return super().put(key, text)
+
+    store = Flying()
+    first = App(use(put()), DONE, store=store, journal=journal).run(request_id="req-1")
+    other = seen["other"]
+    assert approver.seen == [] and store.puts == [("a", "hello")]
+    assert rows(other) == [("note b", S.REFUSED, "request_conflict")] and other.completion == Completion.UNKNOWN
+    assert shown(other) == [S.RECONCILIATION_REQUIRED, S.REFUSED] and first.completion == Completion.COMPLETED
+
+
+def test_the_same_verified_intent_is_asked_about_and_reused_as_before():
+    store, journal, approver = Store(), MemoryJournal(), ScriptedApprover(True)
+    planned(store, journal, one_write()).run(request_id="req-1")
+    again = planned(store, journal, one_write(), approver).run(request_id="req-1")
+    assert len(approver.seen) == 1 and len(store.puts) == 1
+    assert states(again) == [(S.REFUSED, "already_done")] and again.completion == Completion.COMPLETED and again.ok
+
+
+@pytest.mark.parametrize("how_put,how_get", [("ack_lost", "crash"), ("ok", "crash")])
+def test_an_unsettled_write_of_the_same_intent_is_asked_about_and_not_sent(how_put, how_get):
+    store, journal, approver = Store(put=how_put, get=how_get), MemoryJournal(), ScriptedApprover(True)
+    planned(store, journal, one_write()).run(request_id="req-1")
+    store.how_put, store.how_get = "ok", "ok"
+    again = planned(store, journal, one_write(), approver).run(request_id="req-1")
+    assert len(approver.seen) == 1 and len(store.puts) == 1
+    assert states(again) == [(S.RECONCILIATION_REQUIRED, "reconciliation_required")]
+    assert again.completion == Completion.UNKNOWN and not again.ok
+
+
+def test_a_refused_conflict_is_never_counted_as_a_write():
+    class Closing(MemoryJournal):
+        """Another run of the request ends while the conflict is on record and not yet settled."""
+        third = None
+
+        def settle(self, action_id, state, **what):
+            if self.third is None and self.get(action_id).target == "note b":
+                self.third = App(DONE, store=self.store, journal=self).run(request_id="req-1")
+            return super().settle(action_id, state, **what)
+
+    store, journal = Store(), Closing()
+    journal.store = store
+    App(use(put()), DONE, store=store, journal=journal).run(request_id="req-1")
+    conflicting = planned(store, journal, one_write("b")).run(request_id="req-1")
+    entry = conflicting.verification.entries[0]
+    assert entry.dispatched_at is None and entry.approval_state == "not_asked" and not entry.reconciliation_required
+    assert journal.third.completion == Completion.FAILED                          # not "unknown": it can never be sent
+    later = App(use(put("b")), DONE, store=store, journal=journal).run(request_id="req-1")
+    assert rows(later) == [("note b", S.REFUSED, "request_conflict")] and later.completion == Completion.FAILED
+    assert store.puts == [("a", "hello")] and journal.open_actions(entry.intent_key) == ()
+
+
+@pytest.mark.parametrize("asks,expected", [(None, Completion.UNKNOWN), ("b", Completion.FAILED)])
+def test_a_retry_during_the_approval_wait_is_never_a_success(asks, expected):
+    store, journal, seen, other = Store(), MemoryJournal(), {}, ScriptedApprover(True)
+
+    def approve(*_):
+        app = App(DONE, store=store, journal=journal) if asks is None else planned(store, journal, one_write(asks), other)
+        seen["retry"], seen["sent"] = app.run(request_id="req-1"), list(store.puts)
+        return True
+
+    first = planned(store, journal, one_write(), approve).run(request_id="req-1")
+    retry = seen["retry"]
+    assert retry.completion == expected and not retry.ok and other.seen == [] and seen["sent"] == []
+    assert first.completion == Completion.COMPLETED and first.ok and store.puts == [("a", "hello")]
+    if asks:
+        assert rows(retry) == [("note b", S.REFUSED, "request_conflict")] and "note a" not in retry.text
+
+
+@pytest.mark.parametrize("how", ["denied", "stale", "no_approver"])
+def test_a_write_turned_down_after_it_was_written_down_keeps_one_entry(how):
+    store, journal = Store(), MemoryJournal()
+    app = planned(store, journal, one_write(), ScriptedApprover(False))
+    if how == "no_approver":
+        app.agent.approver = None
+    if how == "stale":
+        app.agent.approver = lambda *_: replace_put(app, store) or True
+    result = app.run(request_id="req-1")
+    assert [(e["current_state"], e["approval_state"], e["call_n"]) for e in journal.snapshot()] == [(S.REFUSED, how, 1)]
+    assert result.completion == Completion.FAILED and store.puts == []
+
+
+class Died(BaseException):
+    """The process ends: nothing after this runs."""
+
+
+@pytest.mark.parametrize("then,asked,sends,expected", [("a", 1, 1, Completion.COMPLETED), ("b", 0, 0, Completion.FAILED),
+                                                       (None, 0, 0, Completion.FAILED)])
+def test_a_process_that_dies_during_approval_leaves_the_id_tied_to_that_write(tmp_path, then, asked, sends, expected):
+    file, store, approver = tmp_path / "journal.json", Store(), ScriptedApprover(True)
+
+    def die(*_):
+        raise Died
+
+    with pytest.raises(Died), FileJournal(file) as journal:
+        planned(store, journal, one_write(), die).run(request_id="req-1")
+    with FileJournal(file) as journal:                                            # a new process
+        assert [(e["current_state"], e["approval_state"]) for e in journal.snapshot()] == [(S.REQUESTED, "pending_approval")]
+        app = App(DONE, store=store, journal=journal) if then is None else planned(store, journal, one_write(then), approver)
+        result = app.run(request_id="req-1")
+    assert len(approver.seen) == asked and len(store.puts) == sends and result.completion == expected
+
+
+def test_without_a_request_id_nothing_is_written_down_before_approval():
+    journal, seen = MemoryJournal(), []
+
+    def approve(*_):
+        seen.append(len(journal.snapshot()))
+        return True
+
+    result = planned(Store(), journal, one_write(), approve).run()
+    assert seen == [0] and result.completion == Completion.COMPLETED
+
+
+def test_a_second_run_during_a_two_write_plan_is_stopped_at_the_unrecorded_write():
+    store, journal, seen, asked, second = Store(), MemoryJournal(), {}, [], ScriptedApprover(True)
+
+    def approve(principal, request):
+        asked.append(request.step_number)
+        if len(asked) == 1:
+            seen["second"] = planned(store, journal, TWO_WRITES, second).run(request_id="req-1")
+        return True
+
+    first = planned(store, journal, TWO_WRITES, approve).run(request_id="req-1")
+    other = seen["second"]
+    assert [why for _state, why in states(other)] == ["", "request_conflict"] and other.completion == Completion.FAILED
+    assert len(second.seen) == 1 and first.completion == Completion.COMPLETED
+    later = planned(store, journal, TWO_WRITES).run(request_id="req-1")
+    assert later.completion == Completion.COMPLETED and store.puts == [("a", "hello"), ("b", "hello")]
+
+
+def test_a_write_waiting_for_approval_is_on_record_as_reserved():
+    store, journal, seen, meanwhile = Store(), MemoryJournal(), [], {}
+
+    def approve(principal, request):
+        seen.append([(e["current_state"], e["approval_state"], e["dispatched_at"] is None) for e in journal.snapshot()])
+        if request.step_number == 2:                                              # the first was turned down, the run goes on
+            meanwhile["b"] = planned(store, journal, one_write("c")).run(request_id="req-1")
+            meanwhile["nothing"] = App(DONE, store=store, journal=journal).run(request_id="req-1")
+        return request.step_number == 2
+
+    planned(store, journal, TWO_WRITES, approve).run(request_id="req-1")
+    assert seen == [[(S.REQUESTED, "pending_approval", True)],
+                    [(S.REQUESTED, "denied", True), (S.REQUESTED, "pending_approval", True)]]
+    assert [(e["current_state"], e["approval_state"], e["call_n"]) for e in journal.snapshot()
+            if e["target"] in ("note a", "note b")] == [                  # numbered after every call, the read-back included
+        (S.REFUSED, "denied", 3), (S.VERIFIED, "approved", 1)]
+    assert meanwhile["b"].completion == Completion.FAILED                         # "b" waits, "a" will never be sent
+    assert meanwhile["nothing"].completion == Completion.UNKNOWN                  # "b" may still be sent
+
+
+@pytest.mark.parametrize("ending,recorded", [("denied", "denied"), ("stale", "stale"), ("no_approver", "no_approver"),
+                                             ("cancelled", "approved"), ("out_of_time", "approved")])
+def test_a_reserved_request_id_is_not_released_by_how_the_first_run_ended(tmp_path, ending, recorded):
+    file, store, approver = tmp_path / "journal.json", Store(), ScriptedApprover(True)
+    with FileJournal(file) as journal:
+        app, cancel, now = planned(store, journal, one_write(), ScriptedApprover(False)), None, [0.0]
+
+        def later(*_):                                                            # yes, but too late
+            now[0] = 10_000.0
+            return True
+
+        if ending == "no_approver":
+            app.agent.approver = None
+        elif ending == "stale":
+            app.agent.approver = lambda *_: replace_put(app, store) or True
+        elif ending == "cancelled":
+            app.agent.approver, cancel = later, lambda: bool(now[0])
+        elif ending == "out_of_time":
+            app.agent.approver, app.agent.clock = later, lambda: now[0]
+        app.run(request_id="req-1", cancel=cancel)
+        (reserved,) = journal.snapshot()
+        assert reserved["approval_state"] == recorded
+        with pytest.raises(JournalError):                                         # a person's finding releases nothing
+            journal.reconcile(reserved["action_id"], S.FAILED, by="someone")
+    with FileJournal(file) as journal:                                            # nor does a new process
+        again = planned(store, journal, one_write("b"), approver).run(request_id="req-1")
+    assert approver.seen == [] and store.puts == [] and rows(again) == [("note b", S.REFUSED, "request_conflict")]
+    assert again.completion == Completion.FAILED and not again.ok
+
+
+def test_a_write_that_can_not_be_reserved_is_put_to_nobody_and_not_sent():
+    class Full(MemoryJournal):
+        def reserve(self, **what):
+            raise OSError("disk")
+
+    store, approver = Store(), ScriptedApprover(True)
+    result = planned(store, Full(), one_write(), approver).run(request_id="req-1")
+    assert approver.seen == [] and store.puts == [] and result.completion == Completion.FAILED and not result.ok
+
+
+@pytest.mark.parametrize("missing", ["reserve", "answered"])
+def test_a_journal_that_can_not_reserve_is_refused(missing):
+    journal = MemoryJournal()
+    setattr(journal, missing, None)
+    with pytest.raises(ValueError):
+        VerificationPolicy(journal=journal)
+
+
+def test_a_write_approved_and_then_not_run_still_says_it_was_approved():
+    store, journal = Store(), MemoryJournal()
+    twice = plan(step_fixed("s1", "put", key="a", text="hello"), step_fixed("s2", "put", key="a", text="hello"))
+    result = App(twice, DONE, planned=True, gate=True, store=store, journal=journal,
+                 limits=Limits(max_steps=30, max_repeat=1)).run(request_id="req-1")        # the second is one call too many
+    assert result.stop == Stop.LOOP and len(store.puts) == 1
+    assert [(e["current_state"], e["approval_state"]) for e in journal.snapshot()] == [
+        (S.VERIFIED, "approved"), (S.REFUSED, "approved")]
+
+
+@pytest.mark.parametrize("request_id", ["req-1", ""])
+def test_a_no_before_a_yes_for_the_same_write_is_still_reported(request_id):
+    twice = plan(step_fixed("s1", "put", key="a", text="hello"), step_fixed("s2", "put", key="a", text="hello"))
+    result = App(twice, DONE, planned=True, gate=True, approver=lambda principal, asked: asked.step_number == 2,
+                 store=Store(), journal=MemoryJournal()).run(request_id=request_id)
+    assert shown(result) == [S.REFUSED, S.VERIFIED] and result.completion == Completion.FAILED and not result.ok
+
+
+def test_a_changed_intent_after_the_yes_and_before_the_send_is_unknown():
+    other, seen = ScriptedApprover(True), {}
+
+    class Window(MemoryJournal):
+        def answered(self, action_id, approval_state):
+            record = super().answered(action_id, approval_state)
+            if not seen:
+                seen["b"] = None
+                seen["b"] = planned(store, self, one_write("b"), other).run(request_id="req-1")
+                seen["sent"] = list(store.puts)
+            return record
+
+    store, journal = Store(), Window()
+    first = planned(store, journal, one_write()).run(request_id="req-1")
+    b = seen["b"]
+    assert other.seen == [] and seen["sent"] == [] and rows(b) == [("note b", S.REFUSED, "request_conflict")]
+    assert shown(b) == [S.RECONCILIATION_REQUIRED, S.REFUSED] and b.completion == Completion.UNKNOWN and not b.ok
+    assert first.completion == Completion.COMPLETED and store.puts == [("a", "hello")]
+
+
+def test_concurrent_runs_of_one_request_id_send_at_most_one_intent():
+    for _ in range(20):
+        store, journal, out, start = Store(), MemoryJournal(), [], threading.Barrier(6)
+
+        def go(key):
+            asked = []
+            app = planned(store, journal, one_write(key), lambda *_: asked.append(True) or True)
+            start.wait()
+            out.append((key, asked, app.run(request_id="req-1")))
+
+        threads = [threading.Thread(target=go, args=(key,)) for key in "aabbcc"]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        winner = journal.snapshot()[0]["target"]                    # who is written down first holds the id
+        assert len(out) == 6 and len(store.puts) == 1 and winner == f"note {store.puts[0][0]}"
+        for key, asked, result in out:
+            if f"note {key}" != winner:
+                assert not asked and not result.ok and result.completion in (Completion.FAILED, Completion.UNKNOWN)
+
+
+def _run_and_be_killed(path, marks, where):
+    """In its own process: a planned run that is killed at `where`, with nothing closed or cleaned up."""
+    def die(at):
+        if at == where:
+            os._exit(9)
+
+    class Killed(FileJournal):
+        @staticmethod
+        def _replace(source, target):
+            reserving = b'"pending_approval"' in Path(source).read_bytes()
+            if reserving:
+                die("while-reserving")
+            FileJournal._replace(source, target)
+            if reserving:
+                die("reserved")
+
+        def answered(self, action_id, approval_state):
+            record = super().answered(action_id, approval_state)
+            die("approved")
+            return record
+
+    class Sending(Store):
+        def put(self, key, text):
+            die("sending")
+            return super().put(key, text)
+
+    def approve(*_):
+        Path(marks).write_text("asked")
+        die("asking")
+        return True
+
+    with Killed(path) as journal:
+        planned(Sending(), journal, one_write(), approve).run(request_id="req-1")
+
+
+@pytest.mark.parametrize("where,saved,asked,sent,expected", [
+    # killed before the reservation was on disk: the first run asked nobody and sent nothing, so nothing holds the id
+    ("while-reserving", [], 1, 1, Completion.COMPLETED),
+    ("reserved", [(S.REQUESTED, "pending_approval")], 0, 0, Completion.FAILED),
+    ("asking", [(S.REQUESTED, "pending_approval")], 0, 0, Completion.FAILED),
+    ("approved", [(S.REQUESTED, "approved")], 0, 0, Completion.FAILED),
+    ("sending", [(S.UNKNOWN_WRITE, "approved")], 0, 0, Completion.UNKNOWN),
+])
+def test_a_changed_intent_after_the_first_process_was_killed(tmp_path, where, saved, asked, sent, expected):
+    file, marks = tmp_path / "journal.json", tmp_path / "asked"
+    code = "import sys; from test_intent_identity import _run_and_be_killed as run; run(*sys.argv[1:])"
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(Path(__file__).parent), *(p for p in sys.path if p)]))
+    done = subprocess.run([sys.executable, "-B", "-c", code, str(file), str(marks), where], env=env, capture_output=True,
+                          timeout=60)
+    assert done.returncode == 9, done.stderr.decode(errors="replace")[-2000:]
+    assert marks.exists() == (where not in ("while-reserving", "reserved"))
+    store, approver = Store(), ScriptedApprover(True)
+    with FileJournal(file) as journal:
+        assert [(e["current_state"], e["approval_state"]) for e in journal.snapshot()] == saved
+        result = planned(store, journal, one_write("b"), approver).run(request_id="req-1")
+    assert (len(approver.seen), len(store.puts), result.completion) == (asked, sent, expected)

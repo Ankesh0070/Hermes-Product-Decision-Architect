@@ -49,8 +49,8 @@ from .contracts import (CUT_MARK, Freshness, ProbeOutcome, ReplyClass, RunView, 
                         resources_of, verdict_of)
 from .effects import Completion, WriteState
 from .execution import CallRecord, CallState, ExecutionPolicy, classify
-from .journal import (DuplicateIntent, JournalError, RequestConflict, RequestSpent, acting, bound_elsewhere, digest,
-                      intent_key)
+from .journal import (DuplicateIntent, JournalError, ReleaseRefused, RequestConflict, RequestSpent, acting, bound_elsewhere,
+                      digest, intent_key)
 from .plan import intent_arguments, target_arguments, tool_roots
 from .types import Limits, Message, RunResult, Stop, ToolCall, TraceStep, Turn
 from .verify import (ActionsState, Advice, CallNote, ClaimsState, Escalation, Rejection, Verdict, VerificationPolicy, check_run,
@@ -119,7 +119,7 @@ class _State:
     __slots__ = ("start", "steps", "calls", "chars", "denials", "seen", "trace", "records", "unknown", "signatures", "notes",
                  "freshness", "unresolved", "unresolved_all", "held", "probes", "given", "task", "review", "unfinished",
                  "principal", "rejections", "corrections", "run_id", "principal_key", "approvals", "journaled", "unrecorded",
-                 "reason", "shown", "run_recorded", "signals", "missing", "request_key", "reused", "caller")
+                 "reason", "shown", "run_recorded", "signals", "missing", "request_key", "reused", "caller", "ahead")
 
     def __init__(self, start: float):
         self.start, self.steps, self.calls, self.chars, self.denials = start, 0, 0, 0, 0
@@ -147,6 +147,7 @@ class _State:
         self.caller = ""                            # the id and tenant, which the journal's keys are made from
         self.approvals: dict = {}                   # plan step number -> what came of asking
         self.journaled: set = set()                 # plan step numbers that have an entry
+        self.ahead: dict = {}                       # plan step number -> entry written before its approver was asked
         self.unrecorded = False                     # a write could not be written down, so it was not sent
         self.reason = ""                            # why the runner turned the last call down
         self.shown: tuple = ()                      # call numbers of the reads the answer is to quote
@@ -248,8 +249,7 @@ class Agent:
         of_request = request_key(principal, request_id, self._journal)
         cid = correlation_id or secrets.token_hex(8)
         pid = None if principal is None else str(getattr(principal, "id", principal))[:64]
-        st = self._begin(principal, cid, pid)
-        st.request_key = of_request
+        st = self._begin(principal, cid, pid, of_request)
         safe, why = self._prepare_task(task, cid, pid)
         if safe is None:
             return self._verified(st, self._finish(st, Stop.REFUSED, why, cid, pid), cid, pid)
@@ -283,9 +283,10 @@ class Agent:
                     return self._verified(st, self._finish(st, stop[0], stop[1], cid, pid), cid, pid)
                 transcript.append(message)
 
-    def _begin(self, principal: Any, cid: str, pid: Optional[str]) -> _State:
+    def _begin(self, principal: Any, cid: str, pid: Optional[str], of_request: str = "") -> _State:
         """The state of a new run, and with a journal the record of the run."""
         st = _State(self.clock())
+        st.request_key = of_request
         st.principal = principal
         st.principal_key = "" if principal is None else str(getattr(principal, "id", principal))
         st.caller = caller_key(principal)
@@ -293,7 +294,8 @@ class Agent:
             st.run_id = self._run_id or st.run_id
             try:
                 self._journal.open_run(st.run_id, kind=self._run_kind, parent_run_id=self._parent_run,
-                                       principal_id=st.principal_key[:64])
+                                       principal_id=st.principal_key[:64],
+                                       **({"request_key": of_request} if of_request else {}))
                 st.run_recorded = True
             except Exception:                                    # noqa: BLE001 - reads go on; no write will be sent
                 self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
@@ -644,8 +646,10 @@ class Agent:
         return (self._journal is not None and name in self.runner.registry.names and name not in self._delegating
                 and not self._read_only(self.runner.registry.get(name)))
 
-    def _request_write(self, st: _State, name: str, arguments: dict, step: int, cid: str, pid: Optional[str]):
-        """The new journal entry, or None when it could not be written: then nothing may be sent."""
+    def _request_write(self, st: _State, name: str, arguments: dict, step: int, cid: str, pid: Optional[str],
+                       reserve: bool = False):
+        """The new journal entry, or None when it could not be written: then nothing may be sent. `reserve`: a person is
+        about to be asked about it."""
         contract = self._contracts.get(name)
         write = None if contract is None else contract.write
         if not st.run_recorded:
@@ -658,7 +662,8 @@ class Agent:
             target = self._what(name, signature)
             if len(target) > MAX_TARGET_CHARS or _SENTENCE.search(target):      # it must not read as a second sentence
                 target = name
-            action = self._journal.request(
+            write_down = self._journal.reserve if reserve else self._journal.request
+            action = write_down(
                 intent_key=key, run_id=st.run_id, principal_id=st.principal_key[:64], tool_name=name,
                 operation=operation, target=target, call_n=st.calls + 1, request_key=st.request_key)
         except Exception:                                        # noqa: BLE001 - what is not on record is not sent
@@ -895,6 +900,60 @@ class Agent:
             seen.add(n)
             out.append((record.tool, note.text))
         return tuple(out)
+
+    # ------------------------------------------------------------------------------------------------ releasing a request id
+    # For the application only: no tool and no model reply reaches these, and nothing is released that is not asked for here.
+    # `actor` is who asks, `principal` whose request it is. A refusal is ReleaseRefused with one fixed word; a journal that can
+    # not write raises its own error, and nothing is released.
+    def reservation(self, actor: Any, principal: Any, request_id: str):
+        """What the request id holds, and whether it may be released (journal.Reservation)."""
+        return self._for_release(actor, principal, request_id, lambda key: self._journal.reservation(key))
+
+    def release_request(self, actor: Any, principal: Any, request_id: str, *, generation: int, reason: str):
+        """Free the id for another intent. A run that is going is cancelled by the application first: nothing is released while
+        a run of the request is open. `generation` comes from `reservation`, and `reason` is one of RELEASE_REASONS."""
+        return self._for_release(actor, principal, request_id, lambda key: self._journal.release(
+            key, request_id=request_id, generation=generation, reason=reason, by=str(getattr(actor, "id", actor))))
+
+    def confirm_not_sent(self, actor: Any, principal: Any, request_id: str, action_id: str):
+        """An operator has looked at what a run left behind, after a crash, and the write was not sent. It releases nothing."""
+        return self._for_release(actor, principal, request_id, lambda key: self._journal.confirm_not_sent(
+            action_id, request_key=key, by=str(getattr(actor, "id", actor))), operator_only=True)
+
+    def _for_release(self, actor: Any, principal: Any, request_id: str, ask: Callable, operator_only: bool = False):
+        """`ask` the journal, once the actor may and the id can be used."""
+        cid = events.new_correlation_id()
+        if not self._may_release(actor, principal, operator_only):
+            who = None if actor is None else str(getattr(actor, "id", actor))[:64]
+            self._event(events.AUTHZ_DENIED, cid, who, reason="release_request")
+            raise ReleaseRefused("not_authorized")
+        try:
+            key = request_key(principal, request_id, self._journal)
+        except ValueError:
+            key = ""
+        if not key:
+            raise ReleaseRefused("bad_request")
+        return ask(key)
+
+    def _may_release(self, actor: Any, principal: Any, operator_only: bool) -> bool:
+        """The caller's own request with `release_permission`; anybody's in the actor's own tenant with `operator_permission`.
+        With neither named by the application, nobody."""
+        policy = self.verification
+        if policy is None or actor is None or principal is None:
+            return False
+
+        def holds(permission: str) -> bool:
+            try:
+                return bool(permission) and bool(self.runner.authorize(actor, permission))
+            except Exception:                                    # noqa: BLE001 - an authorisation that fails is a refusal
+                return False
+
+        def tenant(someone: Any) -> list:                       # as caller_key reads it: none is not the word "None"
+            return [None if getattr(someone, name, None) is None else str(getattr(someone, name)) for name in TENANT_FIELDS]
+
+        if not operator_only and caller_key(actor) == caller_key(principal) and holds(policy.release_permission):
+            return True
+        return tenant(actor) == tenant(principal) and holds(policy.operator_permission)
 
     # ------------------------------------------------------------------------------------------------ pieces
     def _prepare_task(self, task: Any, cid: str, pid: Optional[str]) -> tuple:

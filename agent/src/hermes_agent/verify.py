@@ -129,6 +129,10 @@ class VerificationPolicy:
     # composed from the journal, none of it from the model's words
     journal: Any = field(default=None, hash=False, compare=False)
     language: str = "en"                                  # the composed answer's: "en" | "hinglish" | "hi"
+    # releasing a request id (Agent.release_request). Both are off until the application names a permission: the first lets a
+    # caller release their own request, the second lets an operator record a finding and release one in their tenant
+    release_permission: str = ""
+    operator_permission: str = ""
 
     def __post_init__(self):
         if self.mode not in ("report", "enforce"):
@@ -163,8 +167,14 @@ class VerificationPolicy:
         if self.journal is not None and not all(
                 callable(getattr(self.journal, name, None))
                 for name in ("open_run", "close_run", "request", "dispatch", "settle", "claim", "open_actions", "entries",
-                             "request_entries", "carried")):
+                             "request_entries", "carried", "reserve", "answered")):
             raise ValueError("journal is an ActionJournal or None")
+        permissions = (self.release_permission, self.operator_permission)
+        if not all(isinstance(name, str) for name in permissions):
+            raise ValueError("release_permission and operator_permission are strings")
+        if any(permissions) and not all(callable(getattr(self.journal, name, None))
+                                        for name in ("reservation", "release", "releases", "confirm_not_sent")):
+            raise ValueError("releasing a request id needs an ActionJournal that can")
         if self.language not in LANGUAGES:
             raise ValueError(f"language is one of {', '.join(LANGUAGES)}")
 

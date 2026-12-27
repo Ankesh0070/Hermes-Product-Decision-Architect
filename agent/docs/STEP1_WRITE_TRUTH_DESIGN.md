@@ -41,7 +41,7 @@ deliver a false claim.
 
 One JSON file holds the whole journal, with a checksum. Every change is written to a temporary file in the same folder, flushed,
 fsynced and renamed over the old one **before the change counts**; a change that can not be stored does not happen, so the write is
-not sent. One process holds a journal at a time, by an operating system lock that ends with the process. It is in its own package
+not sent. The file is version 1, and version 2 from the first release on (below). One process holds a journal at a time, by an operating system lock that ends with the process. It is in its own package
 because the kernel may not touch files.
 
 **A damaged file** (cut, edited, not a journal, an entry `verified` with nothing that verifies it) raises `JournalCorrupt`, is
@@ -92,12 +92,98 @@ the caller.
 | `verified` | Not sent. Read back first: found, `already_done` (the run can be `completed`); not found, `not_repeated` (`failed`). Where the tool has no read-back, a person's finding is reused |
 | `unknown_write`, `acknowledged_unverified`, `partially_completed`, `reconciliation_required`, `dispatched` (a crash after the send) | Not sent, and the retry settles nothing: `reconciliation_required`. A person settles it (`reconcile`) |
 | `failed` | Not sent: `not_repeated`. To try again, use a new request id |
-| Never sent (refused, cancelled) | Sent |
-| Anything, but the retry asks for another tool, action, target or arguments | `request_conflict`: not sent. A request id is what the **first run that asked for a write** under it asked for, so one run may ask for several writes, and a later run can not add to them |
+| Never sent (refused, cancelled), and one of the first run's writes | Sent |
+| Anything, but the retry asks for another tool, action, target or arguments | `request_conflict`: no person is asked, nothing is sent, and the run is `failed`; `unknown` beside a write that was sent and is not settled, which the answer then calls `reconciliation_required`. That is the reason on record whatever else would also have turned it down. A request id is what the **first run that asked for a write** under it asked for, so one run may ask for several writes, and a later run can not add to them |
 | Sent and not verified, and no entry of the retry speaks of it | The run takes it into its completion and its answer; it is not `completed` or `no_write` |
-| Never sent, one the first run asked for, and the retry does not ask for it | The run takes it in as not carried out (`failed`). While the run that asked for it is still going: `unknown` |
+| Never sent, and the retry does not ask for it: **any write under the id, whichever run asked**, a conflict included | The run takes it in as not carried out; it is not `completed` or `no_write`. While the run that asked for it is still going and may yet send it: `unknown`, except that a run refused as a conflict says nothing of a write another run is still awaiting approval for |
+
+**The first run answers for what it asked for itself.** A write that only another run asked for is not taken into its own
+completion: otherwise its result would depend on whether the other run came before or after it ended. Every run after that
+takes the write in.
+
+**`no_write`** is a run in which no write was asked for and none is left over from the request: nothing turned down, not
+carried out, unsettled or still being sent. It is not success by itself: `ok` also needs a run that finished.
 
 The idempotency key a handler is given (`current_action()`) is the same for every entry of one request and intent.
+
+**Reserved before a person is asked.** Under a request id, a planned write that needs approval is put on record before the
+approver is called (`journal.reserve`): state `requested`, `approval_state` `pending_approval`. From then on the id is held for
+it, however that run ends. The journal decides whether the id is free, under its lock, in the same step as the record.
+
+Below, A is the first run's write and B is another intent under the same request id.
+
+| A is | B: approver asked | B: sent | B's run |
+|---|---|---|---|
+| Killed while its reservation was being written: A was asked nothing and sent nothing | Yes | Yes, if approved | As the first run of the id |
+| Awaiting approval | No | No | `failed`, and its answer says nothing of A |
+| Approved and not yet sent, while its run is going | No | No | `unknown`: A is about to be sent |
+| Denied, stale, without an approver, cancelled, out of time, or cut off by a crash | No | No | `failed` |
+| `verified` or `failed` | No | No | `failed` |
+| Sent and not settled: `dispatched`, `unknown_write`, `acknowledged_unverified`, `partially_completed`, `reconciliation_required` | No | No | `unknown`. A is shown as `reconciliation_required`; its saved state is unchanged |
+
+**Nothing releases a reservation by itself**: not a denial, a cancel, a timeout, a restart, or `reconcile`, which is only for a
+write that was sent. The application releases one, as below.
+
+**Releasing a request id.** Only the application can, through the agent; no tool and no model reply reaches it. It is off until
+`VerificationPolicy` names a permission.
+
+    agent.reservation(actor, principal, request_id)                       generation, entries, releasable, why
+    agent.release_request(actor, principal, request_id, generation=, reason=)
+    agent.confirm_not_sent(actor, principal, request_id, action_id)       after a crash
+
+The order is: the application cancels or stops the run, the run ends and is closed, then the id is released. A release cancels
+nothing, and is refused while any run of the request is open, an orchestrated one until its whole tree is closed.
+
+| Refused with | When | The way on |
+|---|---|---|
+| `dispatched` | a write under the id was ever marked as sent: in flight, unknown, partial, `verified`, `failed`, reconciled to `failed`, or turned down by the runner after the mark | a new request id |
+| `effect_may_exist` | never sent, and it may be there all the same: `reconciliation_required`, `in_place`, `already_done`, `not_repeated`, `unknown_outcome` | a new request id |
+| `run_still_running` | a run of the request is open | stop it and let it end |
+| `reconciliation_required_first` | a run was cut off by a crash, or left a write `requested` | an operator looks, then `confirm_not_sent` |
+| `nothing_held` | nothing holds the id | none needed |
+| `unknown_generation` | the number is ahead of the releases on record | look again |
+| `bad_request` | no usable id, reason or number | correct the call |
+| `not_authorized` | the actor may not | |
+
+One write under the id that is refused refuses the whole release. `release_permission` lets a caller release their own request.
+`operator_permission` lets an operator record a finding, and release a request of anyone in the operator's own tenant.
+`confirm_not_sent` records that a person says a write was not sent, turns a `requested` one into `cancelled`, and releases
+nothing.
+
+**What a release does.** In one write it adds a `ReleaseRecord`: `reservation_released`, the request id and key, the
+generation, the old intent hashes, each entry's action id, state and approval state, the reason, who and when. No entry and no
+run is changed. The named entries no longer hold the id: the conflict check and later runs' completion pass over them. Records
+are only added; no call changes or removes one. The reason is one of `user_cancelled`, `approval_denied`, `approval_expired`,
+`not_sent_confirmed`; it is the caller's account, and the states in the record are the journal's.
+
+**Asked twice, and races.** `generation` is how often the id had been released when the caller looked. Asked again with the
+same number, the first record is given back and whatever was reserved since is left alone. Reserving, dispatching and releasing
+take the journal's one lock. A dispatch can only come from an open run, so a release never overlaps one: the dispatch is first
+and the release is refused, or the run has ended and there is none to come.
+
+**Limits of a release.**
+
+- A run that waits for its approver is open until the approver returns: cancelling it takes effect then, not before.
+- A run ended by an exception the loop does not catch is never closed. Release is refused until a restart, and then needs a
+  finding.
+- Afterwards a released write is on record only: a run that writes nothing under the id can be `no_write`.
+- There is no approval expiry. `approval_expired` is the caller's word for a run that ran out of time or was given up.
+- "Never changed" is what the journal's calls guarantee. Whoever can write the file can rewrite it: the checksum is no
+  signature.
+- `on_write` is told of entries, not of releases.
+- **A file with a release is version 2, and a build without releases does not open it.** Going back to one after the first
+  release takes a person deciding what to do with the file.
+
+The path of a planned write:
+
+    PlannedAgent._run_fixed
+      checks, bound paths
+      _reserve -> journal.reserve          pending_approval, or not_asked when the id is held
+        held:      the approver is not called
+        not held:  _approved -> journal.answered     approved | denied | stale | no_approver
+      _call_tool -> _before_write -> journal.dispatch (the id is checked again) -> the handler
+    end of run
+      _journal_unsent (settles what was reserved and not sent) -> journal.carried -> journal.close_run
 
 **What this does not do.**
 
@@ -107,15 +193,28 @@ The idempotency key a handler is given (`current_action()`) is the same for ever
 - The handler's own result is not kept. A retry is told only that the write is already done, so a later step that needed
   something the handler returned (a new id) does not get it.
 - A retry whose model words the arguments differently is stopped as a conflict, not recognised as the same write.
+- **A conflict stays with the id until a release, and for good once anything under the id was sent.** Until then every later
+  run under it is `failed` or worse, one that asks only for what is already done included. A new id is the way on, and it has
+  to carry only what is still to be done: it knows nothing of what the old one sent.
 - A malformed attempt counts as one of the request's writes, and holds the id. If the model sent arguments that did not fit and
-  then corrected them, the first run is `failed` and so is every retry under that id, although the corrected write is done.
+  then corrected them, that run is `failed` and so is every later one under that id, although the corrected write is done. The
+  runner turns such a call down after the journal has marked it dispatched, so no release frees the id.
+- The journal knows only what a run asked for. A first run that stopped before asking for a write, or that only read, left no
+  trace and holds nothing: a retry that does not ask for a write can be `completed` or `no_write`, and one that asks for a write
+  is treated as the first to ask, so it is sent.
 - Only `tenant_id` and `org_id` are read as a tenant. Under any other name, two tenants with one user id are one caller.
 - Only the roots of `path` arguments are known. A tool that picks its workspace in its own code, or through a `str` argument,
   has to name it in `resources`. A root reached through a link is the directory it resolves to, so moving the link is another
   root, and an open write under the old one does not stop it.
 - A default is seen when it is a `str`, `int`, `float` or `bool` in the handler's signature. One set inside the body is not.
-- A retry made before the first run has put any write on record (a plan still waiting for approval) finds nothing, and says
-  `no_write`.
+- The reservation is made when a run reaches its write, not when it starts. A run that is still planning, or at an earlier step,
+  has nothing on record: a retry that asks for another write then is the first to ask, and is sent. The earlier run's write is
+  then the conflict.
+- A reservation lasts as long as the journal does: `MemoryJournal` loses it with the process. `FileJournal` stores it before the
+  approver is called. If it can not be written, nobody is asked and nothing is sent; a journal that can not be written at
+  all remembers nothing of it either. A process killed while the reservation is being written leaves none, and the next run
+  under the id is the first to ask.
+- A person who turned a write down and then wants a different one needs the application to release the id, or a new one.
 - It holds for one journal. Another journal, a lost file or a second host knows nothing of it. A journal file written before
   `request_key` existed is refused.
 - A run without the id still reads back an open write and, where `absence_is_final` shows it did not happen, sends it.
