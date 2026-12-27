@@ -7,6 +7,9 @@ application call it. A change that can not be written does not happen: a journal
 Two levels, kept apart. An `ActionRecord` is one write and has a `WriteState`. A `RunRecord` is one run, or an orchestrated run
 with its tasks under it; its `completion` is worked out here from the actions and is never given by a caller.
 
+A request key is two hashes, `<request id>.<tenant>`: the id is held by the tenant that first wrote under it, and no other
+tenant writes under that id until it is released.
+
 A `ReleaseRecord` is one release of a request id. It is only ever added: the entries it names stay as they are and stop holding
 the id. Nothing releases by itself.
 
@@ -41,6 +44,10 @@ class DuplicateIntent(JournalError):
 
 class RequestConflict(JournalError):
     """The request id is in use for something else: its first run did not ask for this intent."""
+
+
+class TenantConflict(JournalError):
+    """The request id is held by another tenant. Nothing was written down."""
 
 
 class RequestSpent(JournalError):
@@ -84,7 +91,9 @@ class ActionRecord:
     run_id: str = ""
     principal_id: str = ""
     call_n: int = 0
-    request_key: str = ""                  # hash of the caller and the application's request id; "" when it gave none
+    request_key: str = ""                  # "<request id hash>.<tenant hash>"; "" when the application gave no id
+    payload_key: str = ""                  # hash of what is written, whoever asks: what one request's runs are compared by
+    owner_key: str = ""                    # hash of the whole id of who asked (`principal_id` is cut at 64 characters)
 
 
 def _sent(record: ActionRecord) -> bool:
@@ -118,12 +127,22 @@ def _found_not_sent(record: ActionRecord) -> bool:
     return any(pair[0] == "person" for pair in record.evidence)
 
 
-def bound_elsewhere(rows: tuple, intent: str, run_id: str) -> bool:
+def owner_hash(principal: str) -> str:
+    """Who asked, told from the whole of their id."""
+    return _hashed("owner/1", principal)
+
+
+def same_request_id(one: str, other: str) -> bool:
+    """Are two request keys of the same request id, whoever's?"""
+    return bool(one) and bool(other) and one.partition(".")[0] == other.partition(".")[0]
+
+
+def bound_elsewhere(rows: tuple, payload: str, run_id: str) -> bool:
     """`rows` are one request's entries, oldest first. Its first run says what the request is: a later run that asks for
     something else is using the id for another thing."""
     if not rows or rows[0].run_id == run_id:
         return False
-    return not any(r.run_id == rows[0].run_id and r.intent_key == intent for r in rows)
+    return not any(r.run_id == rows[0].run_id and r.payload_key == payload for r in rows)
 
 
 @dataclass(frozen=True)
@@ -167,16 +186,18 @@ class Reservation:
 
 class ActionJournal(Protocol):
     def open_run(self, run_id: str, *, kind: str = "run", parent_run_id: str = "", principal_id: str = "",
-                 request_key: str = "") -> RunRecord: ...
+                 request_key: str = "", owner_key: str = "") -> RunRecord: ...
 
     def close_run(self, run_id: str, *, stop: str, steps_ok: bool = True, unrecorded: bool = False,
                   request_key: str = "") -> RunRecord: ...
 
     def request(self, *, intent_key: str, run_id: str, principal_id: str, tool_name: str, operation: str, target: str,
-                call_n: int = 0, request_key: str = "") -> ActionRecord: ...
+                call_n: int = 0, request_key: str = "", payload_key: str = "", owner_key: str = "") -> ActionRecord: ...
 
     def reserve(self, *, intent_key: str, run_id: str, principal_id: str, tool_name: str, operation: str, target: str,
-                call_n: int = 0, request_key: str = "") -> ActionRecord: ...
+                call_n: int = 0, request_key: str = "", payload_key: str = "", owner_key: str = "") -> ActionRecord: ...
+
+    def held_by_another_tenant(self, request_key: str) -> bool: ...
 
     def answered(self, action_id: str, approval_state: str) -> ActionRecord: ...
 
@@ -198,7 +219,8 @@ class ActionJournal(Protocol):
     # these four are asked of a journal only where a VerificationPolicy names a permission to release
     def reservation(self, request_key: str) -> Reservation: ...
 
-    def release(self, request_key: str, *, request_id: str, generation: int, reason: str, by: str) -> ReleaseRecord: ...
+    def release(self, request_key: str, *, request_id: str, generation: int, reason: str, by: str,
+                holder: str = "") -> ReleaseRecord: ...
 
     def releases(self, request_key: str = "") -> tuple: ...
 
@@ -301,6 +323,7 @@ class MemoryJournal:
         self._releases: tuple = ()
         self._released: frozenset = frozenset()       # action ids that no longer hold their request id
         self._for: dict = {}                          # run_id -> request key, of the runs open in this process
+        self._owners: dict = {}                       # run_id -> owner_key, of the runs of a request made in this process
         self._on_write, self._now = on_write, now
         self._lock = threading.RLock()
         # the order of things in this process: when each run started (a task counts from its parent) and each entry was asked
@@ -341,7 +364,7 @@ class MemoryJournal:
         return run
 
     def open_run(self, run_id: str, *, kind: str = "run", parent_run_id: str = "", principal_id: str = "",
-                 request_key: str = "") -> RunRecord:
+                 request_key: str = "", owner_key: str = "") -> RunRecord:
         """`request_key`: the request this run is of. While it is open, that request is not released."""
         with self._lock:
             if not run_id or run_id in self._runs:
@@ -353,6 +376,8 @@ class MemoryJournal:
             self._started[run_id] = self._started.get(parent_run_id, mark)
             if request_key:
                 self._for[run_id] = request_key
+            if owner_key:
+                self._owners[run_id] = owner_key
             return run
 
     def close_run(self, run_id: str, *, stop: str, steps_ok: bool = True, unrecorded: bool = False,
@@ -376,24 +401,31 @@ class MemoryJournal:
             return ended
 
     def request(self, *, intent_key: str, run_id: str, principal_id: str, tool_name: str, operation: str, target: str,
-                call_n: int = 0, request_key: str = "", approval_state: str = "not_required") -> ActionRecord:
-        with self._lock:
+                call_n: int = 0, request_key: str = "", approval_state: str = "not_required",
+                payload_key: str = "", owner_key: str = "") -> ActionRecord:
+        with self._lock:                                 # looked and written under one lock: the first tenant holds the id
+            if self._of_another_tenant(request_key):
+                raise TenantConflict("this request id is held by another tenant")
             action_id = secrets.token_hex(16)
             earlier = sum(1 for r in self._rows.values() if r.intent_key == intent_key)
             self._asked[action_id] = next(self._order)
             idempotency = _hashed("idem/1", request_key, intent_key) if request_key else action_id
             return self._put(ActionRecord(action_id, intent_key, idempotency, tool_name, operation, target, self._now(),
                                           retry_count=earlier, run_id=run_id, principal_id=principal_id, call_n=call_n,
-                                          request_key=request_key, approval_state=approval_state))
+                                          request_key=request_key, approval_state=approval_state,
+                                          payload_key=payload_key or intent_key,
+                                          owner_key=owner_key or owner_hash(principal_id)))
 
     def reserve(self, *, intent_key: str, run_id: str, principal_id: str, tool_name: str, operation: str, target: str,
-                call_n: int = 0, request_key: str = "") -> ActionRecord:
+                call_n: int = 0, request_key: str = "", payload_key: str = "", owner_key: str = "") -> ActionRecord:
         """The entry written before a person is asked: from here on the request id is held for it, however its run ends.
         `pending_approval`, or `not_asked` when the id is already held for something else. Decided and written under one lock."""
         with self._lock:
-            held = bound_elsewhere(self.request_entries(request_key), intent_key, run_id)
+            payload_key = payload_key or intent_key
+            held = bound_elsewhere(self.request_entries(request_key), payload_key, run_id)
             return self.request(intent_key=intent_key, run_id=run_id, principal_id=principal_id, tool_name=tool_name,
                                 operation=operation, target=target, call_n=call_n, request_key=request_key,
+                                payload_key=payload_key, owner_key=owner_key,
                                 approval_state="not_asked" if held else "pending_approval")
 
     def answered(self, action_id: str, approval_state: str) -> ActionRecord:
@@ -414,11 +446,12 @@ class MemoryJournal:
                 raise JournalError("only a requested action is sent")
             key = record.request_key
             asked = self.request_entries(key)
-            if bound_elsewhere(asked, record.intent_key, record.run_id):
+            if bound_elsewhere(asked, record.payload_key, record.run_id):
                 raise RequestConflict("this request id was used for something else")
-            if any(other.action_id != action_id for other in self.open_actions(record.intent_key)):
+            before = [r for r in asked if r.payload_key == record.payload_key and r.action_id != action_id and _sent(r)]
+            if any(other.action_id != action_id for other in self.open_actions(record.intent_key)) or any(
+                    r.current_state in OPEN for r in before):          # another user's send of it, open under another key
                 raise JournalError("the same intent is open")
-            before = [r for r in asked if r.intent_key == record.intent_key and r.action_id != action_id and _sent(r)]
             if any(r.current_state == WriteState.VERIFIED for r in before):
                 raise DuplicateIntent("this request already carried this intent out")
             if before:
@@ -440,7 +473,7 @@ class MemoryJournal:
                                                             tuple(record.evidence) + tuple(evidence)):
                 raise JournalError("nothing is verified without a read-back or a person's finding")
             if state in (WriteState.REFUSED, WriteState.CANCELLED) and record.dispatched_at is None and bound_elsewhere(
-                    self.request_entries(record.request_key), record.intent_key, record.run_id):
+                    self.request_entries(record.request_key), record.payload_key, record.run_id):
                 error_class = "request_conflict"    # whatever else turned it down, the id was used for something else
             if call_n and record.dispatched_at is None:     # on record before it was asked about: numbered by when given up
                 self._put(dataclasses.replace(record, call_n=call_n))
@@ -499,6 +532,16 @@ class MemoryJournal:
             return tuple(r for r in self._rows.values()
                          if request_key and r.request_key == request_key and r.action_id not in self._released)
 
+    def _of_another_tenant(self, request_key: str) -> bool:
+        with self._lock:
+            return any(r.request_key != request_key and same_request_id(r.request_key, request_key)
+                       and r.action_id not in self._released for r in self._rows.values())
+
+    def held_by_another_tenant(self, request_key: str) -> bool:
+        """Is this request id held, by an entry not released, under another tenant's key? Asked before a run begins; `request`
+        looks again for itself, under the lock it writes under."""
+        return self._of_another_tenant(request_key)
+
     # ------------------------------------------------------------------------------------------------ releasing a request id
     # For the application only, through Agent.release_request. Reserving, dispatching and releasing take the one lock, so each
     # sees the other whole or not at all.
@@ -539,8 +582,11 @@ class MemoryJournal:
         with self._lock:
             return tuple(r for r in self._releases if not request_key or r.request_key == request_key)
 
-    def release(self, request_key: str, *, request_id: str, generation: int, reason: str, by: str) -> ReleaseRecord:
-        """Free the id for another intent, when no run of the request is open and nothing of it can have had an effect.
+    def release(self, request_key: str, *, request_id: str, generation: int, reason: str, by: str,
+                holder: str = "") -> ReleaseRecord:
+        """`holder`: an `owner_hash`, for a caller who may release only what is theirs; "" for an operator.
+
+        Free the id for another intent, when no run of the request is open and nothing of it can have had an effect.
         `generation` is how often it had been released when the caller looked: asked again, the same release is given back and
         what was reserved since is left alone."""
         named = all(isinstance(value, str) and value.strip() for value in (request_key, request_id, by))
@@ -549,10 +595,14 @@ class MemoryJournal:
         with self._lock:
             done = self.releases(request_key)
             if generation < len(done):
+                if holder and self._rows[done[generation].entries[0][0]].owner_key != holder:
+                    raise ReleaseRefused("not_the_holder")
                 return done[generation]
             if generation > len(done):
                 raise ReleaseRefused("unknown_generation")
             entries, why = self._held(request_key)
+            if holder and entries and entries[0].owner_key != holder:        # the first entry says whose request it is
+                raise ReleaseRefused("not_the_holder")
             if why:
                 raise ReleaseRefused(why)
             record = ReleaseRecord(RELEASE_EVENT, request_key, request_id, generation,
@@ -599,27 +649,31 @@ class MemoryJournal:
             if not rows:
                 return ()
             first_run = rows[0].run_id == run_id
-            spoken = {r.intent_key for r in rows if r.run_id == run_id and _speaks_of_it(r)}
-            mine = {r.intent_key for r in rows if r.run_id == run_id}
-            sent = {r.intent_key for r in rows if _sent(r)}
-            done = {r.intent_key for r in rows if r.current_state == WriteState.VERIFIED}
+            spoken = {r.payload_key for r in rows if r.run_id == run_id and _speaks_of_it(r)}
+            mine = {r.payload_key for r in rows if r.run_id == run_id}
+            sent = {r.payload_key for r in rows if _sent(r)}
+            done = {r.payload_key for r in rows if r.current_state == WriteState.VERIFIED}
+            run = self._runs.get(run_id)
+            who = self._owners.get(run_id) or ("" if run is None else owner_hash(run.principal_id))
             refused = any(r.run_id == run_id and r.error_class == "request_conflict" for r in rows)
             left: dict = {}
             for r in rows:
-                if r.run_id == run_id or r.intent_key in done:
+                if r.run_id == run_id or r.payload_key in done:
                     continue
+                if r.owner_key != who and r.payload_key not in mine:
+                    continue                    # another user's write is shown only to a run that asked for that very write
                 if _sent(r):
-                    if r.intent_key not in spoken:
-                        left[r.intent_key] = r
-                elif not first_run and r.intent_key not in sent | mine:
+                    if r.payload_key not in spoken:
+                        left[r.payload_key] = r
+                elif not first_run and r.payload_key not in sent | mine:
                     run = self._runs.get(r.run_id)
                     going = r.current_state == WriteState.REQUESTED and run is not None and run.status == "running"
                     if going and refused and r.approval_state == "pending_approval":
                         continue
-                    if going and r.approval_state not in _TURNED_DOWN and not bound_elsewhere(rows, r.intent_key, r.run_id):
+                    if going and r.approval_state not in _TURNED_DOWN and not bound_elsewhere(rows, r.payload_key, r.run_id):
                         # its run is still going and may yet send it: this is a view, nothing on record changes
                         r = dataclasses.replace(r, current_state=WriteState.RECONCILIATION_REQUIRED)
-                    left[r.intent_key] = r
+                    left[r.payload_key] = r
             if refused or any(r.error_class == "request_conflict" for r in left.values()):
                 left = {key: dataclasses.replace(r, current_state=WriteState.RECONCILIATION_REQUIRED)
                         if _sent(r) and r.current_state in OPEN else r for key, r in left.items()}
@@ -654,4 +708,5 @@ class MemoryJournal:
 
 
 __all__ = ["ActionRecord", "RunRecord", "ActionJournal", "MemoryJournal", "JournalError", "DuplicateIntent", "current_action", "intent_key",
-           "digest", "ReleaseRecord", "Reservation", "ReleaseRefused", "RELEASE_REASONS"]
+           "digest", "TenantConflict", "same_request_id", "owner_hash",
+           "ReleaseRecord", "Reservation", "ReleaseRefused", "RELEASE_REASONS"]

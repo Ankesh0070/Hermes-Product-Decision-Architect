@@ -34,7 +34,7 @@ class Tree:
         self.sink = events.MemorySink()
         log = events.SecurityLog(self.sink)
         runner = ToolRunner(registry, authorize=lambda p, perm: perm in p.permissions, log=log)
-        policy = VerificationPolicy(mode=mode, require_claims=True, journal=self.journal, contracts={
+        policy = VerificationPolicy(mode=mode, require_claims=True, journal=self.journal, single_tenant="one", contracts={
             "put": ToolContract(probe=Probe("get", lambda a: {"key": a["key"]}, shows), describe=lambda a: "note " + a["key"],
                                 write=WritePolicy(classify, rejects_cleanly=True))})
         self.model = ScriptedModel([say(t) if isinstance(t, str) else t for t in turns])
@@ -173,7 +173,7 @@ def test_the_request_id_of_an_orchestrated_run_reaches_the_task_that_writes():
     first = of_request(Tree(*turns, store=store, journal=journal))
     root, = journal.child_runs(first.run_id)                 # the task run under the orchestration's record
     entry, = journal.tree_entries(first.run_id)
-    assert entry.run_id == root.run_id and entry.request_key == request_key(BOSS, "req-1", journal)
+    assert entry.run_id == root.run_id and entry.request_key == request_key(BOSS, "req-1", journal, "", "one")
     again = of_request(Tree(*turns, store=store, journal=journal))
     assert len(store.puts) == 1 and again.completion == Completion.COMPLETED and again.ok
     retried, = journal.tree_entries(again.run_id)

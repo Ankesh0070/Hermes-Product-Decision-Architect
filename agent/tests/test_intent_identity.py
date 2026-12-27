@@ -12,8 +12,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+import test_write_truth
 from helpers import WRITER, Principal
-from test_write_truth import DONE, App, Store, classify, plan, put
+from test_write_truth import DONE, Store, classify, plan, put
 
 from hermes_agent import (Agent, Completion, ExecutionPolicy, Limits, MemoryJournal, Stop, ToolContract, VerificationPolicy,
                           WritePolicy, WriteState, current_action)
@@ -36,13 +37,21 @@ def save_tool(root, handler=None, name="save"):
     return Tool(name, "write", params, save)
 
 
-def one_call(tool, arguments, journal, principal=WRITER, resources=None, **kwargs):
+class App(test_write_truth.App):
+    """These callers name no tenant: the application declares that it has one."""
+
+    def __init__(self, *turns, **settings):
+        super().__init__(*turns, **{"single_tenant": "one", **settings})
+
+
+def one_call(tool, arguments, journal, principal=WRITER, resources=None, tenancy=None, **kwargs):
     """A run of its own that asks for `tool` once."""
     registry = ToolRegistry()
     registry.register(tool)
     runner = ToolRunner(registry, authorize=lambda p, perm: perm in p.permissions)
     policy = VerificationPolicy(mode="enforce", require_claims=True, journal=journal,
-                                contracts={tool.name: ToolContract(resources=resources, write=WritePolicy(classify))})
+                                contracts={tool.name: ToolContract(resources=resources, write=WritePolicy(classify))},
+                                **(tenancy or {"single_tenant": "one"}))
     agent = Agent(ScriptedModel([use(call(tool.name, **arguments)), say(DONE)]), runner, verification=policy,
                   execution=ExecutionPolicy(read_only_tools=frozenset()))
     return agent.run(principal, "Do the task and report.", **kwargs)
@@ -330,12 +339,13 @@ def test_two_runs_that_overlap(inner, sends, reason):
     assert len(store.puts) == sends and [why for _state, why in states(result)] == [reason]
 
 
-def test_the_same_request_id_of_another_principal_is_another_request():
+def test_the_same_request_id_of_another_principal_of_the_tenant_is_the_same_request():
     store, journal = Store(), MemoryJournal()
     App(use(put()), DONE, store=store, journal=journal).run(request_id="req-1")
     app = App(use(put("a", "other")), DONE, store=store, journal=journal)
     result = app.agent.run(Principal("someone", WRITER.permissions), "Do the task and report.", request_id="req-1")
-    assert len(store.puts) == 2 and result.completion == Completion.COMPLETED
+    assert len(store.puts) == 1 and result.completion == Completion.FAILED
+    assert [e.error_class for e in result.verification.entries] == ["request_conflict"]
 
 
 # ------------------------------------------------------------------------------------------------ 5. no request id
@@ -467,14 +477,22 @@ def person_confirms(journal, result):
     journal.reconcile(result.verification.entries[0].action_id, S.VERIFIED, by="ops")
 
 
-@pytest.mark.parametrize("request_id", ["req-1", ""])
 @pytest.mark.parametrize("tenant_field", ["tenant_id", "org_id"])
-def test_the_same_user_id_in_another_tenant_is_another_caller(tmp_path, tenant_field, request_id):
+def test_the_same_user_id_in_another_tenant_is_another_caller(tmp_path, tenant_field):
     journal = MemoryJournal()
     saver = Saver(tmp_path, journal)
-    person_confirms(journal, saver.run({"path": "a.txt"}, member(tenant_field, "north"), request_id=request_id))
-    other = saver.run({"path": "a.txt"}, member(tenant_field, "south"), request_id=request_id)
+    person_confirms(journal, saver.run({"path": "a.txt"}, member(tenant_field, "north")))
+    other = saver.run({"path": "a.txt"}, member(tenant_field, "south"))
     assert len(saver.sent) == 2 and states(other) == [SENT]
+
+
+@pytest.mark.parametrize("tenant_field", ["tenant_id", "org_id"])
+def test_a_request_id_one_tenant_holds_is_turned_down_for_another(tmp_path, tenant_field):
+    journal, tenancy = MemoryJournal(), {"tenant_key": tenant_field}
+    saver = Saver(tmp_path, journal)
+    person_confirms(journal, saver.run({"path": "a.txt"}, member(tenant_field, "north"), request_id="req-1", tenancy=tenancy))
+    other = saver.run({"path": "a.txt"}, member(tenant_field, "south"), request_id="req-1", tenancy=tenancy)
+    assert len(saver.sent) == 1 and (other.stop, other.detail) == (Stop.REFUSED, "tenant_identity_conflict")
 
 
 @pytest.mark.parametrize("tenant_field", ["tenant_id", "org_id"])
@@ -491,8 +509,9 @@ def test_an_unsettled_write_of_one_tenant_does_not_hold_up_another(tmp_path, ten
 def test_a_retry_in_the_same_tenant_is_still_a_retry(tmp_path):
     journal = MemoryJournal()
     saver = Saver(tmp_path, journal)
-    person_confirms(journal, saver.run({"path": "a.txt"}, member("tenant_id", "north"), request_id="req-1"))
-    again = saver.run({"path": "a.txt"}, member("tenant_id", "north"), request_id="req-1")
+    tenancy = {"tenant_key": "tenant_id"}
+    person_confirms(journal, saver.run({"path": "a.txt"}, member("tenant_id", "north"), request_id="req-1", tenancy=tenancy))
+    again = saver.run({"path": "a.txt"}, member("tenant_id", "north"), request_id="req-1", tenancy=tenancy)
     assert len(saver.sent) == 1 and states(again) == [(S.REFUSED, "already_done")] and again.ok
     assert again.verification.entries[0].principal_id == "u1"           # what is stored about the caller is unchanged
 
@@ -622,7 +641,7 @@ def test_a_write_that_was_turned_down_as_a_conflict_stays_not_carried_out():
 def test_a_write_another_run_has_asked_for_and_not_yet_sent_is_not_called_not_done():
     journal = MemoryJournal()
     for run_id in ("first", "retry"):
-        journal.open_run(run_id)
+        journal.open_run(run_id, principal_id="u")
     asked = journal.request(intent_key="k", run_id="first", principal_id="u", tool_name="put", operation="update",
                             target="note a", request_key="r")
     seen, = journal.carried("retry", "r")

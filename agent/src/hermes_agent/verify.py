@@ -134,9 +134,12 @@ class VerificationPolicy:
     # caller release their own request, the second lets an operator record a finding and release one in their tenant
     release_permission: str = ""
     operator_permission: str = ""
-    # the field, beside tenant_id and org_id, under which callers name their tenant (secbase's auth.tenant_key). It is read
-    # from the Guard that made the runner; an application that builds its runner another way names it here
+    # the one field under which callers name their tenant (secbase's auth.tenant_key). It is read from the Guard that made
+    # the runner; an application that builds its runner another way names it here. A run with a request id needs it, or:
     tenant_key: str = ""
+    # the tenant of an application that declares it has only one: a caller who names none is of this one, and a caller who
+    # names another is turned down. "" declares nothing
+    single_tenant: str = ""
 
     def __post_init__(self):
         if self.mode not in ("report", "enforce"):
@@ -171,11 +174,14 @@ class VerificationPolicy:
         if self.journal is not None and not all(
                 callable(getattr(self.journal, name, None))
                 for name in ("open_run", "close_run", "request", "dispatch", "settle", "claim", "open_actions", "entries",
-                             "request_entries", "carried", "reserve", "answered")):
+                             "request_entries", "carried", "reserve", "answered", "held_by_another_tenant")):
             raise ValueError("journal is an ActionJournal or None")
         key = self.tenant_key
         if not isinstance(key, str) or (key and (key == "id" or not FIELD_NAME.fullmatch(key))):
             raise ValueError("tenant_key is the name of a field, or \"\"")
+        single = self.single_tenant
+        if not isinstance(single, str) or (single and not single.strip()):
+            raise ValueError("single_tenant is the name of the one tenant, or \"\"")
         permissions = (self.release_permission, self.operator_permission)
         if not all(isinstance(name, str) for name in permissions):
             raise ValueError("release_permission and operator_permission are strings")

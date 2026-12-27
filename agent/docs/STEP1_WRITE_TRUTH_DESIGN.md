@@ -41,8 +41,9 @@ deliver a false claim.
 
 One JSON file holds the whole journal, with a checksum. Every change is written to a temporary file in the same folder, flushed,
 fsynced and renamed over the old one **before the change counts**; a change that can not be stored does not happen, so the write is
-not sent. The file is version 1, and version 2 from the first release on (below). One process holds a journal at a time, by an operating system lock that ends with the process. It is in its own package
-because the kernel may not touch files.
+not sent. The file is version 3, and version 4 from the first release on (below). Versions 1 and 2, written when a request id
+was held under a user, are refused. One process holds a journal at a time, by an operating system lock that ends with the
+process. It is in its own package because the kernel may not touch files.
 
 **A damaged file** (cut, edited, not a journal, an entry `verified` with nothing that verifies it) raises `JournalCorrupt`, is
 left byte for byte as it was, and the journal does not open. Nothing recovers it on its own: an empty journal would forget which
@@ -71,7 +72,8 @@ The **caller** is the principal's `id` and the tenant it names, and nothing else
 fields is the same caller. A principal is an object or a mapping; a string or a number is its own id. The tenant is `tenant_id`,
 `org_id`, and the field secbase's `auth.tenant_key` names, read from the `Guard` that made the runner. An application that builds
 its runner another way names that field in `VerificationPolicy(tenant_key=...)`; a policy and a guard that differ are refused.
-The same user id in two tenants is two callers, for the intent key and for the request id. The entry still stores the id alone.
+The same user id in two tenants is two callers, for the intent key. Who a request id belongs to is told another way (the
+section of that name, below). An entry stores the id alone, cut at 64 characters, and a hash of the whole of it.
 
 **A caller who can not be told apart writes nothing.** That is a principal with no readable `id` (none, blank, a truth value, a
 container, a thing with no text of its own), or with a tenant named and not readable. With a `request_id` the run is refused
@@ -92,8 +94,11 @@ function of the arguments: where it is declared and can not tell, nothing is sen
 
 **`request_id`** (`run(..., request_id=...)` of `Agent`, `PlannedAgent` and `Orchestrator`) names one thing the user asked
 for. The application gives the same id to every retry of it, and another id to do it again on purpose. It needs a journal
-(`ValueError` without one), is 1 to 128 of `A-Z a-z 0-9 . _ : -`, is never shown to the model, and is stored only as a hash with
-the caller.
+(`ValueError` without one), is 1 to 128 of `A-Z a-z 0-9 . _ : -`, is never shown to the model, and is stored only as two
+hashes, of the id and of the tenant.
+
+The table is about the user who asked first. What another user of the same tenant is told is under "Who a request id belongs
+to", below.
 
 | The same request id asks again, and the earlier send is | What happens |
 |---|---|
@@ -151,20 +156,20 @@ nothing, and is refused while any run of the request is open, an orchestrated on
 | `nothing_held` | nothing holds the id | none needed |
 | `unknown_generation` | the number is ahead of the releases on record | look again |
 | `bad_request` | no usable id, reason or number | correct the call |
-| `not_authorized` | the actor has no permission, the two do not name one same tenant, or one of them can not be told apart | |
+| `not_authorized` | the actor has no permission, the two are not of one same tenant, one of them can not be told apart, or a user's own permission is used on a request another user was first to write under | |
 
-One write under the id that is refused refuses the whole release. `release_permission` lets a caller release their own request.
-`operator_permission` lets an operator record a finding, and release a request of anyone in the operator's own tenant.
+One write under the id that is refused refuses the whole release. `release_permission` lets a caller release a request they
+were the first to write under. `operator_permission` lets an operator record a finding, and release a request of anyone in the
+operator's own tenant.
 
-**Both name a tenant, and it is the same one**, for the caller's own request too. A missing tenant matches nobody, two missing
-ones included, and where a tenant key is configured both name it. **An application without tenants can not release** until its
-principals name one, for example the same `tenant_id` for all. A reservation is bound to its tenant through its key; the journal
-file has no new field.
+**Both are of one tenant**, told as for a run (below), for the caller's own request too. A missing tenant matches nobody, two
+missing ones included, and every tenant either names is the same one. **An application without tenants releases only once it
+declares its one tenant** (`single_tenant`).
 
 **Every refusal is on the security log**, the agent's `log` or else the runner's. Who may not is `AUTHZ_DENIED`; a release the
 journal does not do is `RELEASE_REFUSED`. Each carries the actor's id, the call (`op`), the owner's id and `why`: `permission`,
-`tenant_missing`, `tenant_mismatch`, `identity`, or the word in the table above. The actor is told only the table's word. A
-release that is done is on the journal's record, not on the log.
+`tenant_missing`, `tenant_mismatch`, `identity`, `not_the_holder`, or the word in the table above. The actor is told only the
+table's word. A release that is done is on the journal's record, not on the log.
 `confirm_not_sent` records that a person says a write was not sent, turns a `requested` one into `cancelled`, and releases
 nothing.
 
@@ -189,7 +194,7 @@ and the release is refused, or the run has ended and there is none to come.
 - "Never changed" is what the journal's calls guarantee. Whoever can write the file can rewrite it: the checksum is no
   signature.
 - `on_write` is told of entries, not of releases.
-- **A file with a release is version 2, and a build without releases does not open it.** Going back to one after the first
+- **A file with a release is version 4, and a build without releases does not open it.** Going back to one after the first
   release takes a person deciding what to do with the file.
 
 The path of a planned write:
@@ -213,8 +218,8 @@ The path of a planned write:
   another write; the same write once the earlier one is `verified` or `failed`; and an unsettled one that the read-back does
   not find, where the tool declares that absence final: it counts as `failed` and is sent again. An application that retries
   passes a `request_id`.
-- **The application gives the same id and tenant for a user on every run.** A principal that names its tenant in one session
-  and not in the next is two callers, and the second sends again.
+- **The application names the same user and tenant on every run.** With a request id, a principal that leaves its tenant out
+  is turned down. Without one, it is another caller, and the second sends again.
 - The handler's own result is not kept. A retry is told only that the write is already done, so a later step that needed
   something the handler returned (a new id) does not get it.
 - A retry whose model words the arguments differently is stopped as a conflict, not recognised as the same write.
@@ -227,8 +232,9 @@ The path of a planned write:
 - The journal knows only what a run asked for. A first run that stopped before asking for a write, or that only read, left no
   trace and holds nothing: a retry that does not ask for a write can be `completed` or `no_write`, and one that asks for a write
   is treated as the first to ask, so it is sent.
-- A tenant under a name that is neither `tenant_id` nor `org_id`, that the runner's guard does not name and the policy does
-  not either, is not read: two such tenants with one user id are one caller, and neither can release.
+- Without a request id, a tenant under a name that is neither `tenant_id` nor `org_id`, that the runner's guard does not name
+  and the policy does not either, is not read: two such tenants with one user id are one caller. With a request id the tenant
+  field is named or the one tenant declared.
 - Only the roots of `path` arguments are known. A tool that picks its workspace in its own code, or through a `str` argument,
   has to name it in `resources`. A root reached through a link is the directory it resolves to, so moving the link is another
   root, and an open write under the old one does not stop it.
@@ -246,6 +252,55 @@ The path of a planned write:
 - A run without the id still reads back an open write and, where `absence_is_final` shows it did not happen, sends it.
 - A retry may ask an approver before the write is found to be done, and it reads back at most `max_probes` writes; one that
   can not be read is `not_repeated`.
+
+### Who a request id belongs to
+
+A request id is held under a **tenant**, not under a user: the journal's key is a hash of the id and a hash of the tenant. No
+user, session, role or order of fields is in it. What is asked for is compared apart from it: the tool, its action, the
+target and the canonical arguments, without the caller.
+
+| The application | The caller names | The tenant of the request id |
+|---|---|---|
+| Names a tenant field (`VerificationPolicy(tenant_key=...)`, or the guard's `auth.tenant_key`) | that field | its value |
+| Names a tenant field | no value for it, whatever else it names | none: `tenant_identity_required` |
+| Declares one tenant (`single_tenant="..."`) | no tenant, or the declared value | the declared one |
+| Declares one tenant | any other value, under any tenant field | none: `tenant_identity_conflict` |
+| Neither | anything | the run raises `ValueError` |
+
+Where a field is named and no single tenant is declared, only that field is the tenant: not `tenant_id` or `org_id` in its
+place, and never the user's id.
+
+An id is held from the first write asked for under it until a release. A run that asks for no write leaves it free.
+
+| A held id is asked for again by | What happens |
+|---|---|
+| the same tenant, the same write | As in the retry table above: `already_done`, `reconciliation_required`, `not_repeated`, or, for a write never sent, sent once it is approved |
+| the same tenant, another write | `request_conflict` |
+| another tenant | `tenant_identity_conflict`. No model, person or tool is asked, nothing is sent, and nothing of the other tenant's request is shown |
+| a caller whose tenant can not be told | `tenant_identity_required`, the same way |
+
+A run turned down before it starts ends `input_refused` with the word as its detail, is not `ok`, and `AUTHZ_DENIED` is
+logged with `reason="request"`. Two tenants that start on one free id at once both begin: the id goes to the one that asks
+for a write first. The other's write is turned down before anyone is asked to approve it, logged the same way, and its run is
+not `ok`.
+
+**Users of one tenant share its ids.** Another user with the same id and the same write is told what became of it, also when
+the two runs overlap: it is sent once, and while the send is going or unsettled the other reads `reconciliation_required`. One who
+asks for another write is told `request_conflict` and the run is `failed`: neither the first user's write nor where it stands
+is shown, so it does not read `unknown` for them. A user releases only a request they were the first to write under; an
+operator of the tenant releases any.
+
+**Limits.**
+
+- **A request id is unique across all tenants of a journal.** A tenant that takes an id first turns every other away, so the
+  application makes ids nobody can guess, for example a new UUID for each thing asked. A caller turned down this way learns
+  that another tenant holds the id.
+- A declaration is trusted. An application that declares one tenant, and in fact has several whose principals name none, has
+  made them one.
+- A run without a request id is as before: nothing here stops a retry that has lost its id from sending again.
+- A custom journal stores `payload_key` and `owner_key`, answers `held_by_another_tenant`, takes `holder` in `release`, and
+  raises `TenantConflict` from `request` and `reserve` under the lock it writes under. A policy refuses a journal that lacks
+  the method; what the method does is not checked.
 
 ### What the user is told in `enforce`
 

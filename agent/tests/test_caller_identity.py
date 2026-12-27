@@ -12,7 +12,8 @@ import pytest
 from test_write_truth import READ_BACK, Store, classify, plan
 
 from hermes_agent import (Agent, Completion, ExecutionPolicy, MemoryJournal, Orchestrator, PlanPolicy, PlannedAgent,
-                          RecursionPolicy, ReleaseRefused, ToolContract, Verdict, VerificationPolicy, WritePolicy, WriteState)
+                          RecursionPolicy, ReleaseRefused, Stop, ToolContract, Verdict, VerificationPolicy, WritePolicy,
+                          WriteState)
 from hermes_agent.loop import RELEASE_REFUSED, caller_key, request_key
 from hermes_agent.testing import ScriptedApprover, ScriptedModel, call, say, step_fixed, use
 from secbase.config.model import parse_config
@@ -112,7 +113,7 @@ def test_session_roles_and_field_order_are_not_who_a_caller_is():
     first, later = user(), user(**LATER)
     assert list(first) != list(later)
     assert caller_key(first) == caller_key(later)
-    assert request_key(first, "req-1", journal) == request_key(later, "req-1", journal)
+    assert request_key(first, "req-1", journal, "org_id") == request_key(later, "req-1", journal, "org_id")
     assert caller_key(first) != caller_key(user("u2")) and caller_key(first) != caller_key(user(tenant="globex"))
 
 
@@ -284,7 +285,7 @@ def test_the_orchestrator_knows_a_later_session_too():
         registry.register(Tool("get", "read", key, store.get))
         registry.register(Tool("put", "write", {**key, "text": Param("str", max_len=200)}, store.put))
         runner = ToolRunner(registry, authorize=lambda p, perm: perm in p["permissions"])
-        policy = VerificationPolicy(mode="enforce", require_claims=True, journal=journal, contracts={
+        policy = VerificationPolicy(mode="enforce", require_claims=True, journal=journal, single_tenant="one", contracts={
             "put": ToolContract(write=WritePolicy(classify, rejects_cleanly=True))})
         model = ScriptedModel([use(call("delegate_task", task="look around")), say("nothing there"),
                                use(call("put", key="a", text="hello")), say(DONE)])
@@ -364,10 +365,10 @@ def test_another_tenant_sees_releases_and_confirms_nothing(kind, who, role):
 
 
 @pytest.mark.parametrize("kind", sorted(KINDS))
-def test_the_same_user_id_in_two_tenants_is_two_callers(kind):
+def test_the_same_user_id_in_another_tenant_is_turned_down(kind):
     shop, make, _owner = held_by(kind)
     other = shop.run(make("u1", "globex", "member"), key="b")
-    assert shop.store.puts == [("b", "hello")] and other.completion == Completion.COMPLETED
+    assert shop.store.puts == [] and (other.stop, other.detail) == (Stop.REFUSED, "tenant_identity_conflict")
 
 
 @pytest.mark.parametrize("tenant", [None, "", "  "], ids=["none", "empty", "blank"])
@@ -377,25 +378,33 @@ def test_a_caller_without_a_tenant_is_nobodys_match(kind, tenant):
     refused_with(shop, make("u1", tenant, "admin"), owner, "tenant_missing")
 
 
+def without_a_tenant(shop, actor, owner):
+    """A caller whose tenant is missing writes nothing under a request id, and nothing of theirs is released."""
+    result = shop.run(owner)
+    assert (result.stop, result.detail) == (Stop.REFUSED, "tenant_identity_required")
+    assert shop.store.puts == [] and shop.journal.snapshot() == []
+    seen = len(shop.sink.of_type(events.AUTHZ_DENIED))
+    for ask in asks(shop.agent(), actor, owner, "no-such-action"):
+        assert why_not(ask) == "not_authorized"
+    assert [e.detail["why"] for e in shop.sink.of_type(events.AUTHZ_DENIED)[seen:]] == ["tenant_missing"] * 3
+
+
 @pytest.mark.parametrize("kind", sorted(KINDS))
 def test_an_owner_without_a_tenant_is_matched_by_no_tenant(kind):
-    shop, make, owner = held_by(kind, owner=KINDS[kind][1]("u1", None, "member"))
-    refused_with(shop, make("boss", "acme", "admin"), owner, "tenant_missing")
+    shop, make = Shop(KINDS[kind][0]), KINDS[kind][1]
+    without_a_tenant(shop, make("boss", "acme", "admin"), make("u1", None, "member"))
 
 
 @pytest.mark.parametrize("who", ["u1", "boss"])
 @pytest.mark.parametrize("kind", sorted(KINDS))
 def test_two_callers_without_a_tenant_are_not_in_one_tenant(kind, who):
-    shop, make, owner = held_by(kind, owner=KINDS[kind][1]("u1", None, "member"))
-    refused_with(shop, make(who, None, "admin"), owner, "tenant_missing")
+    shop, make = Shop(KINDS[kind][0]), KINDS[kind][1]
+    without_a_tenant(shop, make(who, None, "admin"), make("u1", None, "member"))
 
 
 def test_the_tenant_the_guard_names_has_to_be_there_on_both_sides():
     """Both say the same org, and the file says the tenant is the workspace."""
-    shop = Shop("workspace_id")
-    owner = user()
-    shop.run(owner, approve=False)
-    refused_with(shop, user("boss", roles=("admin",)), owner, "tenant_missing")
+    without_a_tenant(Shop("workspace_id"), user("boss", roles=("admin",)), user())
 
 
 @pytest.mark.parametrize("kind", sorted(KINDS))

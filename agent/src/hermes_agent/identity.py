@@ -3,6 +3,8 @@
 A caller is what secbase takes: an object or a mapping. Who they are is their `id` and the tenant they name, and nothing
 else about them: a new session, another role or another order of the same fields is the same caller. A string or a number
 is its own id.
+
+A request id is held under a tenant (`tenant_of_request`), not under a user.
 """
 import json
 import re
@@ -11,6 +13,7 @@ from typing import Any, Optional
 
 TENANT_FIELDS = ("tenant_id", "org_id")          # what secbase's presets call a caller's tenant
 FIELD_NAME = re.compile(r"[a-z][a-z0-9_]{0,40}")  # as secbase's auth.tenant_key is written
+TENANT_CONFLICT, TENANT_REQUIRED = "tenant_identity_conflict", "tenant_identity_required"
 
 
 def _field(principal: Any, name: str) -> Any:
@@ -90,6 +93,26 @@ def caller_key(principal: Any, tenant_key: str = "") -> str:
     if found is None:
         raise ValueError("a caller needs an id, and each tenant it names, as one plain value")
     return found
+
+
+def tenant_of_request(principal: Any, field: str, single: str) -> tuple:
+    """(tenant, "") under which this caller's request ids are held, else ("", why they are turned down).
+
+    `field` is the one configured tenant field and `single` the tenant of an application that declares it has only one.
+    Nothing else stands in: not another tenant field and not the caller's id. Raises where neither is configured, and for a
+    caller who can not be told apart."""
+    if not field and not single:
+        raise ValueError("a request id is held under a tenant: name the field (VerificationPolicy.tenant_key or the Guard's "
+                         "auth.tenant_key), or declare single_tenant")
+    named: dict = {}
+    if principal is not None:
+        who = caller_of(principal, field)
+        if who is None:
+            raise ValueError("a caller needs an id, and each tenant it names, as one plain value")
+        named = dict(who[1])
+    if single:                  # one tenant: a caller may name none or that one, under any tenant field
+        return ("", TENANT_CONFLICT) if any(value != single for value in named.values()) else (single, "")
+    return (named[field], "") if field in named else ("", TENANT_REQUIRED)
 
 
 def tenant_key_of(runner: Any, chosen: str = "") -> str:

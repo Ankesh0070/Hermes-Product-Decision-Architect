@@ -27,7 +27,7 @@ from secbase.core.tools import ToolRunner
 from .approval import ApprovalRequest, Approver, PlanPolicy, approval_payload, binding_of
 from .effects import WriteState
 from .identity import log_id
-from .loop import BASE_PROMPT, CLAIMS_PROMPT, Agent, _State, request_key
+from .loop import BASE_PROMPT, CLAIMS_PROMPT, Agent, _State
 from .plan import Plan, PlanError, PlanStep, arguments_fit, bound_paths, build_plan, parse_document
 from .types import Message, RunResult, Stop, Turn
 
@@ -85,9 +85,12 @@ class PlannedAgent(Agent):
     # ------------------------------------------------------------------------------------------------ the run
     def run(self, principal: Any, task: Any, *, correlation_id: str = "", cancel: Optional[Callable[[], bool]] = None,
             request_id: str = "") -> RunResult:
-        of_request = request_key(principal, request_id, self._journal, self._tenant_key)
+        of_request, refused = self._of_request(principal, request_id)
         cid = correlation_id or events.new_correlation_id()
         pid = log_id(principal)
+        refused = refused or self._held_elsewhere(of_request, cid, pid)
+        if refused:
+            return self._turn_away(self._begin(principal, cid, pid), refused, cid, pid)
         st = self._begin(principal, cid, pid, of_request)
         safe, why = self._prepare_task(task, cid, pid)
         if safe is None:
@@ -350,7 +353,7 @@ class PlannedAgent(Agent):
             return ""
         action = self._request_write(st, step.call_name, step.arguments(), step.number, cid, pid, reserve=True)
         if action is None:
-            return "journal"
+            return st.denied or "journal"
         st.ahead[step.number] = action
         return "request_conflict" if action.approval_state == "not_asked" else ""
 

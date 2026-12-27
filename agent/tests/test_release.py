@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+import test_intent_identity
 import test_write_truth
 from helpers import Principal
 from test_intent_identity import TWO_WRITES, _run_and_be_killed, one_write, replace_put
@@ -42,6 +43,9 @@ TASK = "Do the task and report."
 
 
 class App(test_write_truth.App):
+    def __init__(self, *turns, **settings):
+        super().__init__(*turns, **{"tenant_key": "tenant_id", **settings})
+
     def run(self, **kwargs):
         return self.agent.run(WRITER, TASK, **kwargs)
 
@@ -72,7 +76,7 @@ def why_not(function, *args, **kwargs):
 
 
 def key_of(journal, principal=WRITER, request_id="req-1"):
-    return request_key(principal, request_id, journal)
+    return request_key(principal, request_id, journal, "tenant_id")
 
 
 def one_read_then_write():
@@ -199,14 +203,14 @@ def test_an_orchestrated_run_holds_the_request_until_it_is_closed():
     class Watch(MemoryJournal):
         def close_run(self, run_id, **what):
             if self.run_record(run_id).kind == "orchestration":              # its own root run has already ended
-                seen.append(self.reservation(request_key(BOSS, "req-1", self)).why)
+                seen.append(self.reservation(request_key(BOSS, "req-1", self, "", "one")).why)
             return super().close_run(run_id, **what)
 
     store, journal = Store(), Watch()
-    app(store, journal, approver=ScriptedApprover(False)).agent.run(BOSS, TASK, request_id="req-1")
+    app(store, journal, approver=ScriptedApprover(False), single_tenant="one").agent.run(BOSS, TASK, request_id="req-1")
     of_request(Tree(DONE, store=store, journal=journal))
     assert seen == ["run_still_running"]
-    assert journal.reservation(request_key(BOSS, "req-1", journal)).releasable
+    assert journal.reservation(request_key(BOSS, "req-1", journal, "", "one")).releasable
 
 
 # ------------------------------------------------------------------------------------------------ what was sent
@@ -280,8 +284,9 @@ def test_a_write_that_was_never_sent_but_may_exist_is_not_released(how):
 
 # ------------------------------------------------------------------------------------------------ after a crash
 def _run_and_be_killed_as_the_caller(path, marks, where):
-    """test_intent_identity's killed run, made by this file's caller."""
+    """test_intent_identity's killed run, made by this file's caller, in this file's application."""
     test_write_truth.WRITER = WRITER
+    test_intent_identity.App = App                 # in the killed process only
     _run_and_be_killed(path, marks, where)
 
 
@@ -396,10 +401,10 @@ def test_release_adds_a_record_and_changes_no_entry(tmp_path):
     with FileJournal(file) as journal:
         turned_down(store, journal)
         before = journal.snapshot(), journal.run_snapshot()
-        assert json.loads(file.read_bytes())["version"] == 1 and "releases" not in json.loads(file.read_bytes())["body"]
+        assert json.loads(file.read_bytes())["version"] == 3 and "releases" not in json.loads(file.read_bytes())["body"]
         first = release(desk(store, journal))
         assert (journal.snapshot(), journal.run_snapshot()) == before
-        assert json.loads(file.read_bytes())["version"] == 2
+        assert json.loads(file.read_bytes())["version"] == 4
     with FileJournal(file) as journal:
         assert journal.releases() == (first,)
         turned_down(store, journal, "b")

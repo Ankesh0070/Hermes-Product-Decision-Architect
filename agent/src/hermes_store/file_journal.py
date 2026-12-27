@@ -4,8 +4,9 @@ One file holds the whole journal. Every change is written to a temporary file in
 over the old one, before the change counts: a crash leaves the old snapshot or the new one, never a part. One process holds a
 journal at a time, by an operating system lock that goes away with the process.
 
-A file that holds releases is version 2. A reader that knows nothing of them refuses it, rather than open it and drop them at its
-next write.
+The format is version 3, and 4 once the file holds a release: a reader that knows nothing of releases refuses it, rather than
+open it and drop them at its next write. Versions 1 and 2 held a request id under a user rather than a tenant. They are refused:
+read on, their request ids would match nothing and a retry could be sent again.
 
 A snapshot that can not be read is left exactly as it is and the journal does not open, so nothing can be written through it.
 Starting with an empty journal instead would forget which writes are open and let them be sent again, so that is a person's
@@ -21,8 +22,8 @@ from typing import Callable, Mapping, Optional
 
 from hermes_agent.journal import JournalError, MemoryJournal
 
-FORMAT, VERSION = "hermes-action-journal", 1
-RELEASES_VERSION = 2                        # written once there is a release, and from then on
+FORMAT, VERSION = "hermes-action-journal", 3     # 1 and 2 held a request id under a user: refused
+RELEASES_VERSION = 4                        # written once there is a release, and from then on
 _REPLACE_TRIES = 5                          # Windows: a scanner may hold the old file for a moment
 
 

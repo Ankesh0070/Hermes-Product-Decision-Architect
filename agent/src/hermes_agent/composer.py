@@ -26,6 +26,7 @@ _TEXT = {
         "not_repeated": "Not sent again, and it could not be confirmed that it is in place now: {what}.",
         "in_place": "Not sent by this run. A check just now shows it is in place: {what}.",
         "unrecorded": "An action was not carried out, because it could not be recorded.",
+        "turned_away": "Not carried out: this request id can not be used by this caller.",
         "nothing": "Nothing was changed, saved or sent in this run.",
         "stopped": "I could not finish the answer.",
         "read": "{tool} returned: “{text}”",
@@ -51,6 +52,7 @@ _TEXT = {
         "not_repeated": "Dobara nahi bheja, aur yeh confirm nahi ho saka ki abhi maujood hai: {what}.",
         "in_place": "Is run ne nahi bheja. Abhi ki jaanch mein yeh maujood hai: {what}.",
         "unrecorded": "Ek action nahi kiya gaya, kyunki use record nahi kiya ja saka.",
+        "turned_away": "Nahi kiya gaya: yeh request id is caller ke liye istemal nahi ho sakta.",
         "nothing": "Is run mein kuch badla, save ya bheja nahi gaya.",
         "stopped": "Main jawab poora nahi kar saka.",
         "read": "{tool} se mila: “{text}”",
@@ -76,6 +78,7 @@ _TEXT = {
         "not_repeated": "दोबारा नहीं भेजा, और यह पक्का नहीं हो सका कि अभी मौजूद है: {what}।",
         "in_place": "इस रन ने नहीं भेजा। अभी की जाँच में यह मौजूद है: {what}।",
         "unrecorded": "एक काम नहीं किया गया, क्योंकि उसे दर्ज नहीं किया जा सका।",
+        "turned_away": "नहीं किया गया: यह request id इस caller के लिए इस्तेमाल नहीं हो सकती।",
         "nothing": "इस रन में कुछ बदला, सहेजा या भेजा नहीं गया।",
         "stopped": "मैं जवाब पूरा नहीं कर सका।",
         "read": "{tool} से मिला: “{text}”",
@@ -147,7 +150,7 @@ def write_line(entry, language: str, plain: bool = False) -> str:
 
 
 def compose(entries: tuple, *, language: str = "en", reads: tuple = (), steps: tuple = (), unrecorded: bool = False,
-            stopped: bool = False, plain: bool = False) -> tuple:
+            stopped: bool = False, plain: bool = False, turned_away: bool = False) -> tuple:
     """(the answer, {action_id: its sentence}). `reads` is (tool, whole result) of each read to quote, `steps` (number, status)
     of each plan step that did not finish."""
     text = _TEXT[language]
@@ -170,7 +173,9 @@ def compose(entries: tuple, *, language: str = "en", reads: tuple = (), steps: t
         claimed[entry.action_id] = line
     if len(said) > MAX_WRITE_LINES:
         lines.append(text["more"].format(n=len(said) - MAX_WRITE_LINES))
-    if unrecorded:
+    if turned_away:
+        lines.append(text["turned_away"])
+    elif unrecorded:
         lines.append(text["unrecorded"])
     elif not entries:
         lines.append(text["nothing"])
