@@ -228,6 +228,8 @@ class Orchestrator:
             raise ValueError("budget is a TreeBudget, policy a RecursionPolicy and limits a Limits")
         if verification is not None and (not isinstance(verification, VerificationPolicy) or verification.journal is None):
             raise ValueError("an orchestrator takes a VerificationPolicy only with an action journal")
+        if verification is not None and verification.requests is not None:
+            raise ValueError("an orchestrator takes no RequestPolicy: its runs list no writes")
         if verification is not None and DELEGATE_TOOL in verification.contracts:
             raise ValueError(f"{DELEGATE_TOOL} can not have a contract")
         if not isinstance(delegate_permission, str) or not delegate_permission:

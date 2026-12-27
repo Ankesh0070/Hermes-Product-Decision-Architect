@@ -13,8 +13,12 @@ tenant writes under that id until it is released.
 A `ReleaseRecord` is one release of a request id. It is only ever added: the entries it names stay as they are and stop holding
 the id. Nothing releases by itself.
 
+A `RequestRecord` is the ordered list of a request's writes, in request mode (verify.RequestPolicy). It is on record, with an
+entry for each write, before anything is sent, and it says from then on what the request is. It holds each write whole, its
+arguments included, so that another process can carry the list out: a journal file in request mode holds what the writes say.
+
 An entry holds ids, the tool's name, fixed words, hashes, and two short phrases that are cleaned and redacted before they arrive
-here (`target` and the server's own sentence). No argument, result or model text.
+here (`target` and the server's own sentence). No argument, result or model text in an entry.
 """
 import contextlib
 import contextvars
@@ -28,7 +32,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Protocol
 
-from .effects import ALREADY_DONE, IN_PLACE, NOT_REPEATED, OPEN, Completion, WriteState, allowed, completion, standing, worst
+from .effects import (ALREADY_DONE, BLOCKING, IN_PLACE, NOT_REPEATED, OPEN, Completion, WriteState, allowed, completion, standing,
+                      worst)
 from .types import Stop
 
 _CURRENT: contextvars.ContextVar = contextvars.ContextVar("hermes_current_action", default=None)
@@ -52,6 +57,14 @@ class TenantConflict(JournalError):
 
 class RequestSpent(JournalError):
     """This request already sent this intent, and what came of it does not verify it. It is not sent a second time."""
+
+
+class NotNow(JournalError):
+    """Not sent now, and nothing is recorded as wrong with the write itself. `word` is one fixed word that says why."""
+
+    def __init__(self, word: str):
+        self.word = word
+        super().__init__(f"the write is not sent now: {word}")
 
 
 class ReleaseRefused(JournalError):
@@ -181,11 +194,46 @@ class ReleaseRecord:
 
 
 @dataclass(frozen=True)
+class DeclaredWrite:
+    """One write of a declared request, whole: the list can be carried out from the journal alone."""
+    seq: int                               # its place in the list, from 0
+    child_key: str                         # a hash of `child_write_key`
+    child_write_key: str                   # the key the application's write has in its request
+    payload_key: str                       # the fingerprint: tool, operation, target and canonical arguments
+    tool_name: str
+    operation: str
+    permission: str
+    mode: str                              # the request's, on each of its writes
+    target: tuple                          # what `resources` names for it, sorted
+    arguments: str                         # what the tool is called with, as canonical JSON and as first asked
+    after: tuple = ()                      # the places of the writes it waits for
+    needs_step: bool = False               # it also waits for a step that is no write, which no write in `after` waits for
+
+
+@dataclass(frozen=True)
+class RequestRecord:
+    """A request's writes in their order. It is added and never changed; a release of the id ends it."""
+    request_key: str
+    generation: int                        # how often the id had been released when it was declared
+    run_id: str                            # the run that declared it
+    owner_key: str
+    mode: str
+    writes: tuple                          # DeclaredWrite
+    digest: str                            # of all of it that an approval is bound to (write_plan_digest)
+    declared_at: float
+
+
+@dataclass(frozen=True)
 class Reservation:
     """What one request id holds now."""
     generation: int                        # how often it has been released: a release names this number
     entries: tuple                         # the entries holding it, oldest first
     why: str                               # "" when it may be released, else the word a release would be refused with
+    # these four only for a declared request
+    status: str = ""                       # in_progress | blocked | done | resumable | ended_incomplete
+    mode: str = ""
+    digest: str = ""
+    writes: tuple = ()                     # (seq, tool, verified | unverified | blocking | failed | not_sent) of each write
 
     @property
     def releasable(self) -> bool:
@@ -215,7 +263,9 @@ class ActionJournal(Protocol):
 
     def carried(self, run_id: str, request_key: str) -> tuple: ...
 
-    def dispatch(self, action_id: str, *, approval_state: str = "not_required") -> ActionRecord: ...
+    # the last three are given only for a write of a declared request
+    def dispatch(self, action_id: str, *, approval_state: str = "not_required", child_write_key: str = "",
+                 plan_digest: str = "", call_n: int = 0) -> ActionRecord: ...
 
     def settle(self, action_id: str, state: str, *, error_class: str = "", receipt: str = "", readback: str = "",
                evidence: tuple = (), approval_state: str = "", call_n: int = 0) -> ActionRecord: ...
@@ -236,6 +286,15 @@ class ActionJournal(Protocol):
 
     def confirm_not_sent(self, action_id: str, *, request_key: str, by: str) -> ActionRecord: ...
 
+    # these are asked of a journal only in request mode, which also needs `durable` to be True and `run_record`
+    def lease(self, request_key: str, run_id: str, *, owner_key: str) -> str: ...
+
+    def end_lease(self, run_id: str) -> None: ...
+
+    def declare(self, *, run_id: str, request_key: str, principal_id: str, owner_key: str, mode: str, writes: tuple) -> tuple: ...
+
+    def declared(self, request_key: str) -> Optional[RequestRecord]: ...
+
 
 INTENT_VERSION = "intent/2"             # how an intent is keyed; a change here makes every key another one
 
@@ -255,6 +314,36 @@ def intent_key(principal_id: str, tool: str, arguments: Mapping, *, action: str 
 
 def digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+
+
+def child_hash(child_write_key: str) -> str:
+    return _hashed("child/1", child_write_key)
+
+
+def write_plan_digest(request_key: str, owner_key: str, mode: str, writes: tuple) -> str:
+    """What an approval is bound to besides its own call: the whole ordered list, what waits for what, and the mode."""
+    return _hashed("write-plan/1", request_key, owner_key, mode, [dataclasses.asdict(w) for w in writes])
+
+
+def _identity(writes: tuple) -> tuple:
+    """What tells one write list from another. Not the arguments as written: two spellings of one call are one write, and
+    `payload_key` is what they share. Nor `needs_step`: a list may add such a wait, and `declare` sees to one dropped."""
+    return tuple(dataclasses.replace(w, arguments="", needs_step=False) for w in writes)
+
+
+def child_status(rows: tuple, payload_key: str) -> tuple:
+    """(where one write of a request stands, its entries that were sent). `verified` and `unverified` were accepted, and are
+    never sent again; `blocking` may or may not have happened; `failed` changed nothing and is closed under this id;
+    `not_sent` may still be sent."""
+    sent = tuple(r for r in rows if r.payload_key == payload_key and _sent(r))
+    states = {r.current_state for r in sent}
+    if WriteState.VERIFIED in states:
+        return "verified", sent
+    if states & BLOCKING:
+        return "blocking", sent
+    if WriteState.ACKNOWLEDGED_UNVERIFIED in states:
+        return "unverified", sent
+    return ("failed" if sent else "not_sent"), sent
 
 
 def current_action() -> Optional[tuple]:
@@ -323,15 +412,41 @@ def _load_release(raw: Mapping, rows: Mapping, before: tuple, released: frozense
     return record
 
 
+def _load_request(raw: Mapping, before: tuple) -> RequestRecord:
+    """A saved write list has to fit itself and its digest: one that does not would hold a request to another list, or have
+    another write sent from it."""
+    names = {f.name for f in dataclasses.fields(RequestRecord)}
+    parts = {f.name for f in dataclasses.fields(DeclaredWrite)}
+    if not isinstance(raw, Mapping) or set(raw) != names or not all(
+            isinstance(write, Mapping) and set(write) == parts for write in raw["writes"]):
+        raise JournalError("a saved request does not have the fields of a RequestRecord")
+    writes = tuple(DeclaredWrite(**{**write, "target": tuple(write["target"]), "after": tuple(write["after"])})
+                   for write in raw["writes"])
+    record = RequestRecord(**{**raw, "writes": writes})
+    if (not record.request_key or any(write.seq != place for place, write in enumerate(writes))
+            or record.digest != write_plan_digest(record.request_key, record.owner_key, record.mode, writes)):
+        raise JournalError("a saved request does not fit its digest")
+    if any(write.child_key != child_hash(write.child_write_key) or write.mode != record.mode
+           or not isinstance(json.loads(write.arguments), dict) for write in writes):
+        raise JournalError("a saved write list does not fit itself")
+    if any(r.request_key == record.request_key and r.generation == record.generation for r in before):
+        raise JournalError("a saved request is declared twice")
+    return record
+
+
 class MemoryJournal:
     """Safe to use from several threads. It remembers for as long as the process does: hermes_store.FileJournal keeps it."""
 
-    def __init__(self, records: tuple = (), *, runs: tuple = (), releases: tuple = (), on_write: Optional[Callable] = None,
-                 now: Callable[[], float] = time.time):
+    durable = False           # does what it is told outlast the process? Request mode takes only a journal that says so
+
+    def __init__(self, records: tuple = (), *, runs: tuple = (), releases: tuple = (), requests: tuple = (),
+                 on_write: Optional[Callable] = None, now: Callable[[], float] = time.time):
         self._rows: dict = {}
         self._runs: dict = {}
         self._releases: tuple = ()
         self._released: frozenset = frozenset()       # action ids that no longer hold their request id
+        self._requests: tuple = ()                    # RequestRecord, oldest first
+        self._leases: dict = {}                       # request_key -> the run that works on it, while that one is running
         self._for: dict = {}                          # run_id -> request key, of the runs open in this process
         self._owners: dict = {}                       # run_id -> owner_key, of the runs of a request made in this process
         self._on_write, self._now = on_write, now
@@ -355,11 +470,14 @@ class MemoryJournal:
             release = _load_release(raw, self._rows, self._releases, self._released)
             self._releases += (release,)
             self._released |= {action_id for action_id, _state, _approval in release.entries}
+        for raw in requests:
+            self._requests += (_load_request(raw, self._requests),)
 
     # ------------------------------------------------------------------------------------------------ writing
-    def _commit(self, rows: Mapping, runs: Mapping, releases: Optional[tuple] = None) -> None:
+    def _commit(self, rows: Mapping, runs: Mapping, releases: Optional[tuple] = None,
+                requests: Optional[tuple] = None) -> None:
         """A journal that stores writes the whole of what is about to count. Raising keeps the change out. `releases` is given
-        when a release is what changes."""
+        when a release is what changes, `requests` when a write list is declared."""
 
     def _put(self, record: ActionRecord) -> ActionRecord:
         if self._on_write is not None:
@@ -416,15 +534,23 @@ class MemoryJournal:
         with self._lock:                                 # looked and written under one lock: the first tenant holds the id
             if self._of_another_tenant(request_key):
                 raise TenantConflict("this request id is held by another tenant")
-            action_id = secrets.token_hex(16)
-            earlier = sum(1 for r in self._rows.values() if r.intent_key == intent_key)
-            self._asked[action_id] = next(self._order)
-            idempotency = _hashed("idem/1", request_key, intent_key) if request_key else action_id
-            return self._put(ActionRecord(action_id, intent_key, idempotency, tool_name, operation, target, self._now(),
-                                          retry_count=earlier, run_id=run_id, principal_id=principal_id, call_n=call_n,
-                                          request_key=request_key, approval_state=approval_state,
-                                          payload_key=payload_key or intent_key,
-                                          owner_key=owner_key or owner_hash(principal_id), error_class=error_class))
+            return self._put(self._new_record(
+                intent_key=intent_key, run_id=run_id, principal_id=principal_id, tool_name=tool_name, operation=operation,
+                target=target, call_n=call_n, request_key=request_key, approval_state=approval_state, payload_key=payload_key,
+                owner_key=owner_key, error_class=error_class))
+
+    def _new_record(self, *, intent_key: str, run_id: str, principal_id: str, tool_name: str, operation: str, target: str,
+                    call_n: int, request_key: str, approval_state: str, payload_key: str, owner_key: str,
+                    error_class: str = "") -> ActionRecord:
+        """An entry that is not yet on record. Called under the lock."""
+        action_id = secrets.token_hex(16)
+        earlier = sum(1 for r in self._rows.values() if r.intent_key == intent_key)
+        self._asked[action_id] = next(self._order)
+        idempotency = _hashed("idem/1", request_key, intent_key) if request_key else action_id
+        return ActionRecord(action_id, intent_key, idempotency, tool_name, operation, target, self._now(), retry_count=earlier,
+                            run_id=run_id, principal_id=principal_id, call_n=call_n, request_key=request_key,
+                            approval_state=approval_state, payload_key=payload_key or intent_key,
+                            owner_key=owner_key or owner_hash(principal_id), error_class=error_class)
 
     def reserve(self, *, intent_key: str, run_id: str, principal_id: str, tool_name: str, operation: str, target: str,
                 call_n: int = 0, request_key: str = "", payload_key: str = "", owner_key: str = "") -> ActionRecord:
@@ -445,6 +571,8 @@ class MemoryJournal:
                 word = "reconciliation_required"
             elif rows and rows[0].owner_key != (owner_key or owner_hash(principal_id)):
                 word = "request_conflict"
+            elif self._beside_unsettled(rows, run_id, payload_key):
+                word = "request_unsettled"
             else:
                 answer = "pending_approval"
             return self.request(intent_key=intent_key, run_id=run_id, principal_id=principal_id, tool_name=tool_name,
@@ -467,7 +595,14 @@ class MemoryJournal:
                 raise JournalError("only a write that has not been sent awaits an answer")
             return self._put(dataclasses.replace(record, approval_state=approval_state))
 
-    def dispatch(self, action_id: str, *, approval_state: str = "not_required") -> ActionRecord:
+    @staticmethod
+    def _beside_unsettled(rows: tuple, run_id: str, payload: str) -> bool:
+        """Has another run of the request sent another write that nothing says the end of? A write beside it could be the
+        same one in other words."""
+        return any(r.run_id != run_id and r.payload_key != payload and _sent(r) and r.current_state in BLOCKING for r in rows)
+
+    def dispatch(self, action_id: str, *, approval_state: str = "not_required", child_write_key: str = "",
+                 plan_digest: str = "", call_n: int = 0) -> ActionRecord:
         """Written before the tool is called: two runs that want the same thing send it once. Refused while another entry of
         the same intent is open, and, with DuplicateIntent, when one was confirmed after this run started. A run that starts
         after the confirmation means it anew, and it is sent, unless it is of the same request id: that sends an intent once.
@@ -504,8 +639,31 @@ class MemoryJournal:
                     raise RequestConflict("this request id is held by another user")
             if record.approval_state == "not_asked":
                 raise JournalError("nobody was asked about this write")
+            self._may_go(record, asked, child_write_key, plan_digest)
             return self._put(dataclasses.replace(record, current_state=WriteState.DISPATCHED, dispatched_at=self._now(),
-                                                 approval_state=approval_state, reconciliation_required=True))
+                                                 approval_state=approval_state, reconciliation_required=True,
+                                                 call_n=call_n or record.call_n))
+
+    def _may_go(self, record: ActionRecord, rows: tuple, child_write_key: str, plan_digest: str) -> None:
+        """What else holds before a write of a request is sent. Another run's write that may or may not have happened stops
+        every other write of the request. A declared request sends only what is on its list, under the key it has there,
+        approved for that very list, by the run that holds the request, after what it waits for is verified."""
+        if self._beside_unsettled(rows, record.run_id, record.payload_key):
+            raise NotNow("request_unsettled")
+        declared = self.declared(record.request_key) if record.request_key else None
+        if declared is None:
+            if child_write_key or plan_digest:
+                raise NotNow("plan_changed")
+            return
+        if not child_write_key or plan_digest != declared.digest:
+            raise NotNow("plan_changed")
+        child = next((w for w in declared.writes if w.child_key == child_hash(child_write_key)), None)
+        if child is None or child.payload_key != record.payload_key:
+            raise RequestConflict("this write is not the one on record under its key")
+        if self._leases.get(record.request_key) != record.run_id:
+            raise NotNow("request_busy")
+        if any(child_status(rows, declared.writes[seq].payload_key)[0] != "verified" for seq in child.after):
+            raise NotNow("dependency_open")
 
     def settle(self, action_id: str, state: str, *, error_class: str = "", receipt: str = "", readback: str = "",
                evidence: tuple = (), approval_state: str = "", call_n: int = 0) -> ActionRecord:
@@ -516,8 +674,10 @@ class MemoryJournal:
             if state == WriteState.VERIFIED and not _proven(readback or record.readback,
                                                             tuple(record.evidence) + tuple(evidence)):
                 raise JournalError("nothing is verified without a read-back or a person's finding")
-            if state in (WriteState.REFUSED, WriteState.CANCELLED) and record.dispatched_at is None and bound_elsewhere(
-                    self.request_entries(record.request_key), record.payload_key, record.run_id):
+            # "plan_changed" stays: a listed write that reads differently today was not asked for as something else
+            if (state in (WriteState.REFUSED, WriteState.CANCELLED) and record.dispatched_at is None
+                    and error_class != "plan_changed"
+                    and bound_elsewhere(self.request_entries(record.request_key), record.payload_key, record.run_id)):
                 error_class = "request_conflict"    # whatever else turned it down, the id was used for something else
             if call_n and record.dispatched_at is None:     # on record before it was asked about: numbered by when given up
                 self._put(dataclasses.replace(record, call_n=call_n))
@@ -554,9 +714,97 @@ class MemoryJournal:
             record = self._rows[action_id]
             if record.dispatched_at is None or record.current_state not in OPEN:
                 raise JournalError("there is nothing open to reconcile")
+            if self._running(self._leases.get(record.request_key)):
+                raise JournalError("a run is working on this request")
             if record.current_state != WriteState.RECONCILIATION_REQUIRED:
                 self._change(action_id, WriteState.RECONCILIATION_REQUIRED)
             return self._change(action_id, outcome, evidence=(("person", by[:64]),))
+
+    # ------------------------------------------------------------------------------------------------ a declared request
+    def lease(self, request_key: str, run_id: str, *, owner_key: str) -> str:
+        """One run at a time works on a request: "" when that is now this one, else why not. A user who does not hold the
+        request is never given it. It lasts as long as the run does."""
+        with self._lock:
+            declared, rows = self.declared(request_key), self.request_entries(request_key)
+            holder = declared.owner_key if declared else rows[0].owner_key if rows else ""
+            if holder and holder != owner_key:
+                return "request_conflict"
+            other = self._leases.get(request_key)
+            if other != run_id and self._running(other):
+                return "request_busy"
+            self._leases[request_key] = run_id
+            return ""
+
+    def end_lease(self, run_id: str) -> None:
+        """For when a run is over however it ended: one that never closed is on record as interrupted."""
+        with self._lock:
+            run = self._runs.get(run_id)
+            if run is not None and run.status == "running":
+                self._put_run(dataclasses.replace(run, status="interrupted", completion=Completion.UNKNOWN))
+                self._for.pop(run_id, None)
+            self._leases = {key: held for key, held in self._leases.items() if held != run_id}
+
+    def _running(self, run_id: Optional[str]) -> bool:
+        run = self._runs.get(run_id or "")
+        return run is not None and run.status == "running"
+
+    def declare(self, *, run_id: str, request_key: str, principal_id: str, owner_key: str, mode: str, writes: tuple) -> tuple:
+        """The request's whole write list, on record with an entry for each write that has not been sent, in one change:
+        (the RequestRecord, {seq: entry}). A list that is not the one on record changes nothing and is refused:
+        RequestConflict for a write that is another one (a changed tool, target or argument under a key, or a key the list
+        does not have), NotNow("plan_changed") for the same writes in another shape or mode.
+
+        `writes`: of each, a mapping of child_write_key, intent_key, payload_key, tool_name, operation, permission, target
+        (what the entry calls it), resources, arguments (canonical JSON), after (places in this list), needs_step, call_n and
+        approval_state. The list keeps the arguments: the journal's file holds what the writes say."""
+        with self._lock:
+            if self._of_another_tenant(request_key):
+                raise TenantConflict("this request id is held by another tenant")
+            rows, found = self.request_entries(request_key), self.declared(request_key)
+            if (found.owner_key if found else rows[0].owner_key if rows else owner_key) != owner_key:
+                raise RequestConflict("this request id is held by another user")
+            if self._leases.get(request_key) != run_id or not self._running(run_id):
+                raise NotNow("request_busy")
+            listed = tuple(DeclaredWrite(
+                seq=seq, child_key=child_hash(w["child_write_key"]), child_write_key=w["child_write_key"],
+                payload_key=w["payload_key"], tool_name=w["tool_name"], operation=w["operation"], permission=w["permission"],
+                mode=mode, target=tuple(w["resources"]), arguments=w["arguments"], after=tuple(w["after"]),
+                needs_step=w["needs_step"])
+                for seq, w in enumerate(writes))
+            if len({w.child_key for w in listed}) != len(listed) or len({w.payload_key for w in listed}) != len(listed):
+                raise RequestConflict("a write is listed twice")
+            if found is None and rows:
+                raise RequestConflict("this request id was used without a write list")
+            plan = write_plan_digest(request_key, owner_key, mode, listed)
+            if found is not None:
+                known = {w.child_key: w.payload_key for w in found.writes}
+                if any(known.get(w.child_key) != w.payload_key for w in listed):
+                    raise RequestConflict("a write is not the one on record under its key")
+                if _identity(listed) != _identity(found.writes) or any(
+                        old.needs_step and not new.needs_step for old, new in zip(found.writes, listed)):
+                    raise NotNow("plan_changed")
+            made = {w.seq: self._new_record(
+                        intent_key=given["intent_key"], run_id=run_id, principal_id=principal_id, tool_name=w.tool_name,
+                        operation=w.operation, target=given["target"], call_n=given["call_n"], request_key=request_key,
+                        approval_state=given["approval_state"], payload_key=w.payload_key, owner_key=owner_key)
+                    for w, given in zip(listed, writes) if child_status(rows, w.payload_key)[0] == "not_sent"}
+            record = found or RequestRecord(request_key, len(self.releases(request_key)), run_id, owner_key, mode, listed, plan,
+                                            self._now())
+            requests = self._requests if found else self._requests + (record,)
+            entries = {entry.action_id: entry for entry in made.values()}
+            if self._on_write is not None:
+                for entry in entries.values():
+                    self._on_write(dataclasses.asdict(entry))
+            self._commit({**self._rows, **entries}, self._runs, requests=requests)          # one write: all of it, or none
+            self._rows.update(entries)
+            self._requests = requests
+            return record, made
+
+    def declared(self, request_key: str) -> Optional[RequestRecord]:
+        """The write list the request holds now: the one declared since its last release."""
+        with self._lock:
+            generation = len(self.releases(request_key))
+            return next((r for r in self._requests if r.request_key == request_key and r.generation == generation), None)
 
     # ------------------------------------------------------------------------------------------------ reading
     def get(self, action_id: str) -> Optional[ActionRecord]:
@@ -619,7 +867,26 @@ class MemoryJournal:
     def reservation(self, request_key: str) -> Reservation:
         with self._lock:
             entries, why = self._held(request_key)
-            return Reservation(len(self.releases(request_key)), entries, why)
+            held = Reservation(len(self.releases(request_key)), entries, why)
+            declared = self.declared(request_key)
+            if declared is None:
+                return held
+            found = [child_status(entries, w.payload_key)[0] for w in declared.writes]
+
+            def can_still_go(seq: int) -> bool:          # not sent, and nothing it waits for is closed or unconfirmed
+                return found[seq] == "not_sent" and all(
+                    found[dep] == "verified" or can_still_go(dep) for dep in declared.writes[seq].after)
+
+            if self._running(self._leases.get(request_key)):
+                status = "in_progress"
+            elif "blocking" in found:
+                status = "blocked"
+            elif all(state in ("verified", "unverified") for state in found):
+                status = "done"
+            else:
+                status = "resumable" if any(map(can_still_go, range(len(found)))) else "ended_incomplete"
+            return dataclasses.replace(held, status=status, mode=declared.mode, digest=declared.digest,
+                                       writes=tuple((w.seq, w.tool_name, state) for w, state in zip(declared.writes, found)))
 
     def releases(self, request_key: str = "") -> tuple:
         """Every release, oldest first; of one request when its key is given."""
@@ -703,10 +970,14 @@ class MemoryJournal:
             who = self._owners.get(run_id) or ("" if run is None else owner_hash(run.principal_id))
             refused = any(r.run_id == run_id and r.error_class == "request_conflict" for r in rows)
             put = {r.payload_key for r in rows if r.approval_state != "not_asked"}
+            declared = self.declared(request_key)
+            listed = None if declared is None else {w.payload_key for w in declared.writes}
             left: dict = {}
             for r in rows:
                 if r.run_id == run_id or r.payload_key in done or (_shadow(r) and r.payload_key in put):
                     continue
+                if listed is not None and r.payload_key not in listed and not _sent(r):
+                    continue                    # an attempt at something that is not on the list is no write of the request
                 if r.owner_key != who and r.payload_key not in mine:
                     continue                    # another user's write is shown only to a run that asked for that very write
                 if _sent(r):
@@ -771,5 +1042,6 @@ class MemoryJournal:
 
 
 __all__ = ["ActionRecord", "RunRecord", "ActionJournal", "MemoryJournal", "JournalError", "DuplicateIntent", "current_action", "intent_key",
-           "digest", "TenantConflict", "same_request_id", "owner_hash",
+           "digest", "TenantConflict", "same_request_id", "owner_hash", "NotNow", "DeclaredWrite", "RequestRecord", "child_status",
+           "child_hash", "write_plan_digest",
            "ReleaseRecord", "Reservation", "ReleaseRefused", "RELEASE_REASONS"]

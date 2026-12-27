@@ -4,9 +4,10 @@ One file holds the whole journal. Every change is written to a temporary file in
 over the old one, before the change counts: a crash leaves the old snapshot or the new one, never a part. One process holds a
 journal at a time, by an operating system lock that goes away with the process.
 
-The format is version 3, and 4 once the file holds a release: a reader that knows nothing of releases refuses it, rather than
-open it and drop them at its next write. Versions 1 and 2 held a request id under a user rather than a tenant. They are refused:
-read on, their request ids would match nothing and a retry could be sent again.
+The format is version 3, 4 once the file holds a release, and 5 once it holds a request's write list: a reader that knows
+nothing of releases or lists refuses it, rather than open it and drop them at its next write. Versions 1 and 2 held a request
+id under a user rather than a tenant. They are refused: read on, their request ids would match nothing and a retry could be
+sent again.
 
 A snapshot that can not be read is left exactly as it is and the journal does not open, so nothing can be written through it.
 Starting with an empty journal instead would forget which writes are open and let them be sent again, so that is a person's
@@ -24,6 +25,7 @@ from hermes_agent.journal import JournalError, MemoryJournal
 
 FORMAT, VERSION = "hermes-action-journal", 3     # 1 and 2 held a request id under a user: refused
 RELEASES_VERSION = 4                        # written once there is a release, and from then on
+REQUESTS_VERSION = 5                        # written once there is a write list, and from then on
 _REPLACE_TRIES = 5                          # Windows: a scanner may hold the old file for a moment
 
 
@@ -60,48 +62,52 @@ def _lock(path: str):
 
 
 def _read(path: str) -> tuple:
-    """(actions, runs, releases) of the snapshot; all empty when there is no file yet."""
+    """(actions, runs, releases, requests) of the snapshot; all empty when there is no file yet."""
     try:
         with open(path, "rb") as handle:
             data = handle.read()
     except FileNotFoundError:
-        return (), (), ()
+        return (), (), (), ()
     try:
         document = json.loads(data.decode("utf-8"))
-        if document["format"] != FORMAT or document["version"] not in (VERSION, RELEASES_VERSION):
+        if document["format"] != FORMAT or document["version"] not in (VERSION, RELEASES_VERSION, REQUESTS_VERSION):
             raise ValueError("not this format or version")
         body = document["body"]
         if hashlib.sha256(_canonical(body)).hexdigest() != document["sha256"]:
             raise ValueError("the checksum does not match")
         actions, runs = body["actions"], body["runs"]
-        if ("releases" in body) != (document["version"] == RELEASES_VERSION):
+        releases, requests = body.get("releases", []), body.get("requests", [])
+        fits = REQUESTS_VERSION if "requests" in body else RELEASES_VERSION if "releases" in body else VERSION
+        if document["version"] != fits:
             raise ValueError("the version does not fit what the file holds")
-        releases = body.get("releases", [])
         for rows, key in ((actions, "action_id"), (runs, "run_id")):
             if len({row[key] for row in rows}) != len(rows):
                 raise ValueError("an id appears twice")
     except (ValueError, KeyError, TypeError, UnicodeError) as error:
         raise JournalCorrupt(path, type(error).__name__ if isinstance(error, KeyError) else str(error)[:80]) from None
-    return tuple(actions), tuple(runs), tuple(releases)
+    return tuple(actions), tuple(runs), tuple(releases), tuple(requests)
 
 
 class FileJournal(MemoryJournal):
     """`MemoryJournal` that survives the process. Close it, or use it in a `with`, to let another open the same file."""
 
+    durable = True                                  # a change is flushed and fsynced before it counts
+
     def __init__(self, path, *, now: Callable[[], float] = time.time):
         self.path = os.path.abspath(os.fspath(path))
         self._handle = _lock(self.path + ".lock")
         try:
-            actions, runs, releases = _read(self.path)
+            actions, runs, releases, requests = _read(self.path)
             try:
-                super().__init__(actions, runs=runs, releases=releases, now=now)
+                super().__init__(actions, runs=runs, releases=releases, requests=requests, now=now)
             except (ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
                 raise JournalCorrupt(self.path, str(error)[:80]) from None
         except BaseException:
             self.close()
             raise
 
-    def _commit(self, rows: Mapping, runs: Mapping, releases: Optional[tuple] = None) -> None:
+    def _commit(self, rows: Mapping, runs: Mapping, releases: Optional[tuple] = None,
+                requests: Optional[tuple] = None) -> None:
         if self._handle is None:
             raise JournalError("the journal is closed")
         body = {"actions": [dataclasses.asdict(r) for r in rows.values()], "runs": [dataclasses.asdict(r) for r in runs.values()]}
@@ -109,6 +115,9 @@ class FileJournal(MemoryJournal):
         releases = self._releases if releases is None else releases
         if releases:
             body["releases"], version = [dataclasses.asdict(r) for r in releases], RELEASES_VERSION
+        requests = self._requests if requests is None else requests
+        if requests:
+            body["requests"], version = [dataclasses.asdict(r) for r in requests], REQUESTS_VERSION
         document = {"format": FORMAT, "version": version, "sha256": hashlib.sha256(_canonical(body)).hexdigest(), "body": body}
         folder, name = os.path.split(self.path)
         number, temporary = tempfile.mkstemp(prefix=name + ".", suffix=".tmp", dir=folder)
@@ -158,4 +167,4 @@ class FileJournal(MemoryJournal):
         self.close()
 
 
-__all__ = ["FileJournal", "JournalBusy", "JournalCorrupt", "FORMAT", "VERSION", "RELEASES_VERSION"]
+__all__ = ["FileJournal", "JournalBusy", "JournalCorrupt", "FORMAT", "VERSION", "RELEASES_VERSION", "REQUESTS_VERSION"]

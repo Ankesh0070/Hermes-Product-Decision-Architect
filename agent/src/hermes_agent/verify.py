@@ -113,6 +113,35 @@ class Wording:
                 raise ValueError(f"{name} is a tuple of words")
 
 
+REQUEST_MODES = ("best_effort", "approve_all_first", "atomic")
+
+
+@dataclass(frozen=True)
+class RequestPolicy:
+    """A planned run treats a request's writes as one ordered list. Without one, each write is treated by itself.
+
+    Every write has to be a `fixed_call` of the plan, and the whole list is on record before anything is sent. `mode`:
+    "best_effort" asks for each write just before it is sent; "approve_all_first" asks once, for the whole list, and stops at
+    the first write that is not accepted; "atomic" takes one write, of a tool whose WritePolicy says `transactional`. Nothing
+    is ever rolled back.
+
+    The journal keeps the list, each write with its arguments, and `PlannedAgent.resume` carries it out from there.
+    `on_declared(request_id, writes)` is handed it too (approval.PlannedWrite) before anybody is asked, for an application
+    that wants its own copy. If it raises, nothing is asked or sent. `plan_approver(principal, PlanApprovalRequest)` is
+    required by "approve_all_first"; only True is a yes."""
+    mode: str = "best_effort"
+    on_declared: Optional[Callable] = None
+    plan_approver: Optional[Callable] = None
+
+    def __post_init__(self):
+        if self.mode not in REQUEST_MODES:
+            raise ValueError(f"mode is one of {', '.join(REQUEST_MODES)}")
+        if not all(given is None or callable(given) for given in (self.on_declared, self.plan_approver)):
+            raise ValueError("on_declared and plan_approver are functions or None")
+        if self.mode == "approve_all_first" and self.plan_approver is None:
+            raise ValueError('"approve_all_first" needs a plan_approver')
+
+
 @dataclass(frozen=True)
 class VerificationPolicy:
     """Giving an agent one of these turns the checks on. `report` changes no stop. `enforce` does not deliver an answer that
@@ -140,6 +169,7 @@ class VerificationPolicy:
     # the tenant of an application that declares it has only one: a caller who names none is of this one, and a caller who
     # names another is turned down. "" declares nothing
     single_tenant: str = ""
+    requests: Optional[RequestPolicy] = None              # None: each write by itself
 
     def __post_init__(self):
         if self.mode not in ("report", "enforce"):
@@ -176,6 +206,13 @@ class VerificationPolicy:
                 for name in ("open_run", "close_run", "request", "dispatch", "settle", "claim", "open_actions", "entries",
                              "request_entries", "carried", "reserve", "answered", "held_by_another_tenant")):
             raise ValueError("journal is an ActionJournal or None")
+        if self.requests is not None:
+            if not isinstance(self.requests, RequestPolicy):
+                raise ValueError("requests is a RequestPolicy or None")
+            if getattr(self.journal, "durable", False) is not True or not all(
+                    callable(getattr(self.journal, name, None))
+                    for name in ("lease", "end_lease", "declare", "declared", "run_record", "reservation")):
+                raise ValueError("requests needs an ActionJournal that outlasts the process: hermes_store.FileJournal is one")
         key = self.tenant_key
         if not isinstance(key, str) or (key and (key == "id" or not FIELD_NAME.fullmatch(key))):
             raise ValueError("tenant_key is the name of a field, or \"\"")

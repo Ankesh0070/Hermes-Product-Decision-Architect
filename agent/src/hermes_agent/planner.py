@@ -14,8 +14,14 @@ same output guard, and one set of counters for the whole run. What the plan adds
   * a step's result is cleaned, redacted and screened before another call may read it; one that is withheld is not handed on;
   * every copy of a result, a title or the goal into a later call counts against `max_chars`, before that call is made;
   * the final answer is told which steps did not produce a usable result, and `RunResult.ok` is False when any did not.
+
+Under a RequestPolicy (verify.py) the plan's writes are one request's ordered list. Every write is a literal call, the list is on
+record before the first of them is sent, one run at a time works on a request id, and `resume` carries out what is left of a
+list. What was accepted is never sent again, and a write nothing says the end of is read back and never sent again: until that
+read-back or a person settles it, no other write of the request is sent.
 """
 import dataclasses
+import hashlib
 import json
 import secrets
 from types import MappingProxyType
@@ -24,11 +30,14 @@ from typing import Any, Callable, Optional
 from secbase.core import envelope, events, outputguard, redaction, screening
 from secbase.core.tools import ToolRunner
 
-from .approval import ApprovalRequest, Approver, PlanPolicy, approval_payload, binding_of
-from .effects import WriteState
-from .identity import log_id
-from .loop import BASE_PROMPT, CLAIMS_PROMPT, Agent, _State
-from .plan import Plan, PlanError, PlanStep, arguments_fit, bound_paths, build_plan, parse_document
+from .approval import (ApprovalRequest, Approver, PlanApprovalRequest, PlannedWrite, PlanPolicy, approval_payload, binding_of)
+from .contracts import ProbeOutcome
+from .effects import ALREADY_DONE, BLOCKING, WriteState
+from .identity import TENANT_CONFLICT, log_id
+from .journal import NotNow, RequestConflict, TenantConflict, child_status, owner_hash
+from .loop import ALREADY_TEXT, BASE_PROMPT, CLAIMS_PROMPT, Agent, _State
+from .plan import (VERSION, Plan, PlanError, PlanStep, _check_approval_text, _ordered, arguments_fit, bound_paths, build_plan,
+                   intent_arguments, parse_document)
 from .types import Message, RunResult, Stop, Turn
 
 PLAN_REJECTED = "PLAN_REJECTED"                # events: codes, step numbers and registered tool names only
@@ -57,15 +66,26 @@ FINAL_INSTRUCTIONS = (
     "what it returned or that it was checked. A step whose status is call_failed returned nothing; its effect is unknown, so "
     "claim neither success nor that nothing changed. For any other status that is not ok, say that this part was not completed.")
 PLAN_RETRY_TEXT = "That plan was not accepted. Reply with one simpler plan: a single JSON object in the described format."
+RESUME_GOAL = "Carry out what is left of this request"        # `resume` has no model, so no goal of its own
+
+
+def _on_record(record: Any) -> tuple:
+    """The PlannedWrite list of a declared request (journal.RequestRecord), from what the journal holds and nothing else."""
+    keys = [w.child_write_key for w in record.writes]
+    return tuple(PlannedWrite(w.child_write_key, w.tool_name, json.loads(w.arguments), tuple(keys[seq] for seq in w.after))
+                 for w in record.writes)
 
 
 class PlannedAgent(Agent):
     """`run` has the same signature and result type as `Agent.run`."""
 
+    _declares_writes = True
+
     def __init__(self, model: Callable[[str, tuple, tuple], Turn], runner: ToolRunner, *, approver: Optional[Approver] = None,
                  policy: PlanPolicy = PlanPolicy(), system_prompt: str = BASE_PROMPT, **kwargs):
         super().__init__(model, runner, system_prompt=system_prompt, **kwargs)
         self.approver, self.policy = approver, policy
+        self._requests = None if self.verification is None else self.verification.requests
         gated = [n for n in sorted(self.execution.read_only_tools)
                  if (tool := runner.registry.get(n)) is not None and policy.needs_approval(tool.permission)]
         if gated:
@@ -92,15 +112,74 @@ class PlannedAgent(Agent):
         if refused:
             return self._turn_away(self._begin(principal, cid, pid), refused, cid, pid)
         st = self._begin(principal, cid, pid, of_request)
+        try:
+            return self._planned(st, principal, task, request_id, cancel, cid, pid)
+        finally:
+            self._end_lease(st, cid, pid)
+
+    def resume(self, principal: Any, writes: Any = None, *, request_id: str, correlation_id: str = "",
+               cancel: Optional[Callable[[], bool]] = None) -> RunResult:
+        """Carry out what is left of a declared request. Its write list is read from the journal, so nothing the run that
+        declared it held in memory is needed. `writes`, when given, is what the application holds as the list (as
+        `on_declared` handed it out) and has to be the one on record. No model is called. What was accepted is not sent
+        again. Nor is a write that waits for a step that is no write (a read, reasoning): `resume` runs no such step, so a new
+        run is what sends it."""
+        if self._requests is None:
+            raise ValueError("resume needs a VerificationPolicy with a RequestPolicy")
+        if not isinstance(request_id, str) or not request_id:
+            raise ValueError("resume needs the request id")
+        if writes is not None:
+            writes = tuple(writes)
+            if not writes or not all(isinstance(w, PlannedWrite) for w in writes):
+                raise ValueError("writes is a list of PlannedWrite, the whole of the request's, or None")
+        of_request, refused = self._of_request(principal, request_id)
+        cid = correlation_id or events.new_correlation_id()
+        pid = log_id(principal)
+        refused = refused or self._held_elsewhere(of_request, cid, pid)
+        if refused:
+            return self._turn_away(self._begin(principal, cid, pid), refused, cid, pid)
+        st = self._begin(principal, cid, pid, of_request)
+        try:
+            word, record = self._take_request(st, cid, pid), None
+            if not word:
+                try:
+                    record = self._journal.declared(st.request_key)
+                    word = "" if record is not None else "unknown_request"
+                except Exception:                                        # noqa: BLE001
+                    self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
+                    word, st.unrecorded = "journal", True
+            if word:
+                return self._refused(st, word, cid, pid)
+            st.resumed = record
+            if writes is None:
+                writes, st.from_record = _on_record(record), True
+            try:
+                plan = self._plan_of(principal, writes)
+            except PlanError as err:
+                self._event(PLAN_REJECTED, cid, pid, reason=err.code, attempt=1)
+                return self._verified(st, self._finish(st, Stop.PLAN_REJECTED, err.code, cid, pid), cid, pid)
+            return self._carry_out(st, principal, plan, "", (), cancel, cid, pid)
+        finally:
+            self._end_lease(st, cid, pid)
+
+    def _planned(self, st: _State, principal: Any, task: Any, request_id: str, cancel, cid: str,
+                 pid: Optional[str]) -> RunResult:
         safe, why = self._prepare_task(task, cid, pid)
         if safe is None:
             return self._verified(st, self._finish(st, Stop.REFUSED, why, cid, pid), cid, pid)
         st.task = safe
+        word = self._take_request(st, cid, pid)
+        if word and word != "request_conflict":       # a user who does not hold the request is turned down with the list
+            return self._refused(st, word, cid, pid)
         specs = self._tool_specs(principal)
         plan, stop = self._make_plan(st, safe, specs, cancel, cid, pid)
         if stop:
             return self._verified(st, self._finish(st, stop[0], stop[1], cid, pid), cid, pid)
+        return self._carry_out(st, principal, plan, safe, specs, cancel, cid, pid, request_id)
 
+    def _carry_out(self, st: _State, principal: Any, plan: Plan, safe: str, specs: tuple, cancel, cid: str,
+                   pid: Optional[str], request_id: str = "") -> RunResult:
+        """The steps of an accepted plan, and for a run with a task (`safe`) the final answer."""
         outcomes: list = []
         results: dict = {}
         run_id = secrets.token_hex(16)                  # ours, not the caller's correlation id: that one may repeat
@@ -116,16 +195,41 @@ class PlannedAgent(Agent):
             st.missing = any(self._only_writes(step) and step.number not in st.journaled for step in plan.order)
             return self._verified(st, result, cid, pid, plan.order)
 
+        if self._requests is not None:
+            st.halted = self._declare(st, principal, plan, cid, pid)
+            if not st.halted and safe:                     # `resume` was given the list: there is nobody to hand it to
+                st.halted = self._hand_out(st, plan, request_id, cid, pid)
+            if not st.halted and st.write_plan:
+                st.halted = self._take_stock(st, principal, plan, cancel, cid, pid)
+            if st.halted:
+                return ended(self._finish(st, Stop.REFUSED, st.halted, cid, pid))
+
         for step in plan.order:
             over = self._over(st, cancel)
             if over:
                 return ended(self._finish(st, over[0], over[1], cid, pid))
-            status, result, stop = self._run_step(st, principal, plan, step, safe, specs, results, cancel, cid, pid, run_id)
+            self._ask_for_plan(st, principal, plan, step, cancel, cid, pid, run_id)
+            if step.number in st.settled:                                # nothing is to be sent for this step
+                status, stop = st.settled[step.number], None
+                result = ALREADY_TEXT if status == "ok" else ""
+                self._trace(st, "step", "", status, len(result), self.clock(), step.number)
+            else:
+                status, result, stop = self._run_step(st, principal, plan, step, safe, specs, results, cancel, cid, pid,
+                                                      run_id)
+                if not stop:
+                    self._halt_after(st, plan, step, cid, pid)
             outcomes.append((step.id, status))
             if status == "ok":
                 results[step.id] = result
             if stop:
                 return ended(self._finish(st, stop[0], stop[1], cid, pid))
+
+        if not safe:                       # `resume`: the answer is composed from the journal, with no model to write one
+            st.unfinished = unfinished()
+            answer = ended(self._finish(st, Stop.DONE, "", cid, pid))
+            if any(status != "ok" for _id, status in outcomes):
+                answer = dataclasses.replace(answer, detail="incomplete")
+            return answer
 
         status_of = dict(outcomes)
         report = [{"id": s.id, "title": s.title, "status": status_of[s.id], "result": results.get(s.id, "")} for s in plan.order]
@@ -180,7 +284,7 @@ class PlannedAgent(Agent):
                              approval_state="denied" if asked == "denied" else asked, **number)
                 continue
             state = WriteState.CANCELLED if stop == Stop.CANCELLED else WriteState.REFUSED
-            why = "cancelled" if state == WriteState.CANCELLED else status.get(step.id, "stopped")
+            why = "cancelled" if state == WriteState.CANCELLED else st.halted or status.get(step.id, "stopped")
             self._settle(action, state, cid, pid, error_class=why if why != "ok" else "stopped",
                          approval_state="" if held and asked == "granted" else "not_asked", **number)
 
@@ -203,7 +307,8 @@ class PlannedAgent(Agent):
         tools = {name: registry.get(name) for name in registry.names}
         gated = frozenset(n for n, t in tools.items() if self.policy.needs_approval(t.permission))
         usable = frozenset(s["name"] for s in specs)
-        listed = [{**s, "use": "fixed_call"} if s["name"] in gated else s for s in specs]
+        literal = gated if self._requests is None else gated | {name for name in tools if self._journals(name)}
+        listed = [{**s, "use": "fixed_call"} if s["name"] in literal else s for s in specs]
         transcript = [Message("user", envelope.render({"task": safe, "tools": listed}))]
         code = ""
         for attempt in range(1, self.limits.max_plan_retries + 2):
@@ -218,6 +323,7 @@ class PlannedAgent(Agent):
                     raise PlanError("tool_call_in_plan")
                 plan = build_plan(parse_document(text, self.limits.max_plan_chars), tools=tools, usable=usable, gated=gated,
                                   limits=self.limits, profile=self.profile, approval_text=self.policy.approval_text)
+                self._check_request_plan(plan, tools)
             except PlanError as err:
                 code = err.code
                 self._event(PLAN_REJECTED, cid, pid, reason=code, attempt=attempt)
@@ -229,6 +335,316 @@ class PlannedAgent(Agent):
                 self._trace(st, "plan", "", "accepted", len(text), began)
                 return plan, None
         return None, (Stop.PLAN_REJECTED, code)
+
+    # ------------------------------------------------------------------------------------------------ a request's writes
+    def _writes_of(self, plan: Plan) -> tuple:
+        """The steps that write, in the order they are sent."""
+        return tuple(s for s in plan.order if s.kind == "fixed_call" and self._journals(s.call_name))
+
+    def _check_request_plan(self, plan: Plan, tools: dict) -> None:
+        """What a request's plan has to be, besides an accepted one, before anybody is asked and before anything is sent."""
+        if self._requests is None:
+            return
+        if any(self._journals(name) for step in plan.order if step.kind == "tool" for name in step.tools):
+            raise PlanError("undeclared_write")                   # a write the list would not hold
+        writes, mode = self._writes_of(plan), self._requests.mode
+        if mode == "approve_all_first":                           # a person reads every write, one that runs unasked included
+            _check_approval_text(plan.goal, plan.steps, frozenset(s.call_name for s in writes), tools, self.policy.approval_text)
+        if mode == "atomic" and writes:
+            contract = self._contracts.get(writes[0].call_name)
+            if len(writes) != 1 or contract is None or contract.write is None or not contract.write.transactional:
+                raise PlanError("atomic_unsupported", final=True)
+
+    def _plan_of(self, principal: Any, writes: tuple) -> Plan:
+        """The plan `resume` carries out: the list's writes as literal calls, held to every rule a model's plan is held to."""
+        registry = self.runner.registry
+        tools = {name: registry.get(name) for name in registry.names}
+        gated = frozenset(n for n, t in tools.items() if self.policy.needs_approval(t.permission))
+        usable = frozenset(s["name"] for s in self._tool_specs(principal))
+        document = {"version": VERSION, "goal": RESUME_GOAL, "steps": [
+            {"id": w.child_write_key, "title": w.child_write_key, "kind": "fixed_call",
+             "call": {"name": w.tool, "arguments": dict(w.arguments)}} for w in writes]}
+        plan = build_plan(document, tools=tools, usable=usable, gated=gated, limits=self.limits, profile=self.profile,
+                          approval_text=self.policy.approval_text)
+        if not all(self._journals(w.tool) for w in writes):
+            raise PlanError("not_a_write")
+        # what waits for what is set here: a list's write may wait for more others than a model's step may name
+        steps = tuple(dataclasses.replace(s, depends_on=tuple(sorted(w.after))) for s, w in zip(plan.steps, writes))
+        _ordered(steps)                                        # raises for a key that is not in the list, and for a cycle
+        waits = json.dumps([plan.hash, [[s.id, list(s.depends_on)] for s in steps]])
+        plan = Plan(plan.goal, steps, steps, hashlib.sha256(waits.encode("utf-8")).hexdigest())
+        self._check_request_plan(plan, tools)
+        return plan                        # in the order given: one that is not the order on record is refused as changed
+
+    def _take_request(self, st: _State, cid: str, pid: Optional[str]) -> str:
+        """One run at a time works on a request id: "" when this one now does, else why not."""
+        if self._requests is None or not st.request_key or st.caller is None:
+            return ""
+        try:
+            return self._journal.lease(st.request_key, st.run_id, owner_key=owner_hash(st.principal_key))
+        except Exception:                                        # noqa: BLE001
+            self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
+            st.unrecorded = True
+            return "journal"
+
+    def _end_lease(self, st: _State, cid: str, pid: Optional[str]) -> None:
+        if self._requests is None or not st.request_key:
+            return
+        try:
+            self._journal.end_lease(st.run_id)
+        except Exception:                                        # noqa: BLE001 - a restart ends it too
+            self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
+
+    def _refused(self, st: _State, word: str, cid: str, pid: Optional[str]) -> RunResult:
+        """The whole request is not carried out, before any step: one fixed word says why."""
+        st.halted = word
+        return self._verified(st, self._finish(st, Stop.REFUSED, word, cid, pid), cid, pid)
+
+    def _declare(self, st: _State, principal: Any, plan: Plan, cid: str, pid: Optional[str]) -> str:
+        """The request's write list on record, with an entry for each write not yet sent, before anything is sent. "" when it
+        is, else the word the whole request is refused with."""
+        writes = self._writes_of(plan)
+        if not writes:
+            return ""
+        if not st.request_key:
+            return "request_id_required"
+        if not st.run_recorded or st.caller is None:
+            st.unrecorded = True
+            return "journal"
+        place = {step.id: seq for seq, step in enumerate(writes)}
+        behind: dict = {}                                  # step id -> the writes it waits for, directly or through others
+        gates: dict = {}                                   # step id -> the steps that are no write, the same way
+        for step in _ordered(plan.steps):
+            behind[step.id] = set().union(*(behind[dep] | ({dep} if dep in place else set()) for dep in step.depends_on))
+            gates[step.id] = set().union(*(gates[dep] | (set() if dep in place else {dep}) for dep in step.depends_on))
+        # does a write wait for such a step on its own, not only through a write before it? `resume` has no such step in its
+        # plan, so there the record says
+        on_record = {} if st.resumed is None else {w.child_write_key: w.needs_step for w in st.resumed.writes}
+        try:
+            listed = []
+            for seq, step in enumerate(writes):
+                tool = self.runner.registry.get(step.call_name)
+                contract = self._contracts.get(step.call_name)
+                write = None if contract is None else contract.write
+                operation = (write.operation if write else "") or step.call_name
+                key, payload = self._intent(st, step.call_name, step.arguments(), contract, operation)
+                gated = self.policy.needs_approval(tool.permission) or self._requests.mode == "approve_all_first"
+                listed.append({"child_write_key": step.id, "intent_key": key, "payload_key": payload,
+                               "tool_name": step.call_name, "operation": operation, "permission": tool.permission,
+                               "target": self._target(step.call_name, step.arguments()),
+                               "resources": self._written(tool, contract, intent_arguments(tool, step.arguments())),
+                               "arguments": step.call_arguments,
+                               "after": sorted(place[dep] for dep in behind[step.id]), "call_n": seq + 1,
+                               "needs_step": on_record.get(step.id, bool(
+                                   gates[step.id] - set().union(*(gates[dep] for dep in behind[step.id])))),
+                               "approval_state": "pending_approval" if gated else "not_required"})
+            # the fingerprint holds the tool, operation, target, arguments and roots; `declare` compares the rest
+            if st.from_record and [w.payload_key for w in st.resumed.writes] != [g["payload_key"] for g in listed]:
+                return "plan_changed"      # what is on record reads as another write today: a tool or its contract changed
+            record, made = self._journal.declare(
+                run_id=st.run_id, request_key=st.request_key, principal_id=st.principal_key[:64],
+                owner_key=owner_hash(st.principal_key), mode=self._requests.mode, writes=tuple(listed))
+        except TenantConflict:
+            self._event(events.AUTHZ_DENIED, cid, pid, reason="request", why=TENANT_CONFLICT)
+            st.denied = TENANT_CONFLICT
+            return TENANT_CONFLICT
+        except RequestConflict:
+            return "request_conflict"
+        except NotNow as err:
+            return err.word
+        except Exception:                                        # noqa: BLE001 - what is not on record is not sent
+            self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
+            st.unrecorded = True
+            return "journal"
+        st.write_plan = record.digest
+        for seq, step in enumerate(writes):
+            st.child_keys[step.number] = step.id
+            st.payloads[step.number] = listed[seq]["payload_key"]
+            if seq in made:
+                st.ahead[step.number] = made[seq]
+                st.journaled.add(step.number)
+        return ""
+
+    def _hand_out(self, st: _State, plan: Plan, request_id: str, cid: str, pid: Optional[str]) -> str:
+        """The declared list, to the application that wants to keep it. One that can not keep it has nothing sent."""
+        if not st.write_plan or self._requests.on_declared is None:
+            return ""
+        writes = self._writes_of(plan)
+        place = {step.id for step in writes}
+        behind: dict = {}
+        for step in plan.order:
+            behind[step.id] = set().union(*(behind[dep] | ({dep} if dep in place else set()) for dep in step.depends_on))
+        try:
+            self._requests.on_declared(request_id, tuple(
+                PlannedWrite(s.id, s.call_name, s.arguments(), tuple(w.id for w in writes if w.id in behind[s.id]))
+                for s in writes))
+        except Exception:                                        # noqa: BLE001
+            self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_declared")
+            return "not_saved"
+        return ""
+
+    def _take_stock(self, st: _State, principal: Any, plan: Plan, cancel, cid: str, pid: Optional[str]) -> str:
+        """Before anything is sent: where each write of the list stands, after reading back those nothing says the end of.
+        Settles the steps for which nothing is to be sent. "", or the word the request is refused with."""
+        writes = self._writes_of(plan)
+        try:
+            rows = self._journal.request_entries(st.request_key)
+        except Exception:                                        # noqa: BLE001 - what can not be read is not ruled out
+            self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
+            st.unrecorded = True
+            return "journal"
+        found = {}
+        for step in writes:
+            state, sent = child_status(rows, st.payloads[step.number])
+            found[step.number] = self._read_back(st, principal, step, sent, cancel, cid, pid) if state == "blocking" else state
+        blocked = "blocking" in found.values()
+        stuck = self._out_of_reach(st, writes, found)
+        for place, step in enumerate(writes):
+            number, state = step.number, found[step.number]
+            if state == "verified":                           # said to be done, from the record
+                action = self._request_write(st, step.call_name, step.arguments(), number, cid, pid)
+                if action is not None:
+                    self._settle(action, WriteState.REFUSED, cid, pid, error_class=ALREADY_DONE, approval_state="not_asked")
+                st.settled[number] = "ok"
+            elif state != "not_sent":                         # the entry that sent it says what became of it
+                st.journaled.add(number)
+                st.settled[number] = "call_failed" if state == "failed" else "not_confirmed"
+            elif blocked or place in stuck:
+                self._refuse_write(st, step, "request_unsettled" if blocked else stuck[place], cid, pid)
+                st.settled[number] = "call_refused"
+        return ""
+
+    def _out_of_reach(self, st: _State, writes: tuple, found: dict) -> dict:
+        """{place in the list: why} for the writes a `resume` can not send: it carries out writes only, so one that waits for
+        another kind of step is left for a new run, and so is what waits for that one."""
+        stuck: dict = {}
+        if st.resumed is None:
+            return stuck
+        for place, (step, on_record) in enumerate(zip(writes, st.resumed.writes)):
+            if found[step.number] != "not_sent":
+                continue
+            if on_record.needs_step:
+                stuck[place] = "run_needed"
+            elif stuck.keys() & set(on_record.after):
+                stuck[place] = "dependency_open"
+            elif stuck and self._requests.mode == "approve_all_first":      # it stops at the first write that does not go
+                stuck[place] = "request_halted"
+        return stuck
+
+    def _read_back(self, st: _State, principal: Any, step: PlanStep, sent: tuple, cancel, cid: str, pid: Optional[str]) -> str:
+        """A write sent earlier that nothing says the end of. It is read back once, never sent: "verified" when the read-back
+        confirms it, else "blocking". A read-back that does not find it settles nothing: a person does that (reconcile)."""
+        contract = self._contracts.get(step.call_name)
+        open_ = [e for e in sent if e.current_state in BLOCKING]
+        if self._requests.mode == "atomic" and any(e.current_state == WriteState.PARTIALLY_COMPLETED for e in open_):
+            return "blocking"             # a tool declared transactional did a part: that is for a person to look at
+        for entry in open_:
+            if entry.current_state != WriteState.RECONCILIATION_REQUIRED:
+                self._settle(entry, WriteState.RECONCILIATION_REQUIRED, cid, pid)
+        seen = ProbeOutcome.STILL_UNKNOWN
+        if contract is not None and contract.probe is not None:
+            seen = self._probe(st, principal, contract, step.arguments(), cancel, cid, pid, step.number,
+                               before=step.call_name + "\x00" + step.call_arguments)
+        if seen != ProbeOutcome.CONFIRMED_DONE:
+            return "blocking"
+        now = [self._settle(e, WriteState.VERIFIED, cid, pid, readback="passed", evidence=(("readback", "passed"),))
+               for e in open_]
+        return "verified" if all(state == WriteState.VERIFIED for state in now) else "blocking"
+
+    def _refuse_write(self, st: _State, step: PlanStep, word: str, cid: str, pid: Optional[str]) -> None:
+        """A declared write that is not going to be sent by this run."""
+        action = st.ahead.pop(step.number, None)
+        if action is not None:
+            asked = st.approvals.get(step.number, "")
+            self._settle(action, WriteState.REFUSED, cid, pid, error_class=word,
+                         approval_state="" if asked == "granted" else asked or "not_asked")
+
+    def _preflight(self, st: _State, principal: Any, step: PlanStep, cancel) -> str:
+        """Why this write could not be sent, as far as that can be told before a person is asked; "" when nothing says so."""
+        tool = self.runner.registry.get(step.call_name)
+        if not self._may_use(principal, step.call_name):
+            return "not_authorised"
+        if not arguments_fit(tool, step.arguments()):
+            return "bad_arguments"
+        if bound_paths(tool, step.arguments()) is None:
+            return "ambiguous_path"
+        if step.call_name + "\x00" + step.call_arguments in st.unknown:
+            return "unknown_outcome"
+        contract = self._contracts.get(step.call_name)
+        return self._refused_by_checks(st, principal, step.call_name, contract, step.arguments(),
+                                       self._resources(contract, step.arguments()), self._read_only(tool), cancel)
+
+    def _ask_for_plan(self, st: _State, principal: Any, plan: Plan, step: PlanStep, cancel, cid: str, pid: Optional[str],
+                      run_id: str) -> None:
+        """"approve_all_first": one yes for every write still to be sent, asked when the first of them is about to go."""
+        if (not st.write_plan or st.plan_asked or self._requests.mode != "approve_all_first"
+                or step.number not in st.child_keys or step.number in st.settled):
+            return
+        st.plan_asked = True
+        writes = self._writes_of(plan)
+        pending = [s for s in writes if s.number not in st.settled]
+        refused = {s.number: why for s in pending if (why := self._preflight(st, principal, s, cancel))}
+        if refused:                                                      # one that can not go: none goes
+            for s in pending:
+                self._refuse_write(st, s, refused.get(s.number, "request_halted"), cid, pid)
+                st.settled[s.number] = "call_refused"
+            return
+        shown: dict = {}
+        began = self.clock()
+        for s in pending:
+            tool = self.runner.registry.get(s.call_name)
+            shown[s.number] = (tool, self._asked_about(principal, plan, s, tool, run_id, self._bound(st)))
+            self._event(APPROVAL_REQUESTED, cid, pid, step=s.number, tool=s.call_name)
+
+        def changed() -> bool:
+            return any(self.runner.registry.get(s.call_name) is not shown[s.number][0]
+                       or self._asked_about(principal, plan, s, shown[s.number][0], run_id, self._bound(st)) != shown[s.number][1]
+                       for s in pending)
+
+        answer = False
+        if all(payload for _tool, payload in shown.values()):
+            request = PlanApprovalRequest(
+                self._requests.mode, st.write_plan,
+                tuple(self._request_of(st, plan, s, shown[s.number][0], shown[s.number][1]) for s in pending),
+                tuple(st.child_keys[s.number] for s in writes if st.settled.get(s.number) in ("ok", "not_confirmed")),
+                tuple(st.child_keys[s.number] for s in writes if st.settled.get(s.number) == "call_failed"))
+            try:
+                answer = self._requests.plan_approver(principal, request) is True
+            except Exception:                                            # noqa: BLE001 - an approver that fails has not approved
+                answer = False
+        stale = answer and changed()
+        if stale:
+            answer = False
+        outcome = "stale" if stale else "granted" if answer else "denied"
+        recorded = True
+        for s in pending:
+            st.approvals[s.number] = outcome
+            recorded = self._record_answer(st, s, cid, pid) and recorded
+            self._event(APPROVAL_STALE if stale else APPROVAL_GRANTED if answer else APPROVAL_DENIED, cid, pid,
+                        step=s.number, tool=s.call_name)
+            self._trace(st, "approval", s.call_name, outcome, 0, began, s.number)
+        if answer and recorded:
+            st.plan_yes = shown
+            return
+        for s in pending:
+            self._refuse_write(st, s, outcome if not answer else "journal", cid, pid)
+            st.settled[s.number] = "not_approved" if not answer else "call_refused"
+
+    def _halt_after(self, st: _State, plan: Plan, step: PlanStep, cid: str, pid: Optional[str]) -> None:
+        """"approve_all_first": after a write that was not accepted, none of the ones still to go is sent."""
+        if not st.write_plan or self._requests.mode != "approve_all_first" or step.number not in st.child_keys:
+            return
+        try:
+            state = child_status(self._journal.request_entries(st.request_key), st.payloads[step.number])[0]
+        except Exception:                                        # noqa: BLE001 - what can not be read did not go through
+            self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
+            state = ""
+        if state in ("verified", "unverified"):
+            return
+        for later in self._writes_of(plan):
+            if later.number != step.number and later.number in st.ahead and later.number not in st.settled:
+                self._refuse_write(st, later, "request_halted", cid, pid)
+                st.settled[later.number] = "call_refused"
 
     # ------------------------------------------------------------------------------------------------ one step
     def _run_step(self, st: _State, principal: Any, plan: Plan, step: PlanStep, safe: str, specs: tuple, results: dict, cancel,
@@ -328,16 +744,23 @@ class PlannedAgent(Agent):
                 over = self._over(st, cancel)
                 if over:
                     return "stopped", "", over
-        if not refuse and self.policy.needs_approval(tool.permission):
+        if not refuse and step.number in st.plan_yes:                 # "approve_all_first": said yes to with the whole list
+            then, payload = st.plan_yes[step.number]
+            if tool is not then or self._asked_about(principal, plan, step, tool, run_id, self._bound(st)) != payload:
+                refuse, st.approvals[step.number] = "stale", "stale"
+                self._event(APPROVAL_STALE, cid, pid, step=step.number, tool=step.call_name)
+        elif not refuse and self.policy.needs_approval(tool.permission):
             if bound_paths(tool, step.arguments()) is None:           # a link may have appeared since the plan was accepted
                 refuse = "ambiguous_path"
             else:
                 refuse, ask = self._reserve(st, step, cid, pid)
                 if ask:
                     approved = self._approved(st, principal, plan, step, tool, cid, pid, run_id)
-                    self._record_answer(st, step, cid, pid)
+                    recorded = self._record_answer(st, step, cid, pid)
                     if not approved:
                         return "not_approved", "", None
+                    if st.write_plan and not recorded:   # a declared write does not go on a yes that is not on record
+                        refuse = "journal"
         # deciding takes time and the caller may have given up: _call_tool looks at cancel and the clock again before it runs
         stop, _message, outcome, result = self._call_tool(st, principal, step.call_name, step.arguments(), sig, cancel, cid, pid,
                                                           step.number, (step.call_name,), refuse)
@@ -350,6 +773,8 @@ class PlannedAgent(Agent):
         """Under a request id the write is on record before a person is asked about it: that holds the id for it. (the word
         the write is refused with or "", whether to ask a person). Nobody is asked about a write that is refused, or about
         one this request already sent: the journal does not send it again and says what became of it."""
+        if st.write_plan and step.number in st.ahead:          # on record since the list was declared
+            return "", True
         if not st.request_key or not self._journals(step.call_name):
             return "", True
         action = self._request_write(st, step.call_name, step.arguments(), step.number, cid, pid, reserve=True)
@@ -360,16 +785,19 @@ class PlannedAgent(Agent):
             return action.error_class, False
         return "", True
 
-    def _record_answer(self, st: _State, step: PlanStep, cid: str, pid: Optional[str]) -> None:
-        """On the reserved entry, as soon as it is in. An answer that can not be written changes nothing that is sent."""
+    def _record_answer(self, st: _State, step: PlanStep, cid: str, pid: Optional[str]) -> bool:
+        """On the reserved entry, as soon as it is in. False when it could not be written: that stops a declared write, and
+        changes nothing else."""
         action = st.ahead.get(step.number)
         if action is None:
-            return
+            return True
         answer = st.approvals[step.number]
         try:
             self._journal.answered(action.action_id, "approved" if answer == "granted" else answer)
         except Exception:                                        # noqa: BLE001
             self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
+            return False
+        return True
 
     def _request_write(self, st: _State, name: str, arguments: dict, step: int, cid: str, pid: Optional[str],
                        reserve: bool = False):
@@ -379,7 +807,11 @@ class PlannedAgent(Agent):
             return action
         return super()._request_write(st, name, arguments, step, cid, pid, reserve)
 
-    def _asked_about(self, principal: Any, plan: Plan, step: PlanStep, tool: Any, run_id: str) -> str:
+    def _bound(self, st: _State) -> dict:
+        """What an approval is also bound to under a RequestPolicy: the mode and the whole write list."""
+        return {"mode": self._requests.mode, "write_plan": st.write_plan} if st.write_plan else {}
+
+    def _asked_about(self, principal: Any, plan: Plan, step: PlanStep, tool: Any, run_id: str, bound: dict) -> str:
         """The document an approval is bound to, built from what would run now; "" when it can not be built. The caller is named
         the way the runner names it (its private `_principal_id`, secbase being in the same repository)."""
         try:
@@ -389,27 +821,30 @@ class PlannedAgent(Agent):
             return approval_payload(run=run_id, principal=str(self.runner._principal_id(principal)), plan_hash=plan.hash,
                                     step_id=step.id, step_number=step.number, goal=plan.goal, title=step.title,
                                     tool=step.call_name, permission=tool.permission, arguments_json=step.call_arguments,
-                                    paths=paths)
+                                    paths=paths, **bound)
         except Exception:                                                # noqa: BLE001 - nothing to bind to is not approval
             return ""
 
+    def _request_of(self, st: _State, plan: Plan, step: PlanStep, tool: Any, payload: str) -> ApprovalRequest:
+        return ApprovalRequest(plan.hash, step.id, step.number, plan.goal, step.title, step.call_name, tool.permission,
+                               MappingProxyType(step.arguments()), step.call_arguments, payload, binding_of(payload),
+                               **self._bound(st))
+
     def _approved(self, st: _State, principal: Any, plan: Plan, step: PlanStep, tool: Any, cid: str, pid: Optional[str],
                   run_id: str) -> bool:
-        payload = self._asked_about(principal, plan, step, tool, run_id)
+        payload = self._asked_about(principal, plan, step, tool, run_id, self._bound(st))
         self._event(APPROVAL_REQUESTED, cid, pid, step=step.number, tool=step.call_name)
         began = self.clock()
         answer = False
         if payload and self.approver is not None:
-            request = ApprovalRequest(plan.hash, step.id, step.number, plan.goal, step.title, step.call_name, tool.permission,
-                                      MappingProxyType(step.arguments()), step.call_arguments,
-                                      payload, binding_of(payload))
+            request = self._request_of(st, plan, step, tool, payload)
             try:
                 answer = self.approver(principal, request) is True      # "yes", 1 and a truthy object are not approval
             except Exception:                                            # noqa: BLE001 - an approver that fails has not approved
                 answer = False
         # deciding takes time: the tool, the caller or what a path points to may have changed meanwhile
         stale = answer and (self.runner.registry.get(step.call_name) is not tool
-                            or self._asked_about(principal, plan, step, tool, run_id) != payload)
+                            or self._asked_about(principal, plan, step, tool, run_id, self._bound(st)) != payload)
         if stale:
             answer = False
             self._event(APPROVAL_STALE, cid, pid, step=step.number, tool=step.call_name)
