@@ -41,13 +41,34 @@ deliver a false claim.
 
 One JSON file holds the whole journal, with a checksum. Every change is written to a temporary file in the same folder, flushed,
 fsynced and renamed over the old one **before the change counts**; a change that can not be stored does not happen, so the write is
-not sent. The file is version 3, and version 4 from the first release on (below). Versions 1 and 2, written when a request id
-was held under a user, are refused. One process holds a journal at a time, by an operating system lock that ends with the
-process. It is in its own package because the kernel may not touch files.
+not sent. The file is version 3, version 4 from the first release on (below), and version 5 once it holds a request's write
+list ("What the journal holds"). Versions 1 and 2, written when a request id was held under a user, are refused. One process
+holds a journal at a time, by an operating system lock that ends with the process. It is in its own package because the kernel
+may not touch files.
 
 **A damaged file** (cut, edited, not a journal, an entry `verified` with nothing that verifies it) raises `JournalCorrupt`, is
 left byte for byte as it was, and the journal does not open. Nothing recovers it on its own: an empty journal would forget which
 writes are open and let them be sent again. A person inspects it, restores it, or moves it away knowing that.
+
+### What the journal holds
+
+**An entry keeps no argument, result or model text as such.** It holds hashes, states, reasons and ids. Its `target` is what the
+application's `describe` says of the call, or else the tool's name, cleaned and redacted, and `user_visible_claim` is the
+server's sentence about the entry (decision C). A `describe` that names an argument puts it there.
+
+**A request's write list does hold the arguments.** A planned run with `VerificationPolicy(requests=RequestPolicy(...))` puts
+the whole list on record before anyone is asked and before anything is sent, so that `PlannedAgent.resume` needs only the
+journal. Of each write it keeps the `child_write_key` (the plan step's id), the tool, its action word, permission and mode, the
+names its `resources` gives, its arguments as canonical JSON, what it waits for, and its fingerprint.
+
+- The arguments are plain text, as first asked: not normalised and not redacted. Neither are the `resources` names. Nothing is
+  encrypted, so whoever can read the file can read them.
+- A plan in which secbase's rules find a secret is refused (`secret_in_plan`) before anything is on record. What the rules do not
+  recognise is written as it is.
+- A write that is later denied, refused or never sent is on the list all the same.
+- No call removes a list, and a release does not either. How long it is kept is not decided, and
+  [ARCHITECTURE.md](ARCHITECTURE.md) asks for a retention decision of a store that keeps arguments.
+- Without `RequestPolicy` no list is written.
 
 ### Runs
 
@@ -212,8 +233,8 @@ and the release is refused, or the run has ended and there is none to come.
 - "Never changed" is what the journal's calls guarantee. Whoever can write the file can rewrite it: the checksum is no
   signature.
 - `on_write` is told of entries, not of releases.
-- **A file with a release is version 4, and a build without releases does not open it.** Going back to one after the first
-  release takes a person deciding what to do with the file.
+- **A file with a release is version 4 (5 where it also holds a write list), and a build without releases does not open it.**
+  Going back to one after the first release takes a person deciding what to do with the file.
 
 The path of a planned write:
 
@@ -447,8 +468,9 @@ class ActionJournal(Protocol):
 ```
 
 * `intent_key = sha256(principal id, tool, canonical arguments)`. As built it holds more: section 0A, "Intent identity".
-* `Evidence` is a source (`runner`, `classifier`, `receipt`, `readback`, `approval`, `cancel`, `person`) and hashes. The journal
-  holds no argument, result or model text.
+* `Evidence` is a source (`runner`, `classifier`, `receipt`, `readback`, `approval`, `cancel`, `person`) and hashes. What the
+  journal keeps of arguments is in section 0A, "What the journal holds": an entry has only what `describe` puts in `target`, a
+  request's write list has all of them.
 * `request` raises: nothing is dispatched. `settle` raises: the entry stays open, which reads as `unknown_write`.
 * The application hands the journal in. `MemoryJournal` holds for one process; only a durable one survives a restart.
 
@@ -765,7 +787,7 @@ Unchanged: `CallState` and `CallRecord` (a test fixes their fields), `secbase`, 
 | AC11 | `journal.request` raising: the handler is not called. `settle` raising: the entry reads `unknown_write` | 1 |
 | AC12 | No policy and `report` `as_is`: every existing test passes unchanged | — |
 | AC13 | Cancel before dispatch: `cancelled`; during: the real state | — |
-| AC14 | Events, trace and journal hold no argument, result or model text | — |
+| AC14 | Events and trace hold no argument, result or model text. What the journal keeps of arguments: 0A | — |
 | AC15 | Purity tests pass: no file, network or database import in the kernel | — |
 | AC16 | Mutation check of transitions and composer leaves no survivor | — |
 
