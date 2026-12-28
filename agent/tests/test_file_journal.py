@@ -4,6 +4,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+from pathlib import Path
 
 import pytest
 from test_write_truth import DONE, App, Store, put, use
@@ -162,3 +164,94 @@ def test_a_closed_journal_takes_no_change(tmp_path):
     journal.close()
     with pytest.raises(JournalError, match="closed"):
         journal.open_run("r")
+
+
+# ------------------------------------------------------------------------------------------ closing while something is saved
+def held_save(journal, holding=b""):
+    """The first save of `journal` whose file has `holding` in it stops just before it takes the old file's place."""
+    saving, go_on = threading.Event(), threading.Event()
+
+    def held(source, target):
+        if not saving.is_set() and holding in Path(source).read_bytes():
+            saving.set()
+            go_on.wait(20)
+        FileJournal._replace(source, target)
+
+    journal._replace = held
+    return saving, go_on
+
+
+def close_elsewhere(journal):
+    """`journal.close()` on another thread, which is given half a second to come back."""
+    started = threading.Event()
+
+    def close():
+        started.set()
+        journal.close()
+
+    thread = threading.Thread(target=close)
+    thread.start()
+    assert started.wait(20)
+    thread.join(0.5)
+    return thread
+
+
+def test_close_waits_for_a_save_that_is_under_way(tmp_path):
+    path = tmp_path / "journal.json"
+    journal = FileJournal(path)
+    journal.open_run("r")
+    entry = journal.request(intent_key="i", run_id="r", principal_id="p", tool_name="t", operation="t", target="t")
+    saving, go_on = held_save(journal)
+    sender = threading.Thread(target=journal.dispatch, args=(entry.action_id,))
+    sender.start()
+    try:
+        assert saving.wait(20)
+        closer = close_elsewhere(journal)
+        with pytest.raises(JournalBusy):                       # the file is still this one's: the save is not done
+            FileJournal(path).close()
+    finally:
+        go_on.set()
+        sender.join(20)
+    closer.join(20)
+    with FileJournal(path) as again:
+        assert again.get(entry.action_id).current_state == S.UNKNOWN_WRITE
+
+
+def test_a_close_during_the_save_of_a_send_does_not_let_the_write_go_twice(tmp_path):
+    path = tmp_path / "journal.json"
+    store, first, early = Store(), FileJournal(path), []
+    saving, go_on = held_save(first, b'"current_state":"dispatched"')
+    run = threading.Thread(target=App(use(put()), DONE, store=store, journal=first).run)
+    run.start()
+    try:
+        assert saving.wait(20)
+        closer = close_elsewhere(first)
+        try:
+            early.append(FileJournal(path))                    # only if the lock was given up under the save
+        except JournalBusy:
+            pass
+    finally:
+        go_on.set()
+        run.join(20)
+    closer.join(20)
+    with early[0] if early else FileJournal(path) as second:
+        App(use(put()), DONE, store=store, journal=second).run()
+    assert store.puts == [("a", "hello")]
+    with FileJournal(path) as third:
+        assert [r["dispatched_at"] is not None for r in third.snapshot()].count(True) == 1
+
+
+def test_a_close_while_the_tool_is_running_does_not_wait_for_it_and_leaves_the_write_open(tmp_path):
+    path = tmp_path / "journal.json"
+    first, found = FileJournal(path), []
+
+    class Closes(Store):
+        def put(self, key, text):
+            first.close()
+            with FileJournal(path) as again:
+                found.extend(r["current_state"] for r in again.snapshot())
+            return super().put(key, text)
+
+    store = Closes()
+    App(use(put()), DONE, store=store, journal=first).run()
+    assert found == ["unknown_write"] and store.puts == [("a", "hello")]

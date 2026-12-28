@@ -315,8 +315,10 @@ def _load_release(raw: Mapping, rows: Mapping, before: tuple, released: frozense
         raise JournalError("a saved release names no entry, or one twice")
     for action_id in named:
         row = rows.get(action_id)
+        # a second run that was turned away leaves an unreconciled entry, which is released with the write it stood beside
+        turned_away = row is not None and _shadow(row) and row.current_state == WriteState.RECONCILIATION_REQUIRED
         if (row is None or row.request_key != record.request_key or row.dispatched_at is not None
-                or row.current_state not in (WriteState.REFUSED, WriteState.CANCELLED)):
+                or not (turned_away or row.current_state in (WriteState.REFUSED, WriteState.CANCELLED))):
             raise JournalError("a saved release does not fit its entries")
     if record.intent_keys != tuple(dict.fromkeys(rows[action_id].intent_key for action_id in named)):
         raise JournalError("a saved release does not fit its entries")
@@ -653,6 +655,8 @@ class MemoryJournal:
                                    tuple(dict.fromkeys(r.intent_key for r in entries)),
                                    tuple((r.action_id, r.current_state, r.approval_state) for r in entries),
                                    reason, by[:64], self._now())
+            # nothing is written that the next open would refuse to read
+            _load_release(dataclasses.asdict(record), self._rows, self._releases, self._released)
             releases = self._releases + (record,)
             self._commit(self._rows, self._runs, releases)          # one write: all of it counts, or none
             self._releases = releases

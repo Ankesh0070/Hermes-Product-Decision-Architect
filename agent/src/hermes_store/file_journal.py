@@ -12,6 +12,7 @@ A snapshot that can not be read is left exactly as it is and the journal does no
 Starting with an empty journal instead would forget which writes are open and let them be sent again, so that is a person's
 decision: move the file away by hand.
 """
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -140,16 +141,19 @@ class FileJournal(MemoryJournal):
                 time.sleep(0.02 * attempt)
 
     def close(self) -> None:
-        handle, self._handle = getattr(self, "_handle", None), None
-        if handle is None:
-            return
-        try:
-            if os.name == "nt":
-                import msvcrt
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        finally:
-            handle.close()
+        """Waits for a save under way in another thread: with the lock given up half way through one, another journal would
+        read the old file, and what each of them saved after that would undo the other's."""
+        with getattr(self, "_lock", contextlib.nullcontext()):   # there is none yet when the file would not open
+            handle, self._handle = getattr(self, "_handle", None), None
+            if handle is None:
+                return
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            finally:
+                handle.close()
 
     def __enter__(self) -> "FileJournal":
         return self

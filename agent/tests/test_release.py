@@ -3,6 +3,8 @@ stays. Nothing releases by itself.
 
 Offline: the scripted model and fake tools.
 """
+import dataclasses
+import itertools
 import json
 import os
 import subprocess
@@ -20,6 +22,7 @@ from test_intent_identity import TWO_WRITES, _run_and_be_killed, one_write, repl
 from test_write_truth import DONE, Store, plan, put
 
 from hermes_agent import (Completion, MemoryJournal, ReleaseRefused, VerificationPolicy, WriteState)
+from hermes_agent import journal as journal_module
 from hermes_agent.journal import JournalError
 from hermes_agent.loop import request_key
 from hermes_agent.testing import ScriptedApprover, call, step_fixed, use
@@ -628,3 +631,189 @@ def test_a_journal_that_can_not_release_is_refused_where_release_is_on(missing):
 
 def test_a_refusal_is_a_journal_error():
     assert issubclass(ReleaseRefused, JournalError) and ReleaseRefused("dispatched").why == "dispatched"
+
+
+# ------------------------------------------------------------------------------ a second run of a request that is waiting
+def click_twice(store, journal, end="denied"):
+    """A second run of the request arrives while the first waits for a person. It is turned away, and its entry stays on
+    record beside the first's. The first then ends with nothing sent."""
+    cancelled = []
+
+    def approve(*_):
+        app(store, journal).run(request_id="req-1")
+        if end == "cancelled":
+            cancelled.append(True)
+        return end == "cancelled"
+
+    app(store, journal, approver=approve).run(request_id="req-1", cancel=lambda: bool(cancelled))
+
+
+@pytest.mark.parametrize("end,given_up,reason", [("denied", S.REFUSED, "approval_denied"),
+                                                 ("cancelled", S.CANCELLED, "user_cancelled")])
+def test_a_release_after_a_second_run_was_turned_away_leaves_a_journal_that_opens(tmp_path, end, given_up, reason):
+    file, store = tmp_path / "journal.json", Store()
+    with FileJournal(file) as journal:
+        click_twice(store, journal, end)
+        assert [(e.current_state, e.approval_state == "not_asked") for e in entries(journal)] == [
+            (given_up, False), (S.RECONCILIATION_REQUIRED, True)]
+        record = release(desk(store, journal), reason=reason)
+        assert [state for _id, state, _approval in record.entries] == [given_up, S.RECONCILIATION_REQUIRED]
+    with FileJournal(file) as journal:
+        assert journal.releases() == (record,) and entries(journal) == () and store.puts == []
+        again = app(store, journal, approver=ScriptedApprover(True)).run(request_id="req-1")
+    assert again.completion == Completion.COMPLETED and store.puts == [("a", "hello")]
+
+
+def _click_twice_and_be_killed(path):
+    """In its own process: the second run is turned away while the first waits, and the process dies there."""
+    store = Store()
+    with FileJournal(path) as journal:
+        def approve(*_):
+            app(store, journal).run(request_id="req-1")
+            os._exit(9)
+
+        app(store, journal, approver=approve).run(request_id="req-1")
+
+
+def test_a_release_after_a_crash_with_a_turned_away_run_leaves_a_journal_that_opens(tmp_path):
+    file = tmp_path / "journal.json"
+    killed(file, module="test_release", function="_click_twice_and_be_killed")
+    with FileJournal(file) as journal:
+        agent = desk(Store(), journal)
+        waiting, turned_away = view(agent).entries
+        assert (waiting.current_state, turned_away.current_state) == (S.REQUESTED, S.RECONCILIATION_REQUIRED)
+        agent.confirm_not_sent(OPERATOR, WRITER, "req-1", waiting.action_id)
+        record = release(agent, reason="not_sent_confirmed")
+    with FileJournal(file) as journal:
+        assert journal.releases() == (record,) and entries(journal) == ()
+
+
+def test_two_threads_on_one_request_and_then_a_release_leave_a_journal_that_opens(tmp_path):
+    file, store = tmp_path / "journal.json", Store()
+    asked, answer = threading.Event(), threading.Event()
+
+    def approve(*_):
+        asked.set()
+        answer.wait(20)
+        return False
+
+    with FileJournal(file) as journal:
+        first = threading.Thread(target=lambda: app(store, journal, approver=approve).run(request_id="req-1"))
+        first.start()
+        try:
+            assert asked.wait(20)
+            app(store, journal).run(request_id="req-1")                              # the second click
+        finally:
+            answer.set()
+            first.join(20)
+        record = release(desk(store, journal), reason="approval_denied")
+        assert len(record.entries) == 2
+    with FileJournal(file) as journal:
+        assert journal.releases() == (record,)
+    assert store.puts == []
+
+
+class Died(BaseException):
+    """The process, as far as its journal file goes: this save and every later one is not made."""
+
+
+def dying_at(save):
+    class Dying(FileJournal):
+        saves = 0
+
+        def _commit(self, *args, **kwargs):
+            Dying.saves += 1
+            if Dying.saves >= save:
+                raise Died()
+            super()._commit(*args, **kwargs)
+
+    return Dying
+
+
+def test_a_death_at_any_save_of_a_double_click_and_its_release_leaves_a_journal_that_opens(tmp_path):
+    for save in range(1, 50):
+        file, store = tmp_path / f"journal-{save}.json", Store()
+        dying = dying_at(save)
+        journal = dying(file)
+        try:
+            click_twice(store, journal)
+            release(desk(store, journal), reason="approval_denied")
+        except Died:
+            pass
+        finally:
+            journal.close()
+        with FileJournal(file) as journal:                              # the next process: a person looks, then releases
+            agent = desk(store, journal)
+            for entry in view(agent).entries:
+                try:
+                    agent.confirm_not_sent(OPERATOR, WRITER, "req-1", entry.action_id)
+                except ReleaseRefused:
+                    pass
+            if view(agent).releasable:
+                release(agent, generation=view(agent).generation, reason="not_sent_confirmed")
+        FileJournal(file).close()
+        assert store.puts == []
+        if dying.saves < save:                                          # nothing was left to die in
+            break
+    assert 5 < save < 49
+
+
+def test_a_release_that_would_not_read_back_is_never_written(tmp_path, monkeypatch):
+    """What may be released and what the file is read by are two rules. Should they ever part, the release fails and the file
+    stays as it was."""
+    file, store = tmp_path / "journal.json", Store()
+    with FileJournal(file) as journal:
+        app(store, journal).run(request_id="req-1")                                  # sent: never to be released
+        before = file.read_bytes()
+        monkeypatch.setattr(journal_module, "_keeps_the_id", lambda record: "")      # a hole in the first rule
+        with pytest.raises(JournalError, match="does not fit its entries"):
+            release(desk(store, journal))
+        assert journal.releases() == () and file.read_bytes() == before and len(entries(journal)) == 1
+    FileJournal(file).close()
+
+
+APPROVALS = ("not_required", "pending_approval", "approved", "denied", "stale", "no_approver", "not_asked")
+
+
+def read_back(journal):
+    """What the next process would make of what this one holds: through the loader a file goes through."""
+    saved = json.loads(json.dumps([journal.snapshot(), journal.run_snapshot(),
+                                   [dataclasses.asdict(r) for r in journal.releases()]]))
+    return MemoryJournal(saved[0], runs=saved[1], releases=saved[2])
+
+
+@pytest.mark.parametrize("state", sorted(WriteState.ALL))
+def test_whatever_release_accepts_can_be_read_back(state):
+    for approval, sent, error in itertools.product(APPROVALS, (False, True), ("", "reconciliation_required")):
+        first = MemoryJournal()
+        first.open_run("r1", request_key="k")
+        first.request(intent_key="i", run_id="r1", principal_id="writer", tool_name="put", operation="update",
+                      target="note a", request_key="k")
+        first.close_run("r1", stop="done")
+        rows = first.snapshot()
+        rows[0].update(current_state=state, approval_state=approval, error_class=error, dispatched_at=1.0 if sent else None,
+                       evidence=[["person", "ops"]] if state == S.VERIFIED else [])
+        journal = MemoryJournal(rows, runs=first.run_snapshot())
+        if journal.reservation("k").releasable:
+            journal.release("k", request_id="req-1", generation=0, reason="approval_denied", by="writer")
+            assert read_back(journal).releases() == journal.releases(), (approval, sent, error)
+
+
+@pytest.mark.parametrize("change", [
+    {"approval_state": "approved"},                      # not reconciled, and not one that was turned away
+    {"dispatched_at": 1.0},
+    {"current_state": "requested"},
+    {"current_state": "unknown_write"},
+    {"current_state": "failed"},
+], ids=["asked", "sent", "requested", "unknown", "failed"])
+def test_no_other_unreconciled_entry_passes_for_a_turned_away_one(tmp_path, change):
+    file = tmp_path / "journal.json"
+    with FileJournal(file) as journal:
+        click_twice(Store(), journal)
+        release(desk(Store(), journal), reason="approval_denied")
+    FileJournal(file).close()                                                        # as written, it opens
+    rewrite(file, lambda d: d["body"]["actions"][1].update(change))
+    before = file.read_bytes()
+    with pytest.raises(JournalCorrupt):
+        FileJournal(file)
+    assert file.read_bytes() == before
