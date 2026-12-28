@@ -39,6 +39,7 @@ from .loop import ALREADY_TEXT, BASE_PROMPT, CLAIMS_PROMPT, Agent, _State
 from .plan import (VERSION, Plan, PlanError, PlanStep, _check_approval_text, _ordered, arguments_fit, bound_paths, build_plan,
                    intent_arguments, parse_document)
 from .types import Message, RunResult, Stop, Turn
+from .verify import read_back_budget
 
 PLAN_REJECTED = "PLAN_REJECTED"                # events: codes, step numbers and registered tool names only
 APPROVAL_REQUESTED = "APPROVAL_REQUESTED"
@@ -457,6 +458,7 @@ class PlannedAgent(Agent):
             st.unrecorded = True
             return "journal"
         st.write_plan = record.digest
+        st.after = tuple(tuple(listed_write["after"]) for listed_write in listed)
         for seq, step in enumerate(writes):
             st.child_keys[step.number] = step.id
             st.payloads[step.number] = listed[seq]["payload_key"]
@@ -493,12 +495,18 @@ class PlannedAgent(Agent):
             self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
             st.unrecorded = True
             return "journal"
-        found = {}
+        found, sent = {}, {}
         for step in writes:
-            state, sent = child_status(rows, st.payloads[step.number])
-            found[step.number] = self._read_back(st, principal, step, sent, cancel, cid, pid) if state == "blocking" else state
+            found[step.number], sent[step.number] = child_status(rows, st.payloads[step.number])
+        stuck = self._out_of_reach(st, writes, found)              # it looks at what is not sent, which no read changes
+        readable = tuple(self._readable(step.call_name) for step in writes)
+        if self.verification.max_probes is None:
+            st.probe_budget = read_back_budget(tuple(found[s.number] for s in writes), st.after, readable, stuck)
+        for step in writes:                                        # these hold up the whole list, so they are read first
+            if found[step.number] == "blocking":
+                found[step.number] = self._read_back(st, principal, step, sent[step.number], cancel, cid, pid)
         blocked = "blocking" in found.values()
-        stuck = self._out_of_reach(st, writes, found)
+        self._read_accepted(st, principal, writes, found, sent, readable, stuck, cancel, cid, pid)
         for place, step in enumerate(writes):
             number, state = step.number, found[step.number]
             if state == "verified":                           # said to be done, from the record
@@ -550,6 +558,45 @@ class PlannedAgent(Agent):
         now = [self._settle(e, WriteState.VERIFIED, cid, pid, readback="passed", evidence=(("readback", "passed"),))
                for e in open_]
         return "verified" if all(state == WriteState.VERIFIED for state in now) else "blocking"
+
+    def _read_accepted(self, st: _State, principal: Any, writes: tuple, found: dict, sent: dict, readable: tuple,
+                       stuck: dict, cancel, cid: str, pid: Optional[str]) -> None:
+        """A write that was accepted and that no read-back has confirmed is read once more, and never sent. Those that others
+        wait for are read first, and while a write is going to be sent, the room to read that one back is left."""
+        open_ = [place for place, step in enumerate(writes) if found[step.number] == "unverified" and readable[place]]
+        waited = {dep for place, step in enumerate(writes) if found[step.number] == "not_sent" for dep in st.after[place]}
+        halted = self._requests.mode == "approve_all_first" and any(      # there, one that can not go keeps all of them back
+            found[step.number] == "not_sent" and place not in stuck       # a stuck one is set aside before anything is asked
+            and any(found[writes[dep].number] not in ("verified", "not_sent") for dep in st.after[place])
+            for place, step in enumerate(writes))
+        keep = int(not halted and "blocking" not in found.values() and any(
+            readable[place] and place not in stuck and found[step.number] == "not_sent"
+            and all(found[writes[dep].number] == "verified" for dep in st.after[place])
+            for place, step in enumerate(writes)))
+        for place in sorted(open_, key=lambda p: p not in waited):
+            if st.probes + keep >= self._probe_limit(st) or st.calls + 2 * keep >= self.limits.max_tool_calls:
+                return
+            step = writes[place]
+            seen = self._probe(st, principal, self._contracts[step.call_name], step.arguments(), cancel, cid, pid, step.number,
+                               before=step.call_name + "\x00" + step.call_arguments)
+            if seen != ProbeOutcome.CONFIRMED_DONE:      # not found settles nothing: it stays unconfirmed
+                continue
+            now = [self._settle(e, WriteState.VERIFIED, cid, pid, readback="passed", evidence=(("readback", "passed"),))
+                   for e in sent[step.number] if e.current_state == WriteState.ACKNOWLEDGED_UNVERIFIED]
+            if all(state == WriteState.VERIFIED for state in now):
+                found[step.number] = "verified"
+
+    def _readable(self, name: str) -> bool:
+        contract = self._contracts.get(name)
+        return contract is not None and contract.probe is not None
+
+    def _no_room(self, st: _State, step: PlanStep) -> str:
+        """Why a listed write that would have to be read back is not sent now: it could not be read back. "" when it can."""
+        if step.number not in st.child_keys or not self._readable(step.call_name):
+            return ""
+        if st.probes >= self._probe_limit(st):
+            return "probes"
+        return "tool_calls" if st.calls + 2 > self.limits.max_tool_calls else ""
 
     def _refuse_write(self, st: _State, step: PlanStep, word: str, cid: str, pid: Optional[str]) -> None:
         """A declared write that is not going to be sent by this run."""
@@ -729,6 +776,9 @@ class PlannedAgent(Agent):
         """The literal call of a plan step: no model is involved between the approval and the execution."""
         if st.calls >= self.limits.max_tool_calls:                     # before anyone is asked to approve a call that can not run
             return "stopped", "", (Stop.BUDGET, "tool_calls")
+        short = self._no_room(st, step)                                # it stays unsent, for the next run
+        if short:
+            return "stopped", "", (Stop.BUDGET, short)
         tool = self.runner.registry.get(step.call_name)
         # checked again now: a path, or the tool itself, may have changed since the plan was accepted
         refuse = "" if arguments_fit(tool, step.arguments()) else "bad_arguments"

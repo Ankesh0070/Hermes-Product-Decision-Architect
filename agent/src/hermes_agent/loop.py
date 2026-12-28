@@ -55,8 +55,8 @@ from .journal import (DuplicateIntent, JournalError, NotNow, ReleaseRefused, Req
                       bound_elsewhere, digest, intent_key, owner_hash)
 from .plan import intent_arguments, target_arguments, tool_roots
 from .types import Limits, Message, RunResult, Stop, ToolCall, TraceStep, Turn
-from .verify import (ActionsState, Advice, CallNote, ClaimsState, Escalation, Rejection, Verdict, VerificationPolicy, check_run,
-                     VerificationStatus, not_checked, with_claims)
+from .verify import (DEFAULT_PROBES, ActionsState, Advice, CallNote, ClaimsState, Escalation, Rejection, Verdict,
+                     VerificationPolicy, VerificationStatus, check_run, not_checked, with_claims)
 
 AGENT_STOPPED = "AGENT_STOPPED"            # a run ended for any reason other than a finished answer (kinds and counts only)
 RELEASE_REFUSED = "RELEASE_REFUSED"        # a release of a request id was not done; a caller who may not is AUTHZ_DENIED
@@ -124,7 +124,7 @@ class _State:
                  "principal", "rejections", "corrections", "run_id", "principal_key", "approvals", "journaled", "unrecorded",
                  "reason", "shown", "run_recorded", "signals", "missing", "request_key", "reused", "caller", "ahead",
                  "denied", "write_plan", "child_keys", "payloads", "settled", "halted", "plan_yes", "plan_asked",
-                 "resumed", "from_record")
+                 "resumed", "from_record", "after", "probe_budget")
 
     def __init__(self, start: float):
         self.start, self.steps, self.calls, self.chars, self.denials = start, 0, 0, 0, 0
@@ -139,6 +139,7 @@ class _State:
         self.unresolved_all = False                 # such a write whose resources could not be told
         self.held: set = set()                      # tools of such a write that declare no resources
         self.probes = 0                             # probe calls made: they are among `calls`
+        self.probe_budget = 0                       # worked out from a declared write list when max_probes is not set
         self.given: set = set()                     # numbers of the calls whose results the model was sent
         self.task = ""                              # the task as the model was given it
         self.review: Optional[claims.Review] = None  # what was found in the answer, when claims are checked
@@ -164,6 +165,7 @@ class _State:
         self.reused = ""                            # the entry answered from what this request had already done
         # set only under a RequestPolicy, by the planned agent
         self.write_plan = ""                        # the digest of the declared write list: every send carries it
+        self.after: tuple = ()                      # of each listed write, the places of the writes it waits for
         self.child_keys: dict = {}                  # plan step number -> the key its write has in the request
         self.payloads: dict = {}                    # plan step number -> what its write asks for (the journal's key of it)
         self.settled: dict = {}                     # plan step number -> its status, where nothing is to be sent for it
@@ -602,6 +604,9 @@ class Agent:
         else:
             st.unresolved |= resources
 
+    def _probe_limit(self, st: _State) -> int:
+        return st.probe_budget or self.verification.max_probes or DEFAULT_PROBES
+
     def _probe(self, st: _State, principal: Any, contract: ToolContract, arguments: dict,
                cancel: Optional[Callable[[], bool]], cid: str, pid: Optional[str], step: int, of: Optional[int] = None,
                before: str = "") -> str:
@@ -611,7 +616,7 @@ class Agent:
         at = -1 if before else (len(st.records) - 1 if of is None else of)
         signature = before or st.signatures[at]
         probe, policy, unknown = contract.probe, self.verification, ProbeOutcome.STILL_UNKNOWN
-        if st.probes >= policy.max_probes or st.calls >= self.limits.max_tool_calls or self._over(st, cancel):
+        if st.probes >= self._probe_limit(st) or st.calls >= self.limits.max_tool_calls or self._over(st, cancel):
             return unknown
         tool = self.runner.registry.get(probe.tool)
         if not self._read_only(tool) or not self._runs_unasked(tool):        # asked again now, not only at construction

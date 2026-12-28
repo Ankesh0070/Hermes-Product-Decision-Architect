@@ -1042,7 +1042,7 @@ def test_a_contract_for_a_tool_that_does_not_exist_is_refused():
         agent_with({"pot": ToolContract()})
 
 
-@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf, -1, 0, 33, True, "4", None, 2.5])
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf, -1, 0, 33, True, "4", 2.5])
 def test_vf30_max_probes_outside_its_range_is_refused(value):
     with pytest.raises(ValueError, match="max_probes"):
         VerificationPolicy(max_probes=value)
@@ -1065,7 +1065,7 @@ def test_vf30_the_ends_of_the_ranges_are_accepted():
     assert (policy.max_probes, policy.max_check_seconds) == (32, 60)
     assert VerificationPolicy(max_probes=1, max_check_seconds=0.001).max_probes == 1
     assert ToolContract(max_age_seconds=3600).max_age_seconds == 3600
-    assert VerificationPolicy().max_probes == 4 and VerificationPolicy().max_check_seconds == 5.0
+    assert VerificationPolicy().max_probes is None and VerificationPolicy().max_check_seconds == 5.0
 
 
 @pytest.mark.parametrize("build", [

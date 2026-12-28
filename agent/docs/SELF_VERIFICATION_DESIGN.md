@@ -283,7 +283,7 @@ RunResult.verification = Verification(status, actions, claims, checks, effects)
 | Limit (`VerificationPolicy`) | Default | Ceiling |
 |---|---|---|
 | `max_corrections` | 1 (0 allowed) | 2 |
-| `max_probes` per run | 4 | 32 |
+| `max_probes` per run | not set: 4, or what a write list needs | 32 |
 | `max_claims` | 20 | 50 |
 | `max_judge_calls` | 0 | 20 |
 | `max_check_seconds` per check | 5 | 60 |
@@ -416,7 +416,7 @@ Without a `VerificationPolicy` nothing changes.
 | Probe records | A probe counts in `tool_calls` and shows in the trace (kind `verify`). It has no `CallRecord` |
 | Escalation | The event `VERIFICATION_ESCALATED` (two counts). `on_escalate` is V3 |
 | Plan steps | A confirmed write completes a `fixed_call` step. A `tool` step stays `inconclusive`: it may have had more to do. A step with an uncertain write is `inconclusive`, or `failed` if the result was invalid. `RunResult.outcomes` is not changed by this: a done write with a doubtful result still reads `ok` there and dependent steps run (report only) |
-| Numbers | `max_probes` (1 to 32, default 4), `max_check_seconds` (above 0 to 60, default 5), `max_age_seconds` (above 0 to 3600). `max_claims`, `max_corrections` and `max_judge_calls` belong to V3 and V5 |
+| Numbers | `max_probes` (1 to 32; not set: 4, in request mode as many as the write list can need), `max_check_seconds` (above 0 to 60, default 5), `max_age_seconds` (above 0 to 3600). `max_claims`, `max_corrections` and `max_judge_calls` belong to V3 and V5 |
 | Records | No `digest` yet: nothing reads it before claim checks |
 | Not wired | `Orchestrator` takes no policy, so delegated runs are not checked (V4) |
 

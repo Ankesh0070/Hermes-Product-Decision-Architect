@@ -289,7 +289,7 @@ The path of a planned write:
 - It holds for one journal. Another journal, a lost file or a second host knows nothing of it. A journal file written before
   `request_key` existed is refused.
 - A run without the id still reads back an open write and, where `absence_is_final` shows it did not happen, sends it.
-- A retry reads back at most `max_probes` writes; one that can not be read is `not_repeated`.
+- A retry reads back at most `max_probes` writes (4 when not set); one that can not be read is `not_repeated`.
 - What another request, or a run without a request id, sent or left open is looked at after the approver's answer: a person
   may be asked about a write that is then not sent.
 - While an approver does not return, every other run of that write is `unknown`. So is it after a run that ended on an
@@ -385,7 +385,7 @@ Nothing is rolled back in any mode, and `transactional` is the application's wor
 | Earlier send | What happens |
 |---|---|
 | `verified` | Not sent, and not read back again: it is reported done from the record |
-| `acknowledged_unverified` | Not sent. It counts as accepted, but a write that waits for it does not go (`dependency_open`) |
+| `acknowledged_unverified` | Not sent. Where its tool has a probe it is read back once: found, it is `verified` and what waits for it can go. Otherwise nothing changes: it counts as accepted, and a write that waits for it does not go (`dependency_open`) |
 | `failed` | Not sent under this id |
 | `dispatched`, `unknown_write`, `partially_completed`, `reconciliation_required` | Read back once, never sent. Confirmed, it is `verified`. Otherwise no other write of the list goes (`request_unsettled`) until a person settles it (`reconcile`) |
 | Never sent | Sent once what it waits for is `verified`, and once approved where it needs approval. A yes does not carry over from one run to another |
@@ -402,6 +402,22 @@ Nothing is rolled back in any mode, and `transactional` is the application's wor
 
 Two spellings of one call (`a.txt` and `./a.txt`) are one write, not a change.
 
+**Read-backs.** `VerificationPolicy.max_probes` is the most probe calls one run makes. A number (1 to 32) is the limit as it
+is. Not set (`None`), it is 4, and in request mode it is worked out from the list (`read_back_budget`): one for each write
+whose tool has a probe and that is either unconfirmed, or not sent with nothing in its way (every write it waits for is
+`verified`, or one this run can confirm). Never fewer than 4, never more than 32; a list has at most 20 writes. A read-back is
+also a tool call, so `max_tool_calls` bounds it too.
+
+- A listed write whose tool has a probe is sent only with room to read it back: a probe left, and two tool calls. Without
+  that the run stops (`budget`, detail `probes` or `tool_calls`), that write and those after it stay unsent, and a later run
+  sends them. No room can be kept that way against the time limit, a cancellation or the character budget: a write sent
+  just before one of these can be left unverified by that run, and a later run reads it.
+- At the start of a run the unsettled writes are read first, then the accepted ones, those that others wait for before the
+  rest. While a write is ready to be sent, the room to read it back is left. Under `approve_all_first` that is only while
+  every write still to go can go, since one that can not keeps all of them back.
+- Only a read that finds an accepted write changes anything. One that does not find it, or fails, settles nothing: a later
+  run reads it again, or a person settles it (`reconcile`). No read-back sends anything.
+
 **`resume`.** `PlannedAgent.resume(principal, request_id=...)` reads the list from the journal, calls no model and sends what may
 still go. An id with no list is `unknown_request`. It runs writes only, so a write that waits for a read or reasoning step of
 its own is not sent (`run_needed`; what waits for it is `dependency_open`, and under `approve_all_first` every write after it
@@ -411,6 +427,11 @@ is `request_halted`). A new `run` whose plan matches the list does that step and
 
 - `reservation()` says where a declared request stands: `in_progress`, `blocked`, `done`, `resumable` or `ended_incomplete`. It
   also says `resumable` for a write that only a new run can send.
+- `ended_incomplete` is also said where a later run may still confirm an unverified write and then go on.
+- With a `max_probes` set lower than the number of writes that stay unconfirmed, the same ones are read first in each run, and
+  another may not be read at all until the number is raised or the earlier ones are settled.
+- With a very small `max_probes` (or `max_tool_calls`), a write that is ready and is refused run after run (by the approver or
+  its precheck) keeps the room meant for it, so an unconfirmed write is not read until that one goes or the limit is raised.
 - A new run has to plan the same list again. Where its model does not, the run is refused and nothing is sent.
 - A tool or contract changed while a request is open leaves it at `plan_changed` until it is changed back. The other way on is a
   new id, once a person has looked at what was sent.
@@ -438,7 +459,7 @@ unchanged, a false claim included**. With a journal, `report` delivers as the ta
 
 | Level | In this step |
 |---|---|
-| Per run | What exists: `Limits` (model calls, tool calls, seconds, characters) and `VerificationPolicy.max_probes`; a read-back is a tool call |
+| Per run | What exists: `Limits` (model calls, tool calls, seconds, characters) and `VerificationPolicy.max_probes` (not set: 4, in request mode sized by the write list); a read-back is a tool call |
 | Child agent | What exists: `TreeBudget`, `RecursionPolicy.child_limits`; a child can not write |
 | Per tool (calls or writes per run) | **Deferred.** Only `secbase`'s `Tool.per_minute` rate applies |
 | Writes per run, global window, money, tokens of a plain run | **Deferred** (section 8) |
@@ -446,8 +467,8 @@ unchanged, a false claim included**. With a journal, `report` delivers as the ta
 **Not built:** `announce` (section 6), judge 3 (section 7), the deferred budgets, the maintenance hook (section 10).
 
 **Remaining gaps:** the file is rewritten whole and nothing is pruned; on Windows the rename itself can not be fsynced; one
-process per journal file; `max_probes` (4 by default) limits read-backs, so a fifth write in one run stays
-`acknowledged_unverified` unless it is raised; a read-back is only as good as the contract's `probe` (an effect that was already
+process per journal file; without a `RequestPolicy`, `max_probes` not set is 4 read-backs, so a fifth write in one run stays
+`acknowledged_unverified` unless it is set higher; a read-back is only as good as the contract's `probe` (an effect that was already
 there reads as verified); a run without a plan whose model never calls the write tool is `no_write` and `ok`, because nothing
 says a write was needed.
 

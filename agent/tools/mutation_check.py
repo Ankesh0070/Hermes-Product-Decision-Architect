@@ -260,7 +260,8 @@ M = [
     ("M193 a contract part may be anything", C, "if getattr(self, name) is not None and not callable(getattr(self, name)):",
      "if False:", ALL),
     ("M194 any max probes is accepted", V,
-     "if isinstance(probes, bool) or not isinstance(probes, int) or not 0 < probes <= MAX_PROBES:", "if False:", ALL),
+     "if probes is not None and (isinstance(probes, bool) or not isinstance(probes, int) or not 0 < probes <= MAX_PROBES):",
+     "if False:", ALL),
     ("M195 NaN passes as a time limit", V, "or not 0 < seconds <= MAX_CHECK_SECONDS:", "or seconds <= 0 or seconds > MAX_CHECK_SECONDS:", ALL),
     ("M196 the contracts can be changed afterwards", V, "MappingProxyType(dict(self.contracts))", "self.contracts", ALL),
     ("M197 a probe that says not done passes", V, 'add("call", record.n, "effect_known", Verdict.FAILED, note.probe)',
@@ -313,7 +314,7 @@ M = [
     ("M227 every write is probed", L, "if state == CallState.UNKNOWN:\n            if contract is not None",
      "if True:\n            if contract is not None", ALL),
     ("M228 no probe is made", L, "note.probe = self._probe(st, principal, contract, arguments, cancel, cid, pid, step)", "pass", ALL),
-    ("M229 probes are not bounded", L, "if st.probes >= policy.max_probes or ", "if ", ALL),
+    ("M229 probes are not bounded", L, "if st.probes >= self._probe_limit(st) or ", "if ", ALL),
     ("M230 a probe ignores the tool call budget", L, " or st.calls >= self.limits.max_tool_calls or ", " or ", ALL),
     ("M231 a cancel while preparing a probe is ignored", L,
      "        if self._over(st, cancel):\n            return unknown\n        st.calls += 1\n", "        st.calls += 1\n", ALL),
@@ -542,4 +543,5 @@ def main():
     print("summary:", counts, flush=True)
 
 
-main()
+if __name__ == "__main__":
+    main()

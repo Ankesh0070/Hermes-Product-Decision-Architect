@@ -74,6 +74,8 @@ SENT = [("a", "text a"), ("b", "text b"), ("c", "text c")]
 class App:
     """One application under a RequestPolicy: one store and one journal file. Every `run` and `resume` is a new agent."""
 
+    limits = Limits(max_steps=40)
+
     def __init__(self, folder, *, mode="best_effort", store=None, approver=None, plan_approver=None, transactional=False,
                  gate=True, journal=None, permission="write", refused_keys=(), on_declared=None, probes=8, level="enforce"):
         self.path = folder / "journal.json"
@@ -117,8 +119,9 @@ class App:
             return Verdict.FAILED if arguments["key"] in self.refused_keys else Verdict.PASSED
 
         write = WritePolicy(classify, operation=self.changed.get("operation", "update"), rejects_cleanly=True,
-                            transactional=self.transactional)
-        contract = ToolContract(resources=self.changed.get("resources", resources), probe=READ_BACK, describe=lambda a: "note " + a["key"],
+                            transactional=self.transactional, receipt=self.changed.get("receipt"))
+        contract = ToolContract(resources=self.changed.get("resources", resources), probe=self.changed.get("probe", READ_BACK),
+                                describe=lambda a: "note " + a["key"],
                                 precheck=allowed if self.refused_keys else None, write=write)
         contracts = {"put": contract, "post": contract}
         policy = VerificationPolicy(
@@ -128,7 +131,7 @@ class App:
         self.model = ScriptedModel([say(turn) if isinstance(turn, str) else turn for turn in turns])
         extra = {} if self.gate else {"policy": PlanPolicy(auto_permissions=frozenset({"read", self.permission}))}
         return PlannedAgent(self.model, runner, approver=self.approver, verification=policy, log=security,
-                            execution=ExecutionPolicy(read_only_tools=frozenset({"get"})), limits=Limits(max_steps=40), **extra)
+                            execution=ExecutionPolicy(read_only_tools=frozenset({"get"})), limits=self.limits, **extra)
 
     def run(self, *steps, who=NORTH, rid="req-1", goal="carry out the task", **agent):
         document = json.loads(plan(*steps))
@@ -1432,3 +1435,348 @@ def test_a_run_that_drops_the_step_a_write_waited_for_is_plan_changed(tmp_path):
     app.restart()
     result = app.run(w("b"))
     assert result.detail == "plan_changed" and app.store.puts == []
+
+
+# ------------------------------------------------------------------------------------------------ the read-back budget
+# `max_probes=None`: as many reads as the write list can need. A number is the limit as it is.
+def keys(n, prefix="k"):
+    return [f"{prefix}{i:02d}" for i in range(n)]
+
+
+def chain(ids):
+    return tuple(w(id, after=tuple(ids[:place][-1:])) for place, id in enumerate(ids))
+
+
+def of(app):
+    """What became of each write of the list, and of the list."""
+    held = app.status()
+    return [state for _seq, _tool, state in held.writes], held.status
+
+
+def sent_keys(app):
+    return [key for key, _text in app.store.puts]
+
+
+class FailsOnce(Keyed):
+    """The first read-back of each key in `first` raises `how`; later ones work."""
+
+    def __init__(self, *first, how=RuntimeError, **more):
+        super().__init__(**more)
+        self.first, self.how = set(first), how
+
+    def get(self, key):
+        if key in self.first:
+            self.first.discard(key)
+            self.gets.append(key)
+            raise self.how("read failed")
+        return super().get(key)
+
+
+class Long(App):
+    limits = Limits(max_steps=40, max_plan_steps=20, max_plan_chars=20_000)
+
+
+def receipt_only(app):
+    """`put` answers with a receipt and can not be read back."""
+    app.changed = {"probe": None, "receipt": lambda arguments, reply, action_id: "r-" + arguments["key"]}
+    return app
+
+
+ON = "not_sent"
+
+
+@pytest.mark.parametrize("found, after, unreadable, stuck, budget", [
+    ([ON] * 8, {}, (), (), 8),
+    ([ON], {}, (), (), 4),                                                          # never below the default
+    ([ON] * 40, {}, (), (), 32),                                                    # never above the ceiling
+    (["verified"] * 6 + ["unverified", "blocking"] + [ON] * 5, {}, (), (), 7),      # verified ones are not read again
+    (["failed"] + [ON] * 10, {p: (0,) for p in range(1, 6)}, (), (), 5),            # nothing goes behind a failed write
+    ([ON] * 12, {p: (0,) for p in range(1, 5)}, (0,), (), 7),                       # nor behind one that can not be confirmed
+    (["verified"] + [ON] * 6, {p: (0,) for p in range(1, 7)}, (0,), (), 6),         # unless it already is
+    (["unverified"] + [ON] * 7, {p: tuple(range(p)) for p in range(1, 8)}, (), (), 8),      # a chain that a read can open
+    (["unverified"] + [ON] * 9, {p: (0,) for p in range(1, 5)}, (0,), (), 5),
+    ([ON] * 9, {}, (), (0, 1, 2), 6),                                               # this run will not send these
+    (["failed"] * 6 + [ON] * 6, {}, (), (), 6),
+])
+def test_the_budget_counts_the_writes_a_run_can_need_to_read_back(found, after, unreadable, stuck, budget):
+    from hermes_agent.verify import read_back_budget
+    waits = [after.get(place, ()) for place in range(len(found))]
+    readable = [place not in unreadable for place in range(len(found))]
+    assert read_back_budget(found, waits, readable, set(stuck)) == budget
+
+
+def test_by_default_every_write_of_a_list_is_read_back(tmp_path):
+    app = App(tmp_path, probes=None)
+    result = app.run(*[w(key) for key in keys(8)])
+    assert result.ok and of(app) == (["verified"] * 8, "done") and app.store.gets == keys(8)
+
+
+def test_by_default_a_chain_of_writes_goes_through(tmp_path):
+    app = App(tmp_path, probes=None)
+    assert app.run(*chain(keys(8))).ok and sent_keys(app) == keys(8) and of(app) == (["verified"] * 8, "done")
+
+
+def test_one_write_is_read_back_once(tmp_path):
+    app = App(tmp_path, probes=None)
+    assert app.run(w("a")).ok and app.store.gets == ["a"] and app.store.puts == SENT[:1]
+
+
+def test_a_list_past_the_tool_limit_is_finished_by_the_next_run_and_none_is_left_unread(tmp_path):
+    app = Long(tmp_path, probes=None)
+    first = app.run(*[w(key) for key in keys(20)])
+    assert (first.stop, first.detail) == (Stop.BUDGET, "tool_calls")
+    assert of(app) == (["verified"] * 12 + [ON] * 8, "resumable")
+    assert app.resume().ok and of(app) == (["verified"] * 20, "done") and sent_keys(app) == keys(20)
+
+
+def test_a_budget_that_is_set_is_the_most_a_run_reads_and_the_rest_waits_unsent(tmp_path):
+    ids = keys(6)
+    app = App(tmp_path, probes=2)
+    first = app.run(*chain(ids))
+    assert (first.stop, first.detail) == (Stop.BUDGET, "probes")
+    assert of(app) == (["verified"] * 2 + [ON] * 4, "resumable") and len(app.store.gets) == 2
+    assert [r.step_id for r in app.approver.seen] == ids[:2]            # nobody is asked about a write that can not go
+    app.resume()
+    assert of(app)[0] == ["verified"] * 4 + [ON] * 2
+    assert app.resume().ok and of(app) == (["verified"] * 6, "done") and sent_keys(app) == ids
+
+
+def test_a_budget_that_is_set_bounds_the_reading_again_too(tmp_path):
+    app = App(tmp_path, probes=None, store=FailsOnce("a", "b"))
+    app.run(w("a"), w("b"))
+    app.probes = 1
+    app.resume()
+    assert app.store.gets == ["a", "b", "a"] and of(app)[0] == ["verified", "unverified"]
+    app.resume()
+    assert of(app) == (["verified", "verified"], "done") and app.store.puts == SENT[:2]
+
+
+def test_a_write_is_not_sent_when_no_tool_call_is_left_to_read_it_back(tmp_path):
+    class Three(App):
+        limits = Limits(max_steps=40, max_tool_calls=3)
+
+    app = Three(tmp_path, probes=None)
+    first = app.run(*ABC)
+    assert (first.stop, first.detail) == (Stop.BUDGET, "tool_calls") and app.store.puts == SENT[:1]
+    assert of(app) == (["verified", ON, ON], "resumable")
+    app.resume()
+    app.resume()
+    assert app.store.puts == SENT and of(app) == (["verified"] * 3, "done")
+
+
+def test_a_write_that_can_never_be_read_does_not_use_up_the_budget_of_one_still_to_send(tmp_path):
+    app = App(tmp_path, probes=1, store=Keyed(blind={"a"}))
+    app.run(w("a"), w("c"))
+    assert app.store.puts == [SENT[0]]
+    app.resume()
+    assert app.store.puts == [SENT[0], SENT[2]] and of(app) == (["unverified", "verified"], "done")
+
+
+def test_the_tool_calls_a_waiting_write_needs_are_not_spent_on_reading_again(tmp_path):
+    class Two(App):
+        limits = Limits(max_steps=40, max_tool_calls=2)
+
+    app = Two(tmp_path, probes=None, store=Keyed(blind={"a"}))
+    app.run(w("a"), w("c"))
+    assert app.store.puts == [SENT[0]]
+    app.resume()
+    assert app.store.puts == [SENT[0], SENT[2]] and of(app)[0] == ["unverified", "verified"]
+
+
+def test_the_unconfirmed_write_that_others_wait_for_is_read_first(tmp_path):
+    app = App(tmp_path, probes=None, store=FailsOnce("b", blind={"a"}))
+    app.run(w("a"), w("b"), w("c", after=("b",)))
+    assert app.store.puts == SENT[:2] and of(app)[0] == ["unverified", "unverified", ON]
+    app.probes = 1
+    app.resume()                                    # the one read goes to b, which c waits for
+    assert of(app) == (["unverified", "verified", ON], "resumable")
+    app.resume()                                    # and the next one to c
+    assert app.store.puts == SENT and of(app) == (["unverified", "verified", "verified"], "done")
+
+
+def test_a_blocked_list_keeps_no_room_for_a_write_it_will_not_send(tmp_path):
+    app = App(tmp_path, probes=None, store=FailsOnce("b", a="ack_lost", blind={"a"}), approver=ScriptedApprover(True, True, False))
+    app.run(w("a"), w("b"), w("c"))
+    assert of(app)[0] == ["blocking", "unverified", ON]
+    app.probes, app.approver = 2, ScriptedApprover(True)
+    app.resume()
+    assert of(app) == (["blocking", "verified", ON], "blocked") and app.store.puts == SENT[:2]
+
+
+def test_a_confirmation_that_can_not_be_saved_is_not_reported_as_done(tmp_path):
+    for at in range(1, 8):
+        folder = tmp_path / str(at)
+        folder.mkdir()
+        journal = Faulty(folder / "journal.json")
+        app = App(folder, journal=journal, probes=None, store=FailsOnce("a"))
+        app.run(w("a"))
+        journal.saves, journal.fail = 0, at
+        result = app.resume()
+        assert result.ok is False or of(app)[0] == ["verified"], (at, result.completion, of(app))
+        assert app.store.puts == SENT[:1]
+        app.journal.close()
+
+
+@pytest.mark.parametrize("how", ["kept", "journal", "new run"])
+def test_a_read_back_that_failed_once_is_made_again_by_the_next_run_and_nothing_is_sent_again(tmp_path, how):
+    app = App(tmp_path, probes=None, store=FailsOnce("a"))
+    steps = (w("a"), w("b", after=("a",)))
+    first = app.run(*steps)
+    assert dict(first.outcomes) == {"a": "not_confirmed", "b": "skipped"}
+    assert of(app) == (["unverified", ON], "ended_incomplete")
+    app.restart()
+    result = app.run(*steps) if how == "new run" else app.resume() if how == "kept" else app.recover()
+    assert result.ok and app.store.puts == SENT[:2] and of(app) == (["verified", "verified"], "done")
+
+
+def test_a_process_that_dies_while_reading_back_is_recovered_by_reading_again(tmp_path):
+    app = App(tmp_path, probes=None, store=FailsOnce("a", how=Killed))
+    with pytest.raises(Killed):
+        app.run(w("a"), w("b", after=("a",)))
+    app.restart()
+    assert of(app)[0] == ["unverified", ON]
+    assert app.recover().ok and app.store.puts == SENT[:2] and of(app) == (["verified", "verified"], "done")
+
+
+def test_a_run_cancelled_before_the_read_back_leaves_it_to_the_next_one(tmp_path):
+    app = App(tmp_path, probes=None)
+    steps = (w("a"), w("b", after=("a",)))
+    first = app.agent(plan(*steps), DONE).run(NORTH, TASK, request_id="req-1", cancel=lambda: bool(app.store.puts))
+    assert first.stop == Stop.CANCELLED and app.store.gets == [] and of(app)[0] == ["unverified", ON]
+    assert app.resume().ok and app.store.puts == SENT[:2] and of(app)[0] == ["verified", "verified"]
+
+
+def test_a_later_read_back_that_does_not_find_the_write_settles_nothing(tmp_path):
+    app = App(tmp_path, probes=None, store=FailsOnce("a", a="silent"))
+    app.run(w("a"), w("b", after=("a",)))
+    for runs in (2, 3):
+        assert not app.resume().ok
+        assert app.store.gets == ["a"] * runs and app.store.puts == SENT[:1]           # one read a run, never a send
+        assert of(app) == (["unverified", ON], "ended_incomplete")
+    assert not [e for e in app.status().entries if e.current_state in (S.VERIFIED, S.FAILED, S.RECONCILIATION_REQUIRED)]
+
+
+def test_a_write_only_a_receipt_stands_behind_is_not_read_and_what_waits_for_it_stays(tmp_path):
+    app = receipt_only(App(tmp_path, probes=None))
+    app.run(w("a"), w("b", after=("a",)))
+    app.resume()
+    assert app.store.puts == SENT[:1] and app.store.gets == [] and of(app) == (["unverified", ON], "ended_incomplete")
+
+
+def test_a_write_with_no_read_back_is_not_held_up_by_the_budget(tmp_path):
+    class Three(App):
+        limits = Limits(max_steps=40, max_tool_calls=3)          # one tool call each: none is kept for a read-back
+
+    app = receipt_only(Three(tmp_path, probes=1))
+    app.run(*ABC)
+    assert app.store.puts == SENT and of(app) == (["unverified"] * 3, "done")
+
+
+def test_one_run_reads_the_unconfirmed_writes_and_all_that_then_go(tmp_path):
+    before, behind = keys(6, "a"), keys(6, "b")
+    app = Long(tmp_path, probes=None, store=FailsOnce(*before))
+    app.run(*[w(key) for key in before], *[w(second, after=(first,)) for first, second in zip(before, behind)])
+    assert sent_keys(app) == before
+    assert app.resume().ok and sent_keys(app) == before + behind and of(app) == (["verified"] * 12, "done")
+
+
+def test_a_confirmed_write_opens_the_whole_chain_behind_it_in_one_run(tmp_path):
+    ids = keys(8)
+    app = App(tmp_path, probes=None, store=FailsOnce(ids[0]))
+    app.run(*chain(ids))
+    assert sent_keys(app) == ids[:1]
+    assert app.resume().ok and sent_keys(app) == ids and of(app) == (["verified"] * 8, "done")
+
+
+@pytest.mark.parametrize("how", ["fail", "die before", "die after"])
+def test_whatever_save_is_lost_while_reading_again_nothing_is_sent_twice(tmp_path, how):
+    for at in range(1, 40):
+        folder = tmp_path / str(at)
+        folder.mkdir()
+        journal = Faulty(folder / "journal.json")
+        app = App(folder, journal=journal, probes=None, store=FailsOnce("a"))
+        app.run(w("a"), w("b", after=("a",)))
+        journal.saves = 0
+        if how == "fail":
+            journal.fail = at
+        else:
+            journal.die, journal.after = at, how == "die after"
+        try:
+            app.resume()
+        except Killed:
+            pass
+        reached = journal.saves >= at
+        app.restart()
+        app.resume()
+        counts = collections.Counter(sent_keys(app))
+        states = of(app)[0]
+        assert counts["a"] == 1 and counts["b"] <= 1 and states[0] == "verified", (at, counts, states)
+        # b is left open only where its dispatch is on record: it is read, never sent
+        assert states[1] == "blocking" or (states[1] == "verified" and counts["b"] == 1), (at, counts, states)
+        app.journal.close()
+        if not reached:
+            break
+    assert 1 < at < 39
+
+
+def test_under_approve_all_first_an_unconfirmed_write_is_read_before_the_person_is_asked(tmp_path):
+    app = App(tmp_path, mode="approve_all_first", probes=None, store=FailsOnce("a"))
+    app.run(w("a"), w("b", after=("a",)), w("c"))
+    assert app.store.puts == SENT[:1]                                   # nothing after the write that could not go
+    assert app.resume().ok and app.store.puts == SENT
+    assert [r.step_id for r in app.plan_approver.seen[-1].writes] == ["b", "c"]
+
+
+@pytest.mark.parametrize("probes, tools", [(1, 24), (None, 2)])
+def test_under_approve_all_first_no_room_is_kept_while_one_that_can_not_go_holds_the_rest(tmp_path, probes, tools):
+    class Tight(App):
+        limits = Limits(max_steps=40, max_tool_calls=tools)
+
+    app = Tight(tmp_path, mode="approve_all_first", probes=probes, store=FailsOnce("a"))
+    app.run(w("a"), w("b", after=("a",)), w("c"))
+    assert app.store.puts == SENT[:1] and of(app)[0] == ["unverified", ON, ON]
+    for _ in range(3):                                                  # `c` could go, but `b` holds it back until `a` is read
+        app.resume()
+    assert app.store.puts == SENT and of(app) == (["verified"] * 3, "done")
+
+
+def test_under_best_effort_room_is_kept_for_a_ready_write_though_another_can_not_go(tmp_path):
+    app = App(tmp_path, probes=1, store=Keyed(blind={"a"}))
+    app.run(w("a"), w("b", after=("a",)), w("c"))
+    assert app.store.puts == SENT[:1]
+    app.resume()
+    assert app.store.puts == [SENT[0], SENT[2]] and of(app)[0] == ["unverified", ON, "verified"]
+
+
+def test_under_approve_all_first_a_write_left_for_a_new_run_holds_back_none_before_it(tmp_path):
+    app = App(tmp_path, mode="approve_all_first", probes=1, store=Keyed(blind={"a"}))
+    app.run(w("a"), w("c"), step_reason("think"), w("d", after=("a", "think")))
+    assert app.store.puts == SENT[:1]
+    app.recover()                                       # `d` is left for a new run, so `c` still goes and keeps its room
+    assert app.store.puts == [SENT[0], SENT[2]] and of(app)[0] == ["unverified", "verified", ON]
+
+
+def test_under_approve_all_first_a_wait_for_a_write_still_to_go_holds_nothing_back(tmp_path):
+    app = App(tmp_path, mode="approve_all_first", probes=1, store=Keyed(blind={"a"}))
+    app.run(w("a"), w("b"), w("c", after=("b",)))
+    assert app.store.puts == SENT[:1]
+    app.resume()
+    assert app.store.puts == SENT[:2] and of(app)[0] == ["unverified", "verified", ON]
+    app.resume()
+    assert app.store.puts == SENT and of(app)[0] == ["unverified", "verified", "verified"]
+
+
+@pytest.mark.parametrize("mode", ["approve_all_first", "atomic"])
+def test_nobody_is_asked_when_all_that_is_left_is_to_read(tmp_path, mode):
+    app = App(tmp_path, mode=mode, transactional=True, probes=None, store=FailsOnce("a"))
+    app.run(w("a"))
+    asked = app.prompts()
+    assert app.resume().ok and app.prompts() == asked and app.store.puts == SENT[:1]
+    assert of(app) == (["verified"], "done")
+
+
+@pytest.mark.parametrize("probes, reads", [(None, 4), (8, 5), (2, 2)])
+def test_without_a_request_policy_the_budget_is_as_it_was_and_no_write_is_held_back(tmp_path, probes, reads):
+    app = App(tmp_path, probes=probes)
+    app.agent(plan(*[w(key) for key in keys(5)]), DONE, requests=False).run(NORTH, TASK, request_id="req-1")
+    assert sent_keys(app) == keys(5) and len(app.store.gets) == reads
