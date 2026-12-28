@@ -115,6 +115,7 @@ _WHY = {
            "request_halted": "an earlier write of this request did not go through",
            "request_id_required": "no request id was given", "plan_changed": "the list of writes is not the one on record",
            "not_saved": "the application could not save the list of writes",
+           "not_declared": "the list of writes could not be recorded",
            "dependency_open": "a write it waits for is not confirmed",
            "run_needed": "it waits for a step that only a new run carries out"},
     "hinglish": {"denied": "approval nahi mili", "stale": "approval purani ho gayi thi", "no_approver": "approve karne wala koi nahi",
@@ -131,6 +132,7 @@ _WHY = {
                  "request_halted": "is request ka pehle wala write poora nahi hua",
                  "request_id_required": "request id nahi di gayi", "plan_changed": "writes ki list record wali list nahi hai",
                  "not_saved": "application writes ki list save nahi kar saki",
+                 "not_declared": "writes ki list record nahi ho saki",
                  "dependency_open": "jis write ka intezaar tha woh confirm nahi",
                  "run_needed": "yeh aise step ke baad aata hai jo sirf naya run chalata hai"},
     "hi": {"denied": "मंज़ूरी नहीं मिली", "stale": "मंज़ूरी पुरानी हो गई थी", "no_approver": "मंज़ूरी देने वाला कोई नहीं",
@@ -146,6 +148,7 @@ _WHY = {
            "request_halted": "इस request का पहले वाला write पूरा नहीं हुआ",
            "request_id_required": "request id नहीं दी गई", "plan_changed": "writes की सूची दर्ज सूची नहीं है",
            "not_saved": "application writes की सूची सहेज नहीं सकी",
+           "not_declared": "writes की सूची दर्ज नहीं हो सकी",
            "dependency_open": "जिस write का इंतज़ार था वह पक्का नहीं",
            "run_needed": "यह ऐसे चरण के बाद आता है जिसे सिर्फ़ नया run चलाता है"},
 }

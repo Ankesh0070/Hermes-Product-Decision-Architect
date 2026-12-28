@@ -51,8 +51,8 @@ from .effects import Completion, WriteState
 from .execution import CallRecord, CallState, ExecutionPolicy, classify
 from .identity import (TENANT_CONFLICT, caller_key, caller_of, id_of, known_caller, log_id, tenant_key_of,   # noqa: F401
                        tenant_of_request)                        # `caller_key` is read from here by callers of this module
-from .journal import (DuplicateIntent, JournalError, NotNow, ReleaseRefused, RequestConflict, RequestSpent, TenantConflict, acting,
-                      bound_elsewhere, digest, intent_key, owner_hash)
+from .journal import (NOT_DECLARED, DuplicateIntent, JournalError, NotNow, ReleaseRefused, RequestConflict, RequestSpent,
+                      TenantConflict, acting, bound_elsewhere, digest, intent_key, owner_hash, seen_in_place)
 from .plan import intent_arguments, target_arguments, tool_roots
 from .types import Limits, Message, RunResult, Stop, ToolCall, TraceStep, Turn
 from .verify import (DEFAULT_PROBES, ActionsState, Advice, CallNote, ClaimsState, Escalation, Rejection, Verdict,
@@ -124,7 +124,7 @@ class _State:
                  "principal", "rejections", "corrections", "run_id", "principal_key", "approvals", "journaled", "unrecorded",
                  "reason", "shown", "run_recorded", "signals", "missing", "request_key", "reused", "caller", "ahead",
                  "denied", "write_plan", "child_keys", "payloads", "settled", "halted", "plan_yes", "plan_asked",
-                 "resumed", "from_record", "after", "probe_budget")
+                 "resumed", "from_record", "after", "probe_budget", "undeclared")
 
     def __init__(self, start: float):
         self.start, self.steps, self.calls, self.chars, self.denials = start, 0, 0, 0, 0
@@ -170,6 +170,7 @@ class _State:
         self.payloads: dict = {}                    # plan step number -> what its write asks for (the journal's key of it)
         self.settled: dict = {}                     # plan step number -> its status, where nothing is to be sent for it
         self.halted = ""                            # why the whole request is not carried out
+        self.undeclared = False                     # the write list could not be saved: what is noted down says so
         self.plan_yes: dict = {}                    # plan step number -> (tool, document) the whole list was approved with
         self.plan_asked = False
         self.resumed = None                         # the request's record, when this run is a `resume`
@@ -719,7 +720,8 @@ class Agent:
             action = write_down(
                 intent_key=key, run_id=st.run_id, principal_id=st.principal_key[:64], tool_name=name,
                 operation=operation, target=target, call_n=st.calls + 1, request_key=st.request_key, payload_key=payload,
-                owner_key=owner_hash(st.principal_key))
+                owner_key=owner_hash(st.principal_key),
+                **({"error_class": NOT_DECLARED} if st.undeclared else {}))
         except TenantConflict:                                   # another tenant wrote under the id since this run began
             self._event(events.AUTHZ_DENIED, cid, pid, reason="request", why=TENANT_CONFLICT)
             st.denied = TENANT_CONFLICT
@@ -815,19 +817,22 @@ class Agent:
             key, payload = action.intent_key, action.payload_key
             asked = self._journal.request_entries(st.request_key) if st.request_key else ()
             open_ = self._journal.open_actions(key)
-            mine = [e for e in self._journal.entries(st.run_id)
-                    if e.intent_key == key and e.action_id != action.action_id and e.dispatched_at is not None
-                    and e.current_state != WriteState.REFUSED]
+            own = [e for e in self._journal.entries(st.run_id) if e.intent_key == key and e.action_id != action.action_id]
+            mine = [e for e in own if e.dispatched_at is not None and e.current_state != WriteState.REFUSED]
         except Exception:                                        # noqa: BLE001 - what can not be read is not ruled out
             self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
             return "journal"
         if asked:                                                # what the same request did in earlier runs comes first
-            if bound_elsewhere(asked, payload, st.run_id):
+            # a declared write is one of its list, which the journal holds it to; the first run may have noted only some
+            if not st.write_plan and bound_elsewhere(asked, payload, st.run_id):
                 return "request_conflict"
             sent = [e for e in asked if e.payload_key == payload and e.run_id != st.run_id and e.dispatched_at is not None
                     and e.current_state != WriteState.REFUSED]
             if sent:
                 return self._same_request(st, principal, contract, arguments, sig, action, sent, cancel, cid, pid, step)
+        # this request, or this run, has seen it in place and not sent it: it never does. It is read back and said as it is
+        if not mine and any(map(seen_in_place, (*own, *(e for e in asked if e.payload_key == payload)))):
+            return self._repeat(st, principal, contract, arguments, sig, False, cancel, cid, pid, step)
         if not open_:                                            # inside one run an intent is sent once
             if any(e.current_state == WriteState.VERIFIED for e in mine):   # what was true then may not be now
                 return self._repeat(st, principal, contract, arguments, sig, True, cancel, cid, pid, step)

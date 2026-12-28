@@ -28,7 +28,7 @@ deliver a false claim.
 | Two runs that want the same thing at once | It is sent once. `dispatch` refuses while the other is open, and, when the other was confirmed after this run started (a task counts from its parent run), nothing is sent: the write is read back and the entry is `refused` as `in_place` or `not_repeated`. A run that starts after the confirmation means it anew. Two runs with two different request ids are two requests: a confirmation under one does not stop the other |
 | Holds in the same run | For unknown, partial and to-be-reconciled writes. An accepted write holds nothing but its own intent |
 | `ok` | False unless every write is verified, or there is none, in both modes |
-| Asked again for a verified write | Not sent again **within one run**, when another run confirmed it while this one was going on, or **under the same request id**. A later run without that id sends it again. Where it is not sent, it is read back first. Found, and this run sent it: `already_done` (counts as verified). Found, and this run did not send it: `in_place` (`unconfirmed`). Not found, or it can not be read (no probe, no budget): `not_repeated` (`failed`). So after A, B, A again, the third is `not_repeated` |
+| Asked again for a verified write | Not sent again **within one run**, when another run confirmed it while this one was going on, or **under the same request id**. A later run without that id sends it again. Where it is not sent, it is read back first. Found, and this run sent it: `already_done` (counts as verified). Found, and this run did not send it: `in_place` (`unconfirmed`). Not found, or it can not be read (no probe, no budget): `not_repeated` (`failed`). So after A, B, A again, the third is `not_repeated`. A write a run saw in place, and did not send, is not sent under that run or request id afterwards either |
 | A plan step that can only write | Ends `not_written` when no write was asked for, and the run is `failed`, also when the step was skipped or never reached. A step that may also read, and a run without a plan, say nothing about what had to be written |
 | `report` with a journal | A run that asked or needed to write gets the composed answer, the same as `enforce`. A run with no write gets the model's reply without the sentences `claim_words` reads as "done", followed by "Nothing was changed, saved or sent in this run."; a reply that claims nothing is delivered as it is |
 | `enforce` with a journal | The answer is composed; no correction call is made; the reply only chooses which reads to quote |
@@ -126,6 +126,8 @@ The table is about the holder of the id, the user who asked first. What another 
 | `verified` | Not sent. Read back first: found, `already_done` (the run can be `completed`); not found, `not_repeated` (`failed`). Where the tool has no read-back, a person's finding is reused |
 | `unknown_write`, `acknowledged_unverified`, `partially_completed`, `reconciliation_required`, `dispatched` (a crash after the send) | Not sent, and the retry settles nothing: `reconciliation_required`. A person settles it (`reconcile`) |
 | `failed` | Not sent: `not_repeated`. To try again, use a new request id |
+| None under this id: it was refused `reconciliation_required` because the same write was open under another | While that one is open, `reconciliation_required`. Confirmed made, by a read-back or a person: not sent by this id, ever; read back, it is `in_place` (`unconfirmed`), else `not_repeated` (`failed`). Confirmed not made: sent, once it is approved where it needs approval. A new request id asks for it anew |
+| Not sent, because a read-back showed it made (`in_place`) or it was not to be made again (`not_repeated`) | Not sent, now or later under this id. Read back again: found, `in_place` (`unconfirmed`); else `not_repeated` (`failed`). A new request id sends it |
 | Never sent (refused, cancelled), one of the first run's writes, and no run is on it | Sent, once it is approved where it needs approval. Not while another write of the request, sent by another run, has not said how it ended (`dispatched`, `unknown_write`, `partially_completed`, `reconciliation_required`): then nobody is asked, and the word is `request_unsettled` |
 | Anything, but the retry asks for another tool, action, target or arguments | `request_conflict`: no person is asked, nothing is sent, and the run is `failed`; `unknown` beside a write that was sent and is not settled, which the answer then calls `reconciliation_required`. That is the reason on record whatever else would also have turned it down. A request id is what the **first run that asked for a write** under it asked for, so one run may ask for several writes, and a later run can not add to them |
 | Sent and not verified, and no entry of the retry speaks of it | The run takes it into its completion and its answer; it is not `completed` or `no_write`. It reads as the write stands: `unknown`, `unconfirmed` for `acknowledged_unverified`, `partial` for `partially_completed` |
@@ -251,6 +253,10 @@ The path of a planned write:
 
 - **Provider-level deduplication is not solved.** A service may act twice on one delivery, ignore the key, or forget it. Whether
   the handler passes the key on is the handler's.
+- **Across two request ids a write goes at most once while one waits on the other, and only then.** The id that was refused
+  `reconciliation_required` never sends the write once the open one is confirmed made. The confirmation and the mark it leaves
+  on the refused entry are saved in one write. A write refused without a request id, or one that never met the open one, is not
+  held: it is another request.
 - **Nothing is exactly-once, and without a request id a retry is not safe.** What is still held back: a write of the same tool,
   target and arguments while the earlier one is not settled. It is not sent, and reads `reconciliation_required`, or `in_place`
   (`unconfirmed`) when the read-back finds it, never `verified`. What is not held back: a retry worded differently, which is
@@ -369,10 +375,15 @@ describe a request id without it. What differs in request mode is here.
 The whole ordered list goes on record, with an entry for each write not yet sent, before anybody is asked and before anything is
 sent. `on_declared`, where given, is handed a copy; if it raises, nothing is asked or sent (`not_saved`).
 
+**A list that could not be saved.** Nothing is asked or sent and the run ends with the detail `journal`. The id is not spent:
+`reservation()` says `not_declared` and that it can be released, `resume` says `not_declared`, and the same id can declare the
+list again. Until it does, the id takes no other write. Once a list is on record, it is the list that says which writes the id
+is for, not what a first run managed to note down.
+
 | `mode` | Who is asked, and when | When a write is not accepted |
 |---|---|---|
 | `best_effort` (the default) | The approver, for each write that needs it, just before it is sent | It and what waits for it stop; the others go on in that run, one whose outcome is unknown notwithstanding |
-| `approve_all_first` | `plan_approver`, once, for every write still to be sent. If one of them can not go, nobody is asked and none goes | None of those still to go is sent by this run (`request_halted`). A later run asks again for what is left, and says which were accepted and which failed |
+| `approve_all_first` | `plan_approver`, once in a run, for the writes still to be sent that can go in it. One that can not go is not asked about and not sent: it reads its own word (`dependency_open`, `precheck`, `not_authorised`, …), `held` names it, and the others go on. A write goes only once each write it waits for is `verified`, and its precheck is asked when it has nothing left to wait for | After a write that was tried and not accepted, none of those still to go is sent by this run (`request_halted`). A later run asks again for what is left and can go, and says which were accepted and which failed |
 | `atomic` | As `best_effort` | It takes one write, of a tool whose `WritePolicy` says `transactional`, else `atomic_unsupported`. A partial one is left to a person |
 
 Nothing is rolled back in any mode, and `transactional` is the application's word.
@@ -387,6 +398,7 @@ Nothing is rolled back in any mode, and `transactional` is the application's wor
 | `verified` | Not sent, and not read back again: it is reported done from the record |
 | `acknowledged_unverified` | Not sent. Where its tool has a probe it is read back once: found, it is `verified` and what waits for it can go. Otherwise nothing changes: it counts as accepted, and a write that waits for it does not go (`dependency_open`) |
 | `failed` | Not sent under this id |
+| None, but a run saw it in place or was not to make it again (`in_place`, `not_repeated`) | Not sent under this id. Read back where there is room: found, `in_place` (`unconfirmed`); else `not_repeated` (`failed`). A write that waits for it does not go (`dependency_open`) |
 | `dispatched`, `unknown_write`, `partially_completed`, `reconciliation_required` | Read back once, never sent. Confirmed, it is `verified`. Otherwise no other write of the list goes (`request_unsettled`) until a person settles it (`reconcile`) |
 | Never sent | Sent once what it waits for is `verified`, and once approved where it needs approval. A yes does not carry over from one run to another |
 
@@ -395,7 +407,8 @@ Nothing is rolled back in any mode, and `transactional` is the application's wor
 | What differs | Word |
 |---|---|
 | Another tool, target or argument under a key, the same write under a new key, or a write the list does not have | `request_conflict` |
-| The same writes in another order, dependency or mode, a write left out, or a step that a write waited for left out | `plan_changed` |
+| The same writes in another order, dependency or mode, or a write left out | `plan_changed` |
+| A step that is no write, which a write waits for, added, left out or changed: its id, kind, tools, literal call or the writes behind it, not its title or `max_calls` | `plan_changed` |
 | `resume` from the journal alone, where the tool or its contract now reads a stored write as another one | `plan_changed` |
 | The id was used before without a list | `request_conflict` |
 | A run without `RequestPolicy` tries to write under a declared id | `plan_changed` |
@@ -405,7 +418,7 @@ Two spellings of one call (`a.txt` and `./a.txt`) are one write, not a change.
 **Read-backs.** `VerificationPolicy.max_probes` is the most probe calls one run makes. A number (1 to 32) is the limit as it
 is. Not set (`None`), it is 4, and in request mode it is worked out from the list (`read_back_budget`): one for each write
 whose tool has a probe and that is either unconfirmed, or not sent with nothing in its way (every write it waits for is
-`verified`, or one this run can confirm). Never fewer than 4, never more than 32; a list has at most 20 writes. A read-back is
+`verified`, or one this run can confirm). One seen in place and never sent counts as unconfirmed. Never fewer than 4, never more than 32; a list has at most 20 writes. A read-back is
 also a tool call, so `max_tool_calls` bounds it too.
 
 - A listed write whose tool has a probe is sent only with room to read it back: a probe left, and two tool calls. Without
@@ -413,20 +426,22 @@ also a tool call, so `max_tool_calls` bounds it too.
   sends them. No room can be kept that way against the time limit, a cancellation or the character budget: a write sent
   just before one of these can be left unverified by that run, and a later run reads it.
 - At the start of a run the unsettled writes are read first, then the accepted ones, those that others wait for before the
-  rest. While a write is ready to be sent, the room to read it back is left. Under `approve_all_first` that is only while
-  every write still to go can go, since one that can not keeps all of them back.
+  rest, and last those seen in place and never sent. While a write is ready to be sent, the room to read it back is left.
 - Only a read that finds an accepted write changes anything. One that does not find it, or fails, settles nothing: a later
   run reads it again, or a person settles it (`reconcile`). No read-back sends anything.
 
 **`resume`.** `PlannedAgent.resume(principal, request_id=...)` reads the list from the journal, calls no model and sends what may
-still go. An id with no list is `unknown_request`. It runs writes only, so a write that waits for a read or reasoning step of
-its own is not sent (`run_needed`; what waits for it is `dependency_open`, and under `approve_all_first` every write after it
-is `request_halted`). A new `run` whose plan matches the list does that step and sends the write.
+still go. An id with no list is `unknown_request`, or `not_declared` where the list could not be saved. It runs writes only,
+so a write that waits for a read or reasoning step of its own is not sent (`run_needed`; what waits for it is
+`dependency_open`, and the others go on, in every mode). A new `run` whose plan matches the list does that step and sends the
+write.
 
 **Limits of request mode.**
 
-- `reservation()` says where a declared request stands: `in_progress`, `blocked`, `done`, `resumable` or `ended_incomplete`. It
-  also says `resumable` for a write that only a new run can send.
+- `reservation()` says where a declared request stands: `in_progress`, `blocked`, `done`, `resumable` or `ended_incomplete`,
+  and `not_declared` where the list could not be saved. It also says `resumable` for a write that only a new run can send.
+  `done` means every write was accepted and none is left to send: one of them may still be unverified.
+- A write seen in place and never sent by this request is not verified, so what waits for it does not go under this id.
 - `ended_incomplete` is also said where a later run may still confirm an unverified write and then go on.
 - With a `max_probes` set lower than the number of writes that stay unconfirmed, the same ones are read first in each run, and
   another may not be read at all until the number is raised or the earlier ones are settled.

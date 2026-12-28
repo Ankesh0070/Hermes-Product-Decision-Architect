@@ -565,11 +565,12 @@ def test_approve_all_first_resumed_asks_again_for_what_is_left(tmp_path):
     assert dict(result.outcomes) == {"a": "ok", "b": "call_failed", "c": "ok"} and not result.ok
 
 
-def test_approve_all_first_asks_nobody_when_one_write_can_not_go(tmp_path):
+def test_approve_all_first_does_not_ask_about_a_write_that_can_not_go(tmp_path):
     app = App(tmp_path, mode="approve_all_first", refused_keys={"b"})
     result = app.run(*ABC)
-    assert app.store.puts == [] and app.prompts() == 0
-    assert refused_with(result) == [(S.REFUSED, "request_halted"), (S.REFUSED, "precheck"), (S.REFUSED, "request_halted")]
+    assert app.store.puts == [SENT[0], SENT[2]] and app.prompts() == 1 and not result.ok
+    assert [r.step_id for r in app.plan_approver.seen[0].writes] == ["a", "c"]
+    assert (S.REFUSED, "precheck") in refused_with(result)
 
 
 @pytest.mark.parametrize("when", ["asked", "after_the_first"])
@@ -1418,15 +1419,13 @@ def test_behind_a_write_that_was_sent_the_other_step_is_behind_too(tmp_path):
     assert app.recover().ok and app.store.puts == SENT[1:]
 
 
-def test_under_approve_all_first_nothing_after_an_unreachable_write_goes(tmp_path):
+def test_under_approve_all_first_a_write_that_does_not_wait_for_an_unreachable_one_still_goes(tmp_path):
     app = App(tmp_path, mode="approve_all_first", plan_approver=PlanYes(False))
     looked(app, w("a"), LOOK, w("b", after=("look",)), w("c"))
-    keys = [x.child_write_key for x in app.declared().writes]
     app.restart()
     app.plan_approver = PlanYes(True)
     app.recover()
-    before = keys[:keys.index("b")]
-    assert app.store.puts == [s for s in SENT if s[0] in before]
+    assert app.store.puts == [SENT[0], SENT[2]]                        # only `b`, which waits for the step, is left unsent
 
 
 def test_a_run_that_drops_the_step_a_write_waited_for_is_plan_changed(tmp_path):
@@ -1728,16 +1727,16 @@ def test_under_approve_all_first_an_unconfirmed_write_is_read_before_the_person_
 
 
 @pytest.mark.parametrize("probes, tools", [(1, 24), (None, 2)])
-def test_under_approve_all_first_no_room_is_kept_while_one_that_can_not_go_holds_the_rest(tmp_path, probes, tools):
+def test_under_approve_all_first_a_write_that_can_not_go_yet_does_not_stall_the_rest(tmp_path, probes, tools):
     class Tight(App):
         limits = Limits(max_steps=40, max_tool_calls=tools)
 
     app = Tight(tmp_path, mode="approve_all_first", probes=probes, store=FailsOnce("a"))
     app.run(w("a"), w("b", after=("a",)), w("c"))
     assert app.store.puts == SENT[:1] and of(app)[0] == ["unverified", ON, ON]
-    for _ in range(3):                                                  # `c` could go, but `b` holds it back until `a` is read
+    for _ in range(3):                                                  # `b` waits until `a` is read; `c` does not wait for `b`
         app.resume()
-    assert app.store.puts == SENT and of(app) == (["verified"] * 3, "done")
+    assert app.store.puts == [SENT[0], SENT[2], SENT[1]] and of(app) == (["verified"] * 3, "done")
 
 
 def test_under_best_effort_room_is_kept_for_a_ready_write_though_another_can_not_go(tmp_path):

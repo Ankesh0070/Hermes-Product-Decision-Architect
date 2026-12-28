@@ -73,12 +73,13 @@ class PlannedWrite:
 
 @dataclass(frozen=True)
 class PlanApprovalRequest:
-    """What "approve_all_first" asks: one yes for every write that is still to be sent."""
+    """What "approve_all_first" asks: one yes for every write that is still to be sent and can go in this run."""
     mode: str
     write_plan: str                        # the digest of the whole ordered list
     writes: tuple                          # ApprovalRequest of each write to be sent, in the order they go
-    done: tuple = ()                       # keys of the writes of the list already sent: not sent again
+    done: tuple = ()                       # keys of the writes already sent, or seen in place: not sent again
     closed: tuple = ()                     # keys of those that failed: not sent again under this request id
+    held: tuple = ()                       # keys of those this run can not send: not asked about, and left unsent
 
 
 def approval_payload(*, run: str, principal: str, plan_hash: str, step_id: str, step_number: int, goal: str, title: str,

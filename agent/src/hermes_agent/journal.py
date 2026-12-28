@@ -79,6 +79,8 @@ RELEASE_EVENT = "reservation_released"
 RELEASE_REASONS = ("user_cancelled", "approval_denied", "approval_expired", "not_sent_confirmed")
 # a write never sent whose effect may be there all the same: it keeps its request id
 _MAY_EXIST = (ALREADY_DONE, NOT_REPEATED, IN_PLACE, "reconciliation_required", "unknown_outcome")
+NOT_DECLARED = "not_declared"          # a write noted down because its list could not be saved
+MADE_SINCE = "made_since"              # evidence on a refused entry: the open write it was refused beside is confirmed made
 
 
 @dataclass(frozen=True)
@@ -112,6 +114,14 @@ class ActionRecord:
 def _sent(record: ActionRecord) -> bool:
     """Did it reach the tool, as far as is known? A call the runner turned down after dispatch did not."""
     return record.dispatched_at is not None and record.current_state != WriteState.REFUSED
+
+
+def seen_in_place(record: ActionRecord) -> bool:
+    """Not sent by this entry, and the request id it is under never sends that write: a read-back showed it made already, it
+    was not to be made again, or the open write it was refused beside has since been confirmed."""
+    return record.dispatched_at is None and (
+        (record.current_state == WriteState.REFUSED and record.error_class in (IN_PLACE, NOT_REPEATED))
+        or any(pair[0] == MADE_SINCE for pair in record.evidence))
 
 
 def _speaks_of_it(record: ActionRecord) -> bool:
@@ -156,6 +166,13 @@ def owner_hash(principal: str) -> str:
 def same_request_id(one: str, other: str) -> bool:
     """Are two request keys of the same request id, whoever's?"""
     return bool(one) and bool(other) and one.partition(".")[0] == other.partition(".")[0]
+
+
+def list_not_saved(rows: tuple, payloads: Optional[set] = None) -> bool:
+    """Is what a request id holds what a list that could not be saved left behind? Then nothing was sent under it, and a list
+    that has each of the writes noted down (`payloads`) may still be declared."""
+    return (bool(rows) and rows[0].error_class == NOT_DECLARED and all(r.dispatched_at is None for r in rows)
+            and (payloads is None or all(r.payload_key in payloads for r in rows if r.error_class == NOT_DECLARED)))
 
 
 def bound_elsewhere(rows: tuple, payload: str, run_id: str) -> bool:
@@ -208,6 +225,7 @@ class DeclaredWrite:
     arguments: str                         # what the tool is called with, as canonical JSON and as first asked
     after: tuple = ()                      # the places of the writes it waits for
     needs_step: bool = False               # it also waits for a step that is no write, which no write in `after` waits for
+    waits_on: str = ""                     # a hash of what tells those steps from others, "" for none
 
 
 @dataclass(frozen=True)
@@ -229,8 +247,8 @@ class Reservation:
     generation: int                        # how often it has been released: a release names this number
     entries: tuple                         # the entries holding it, oldest first
     why: str                               # "" when it may be released, else the word a release would be refused with
-    # these four only for a declared request
-    status: str = ""                       # in_progress | blocked | done | resumable | ended_incomplete
+    # these four only for a declared request; `status` also where its list could not be saved
+    status: str = ""                       # in_progress | blocked | done | resumable | ended_incomplete | not_declared
     mode: str = ""
     digest: str = ""
     writes: tuple = ()                     # (seq, tool, verified | unverified | blocking | failed | not_sent) of each write
@@ -248,7 +266,8 @@ class ActionJournal(Protocol):
                   request_key: str = "") -> RunRecord: ...
 
     def request(self, *, intent_key: str, run_id: str, principal_id: str, tool_name: str, operation: str, target: str,
-                call_n: int = 0, request_key: str = "", payload_key: str = "", owner_key: str = "") -> ActionRecord: ...
+                call_n: int = 0, request_key: str = "", payload_key: str = "", owner_key: str = "",
+                error_class: str = "") -> ActionRecord: ...       # given only as "not_declared", and only in request mode
 
     # A person is asked only where `reserve` answers `pending_approval`. `not_asked` is refused with its `error_class`, or
     # left to `dispatch` to refuse where that is "". A `not_asked` entry is never sent.
@@ -327,14 +346,16 @@ def write_plan_digest(request_key: str, owner_key: str, mode: str, writes: tuple
 
 def _identity(writes: tuple) -> tuple:
     """What tells one write list from another. Not the arguments as written: two spellings of one call are one write, and
-    `payload_key` is what they share. Nor `needs_step`: a list may add such a wait, and `declare` sees to one dropped."""
-    return tuple(dataclasses.replace(w, arguments="", needs_step=False) for w in writes)
+    `payload_key` is what they share. `needs_step` and `waits_on` count: a step that is no write, added, dropped or
+    replaced, makes another list."""
+    return tuple(dataclasses.replace(w, arguments="") for w in writes)
 
 
 def child_status(rows: tuple, payload_key: str) -> tuple:
     """(where one write of a request stands, its entries that were sent). `verified` and `unverified` were accepted, and are
     never sent again; `blocking` may or may not have happened; `failed` changed nothing and is closed under this id;
-    `not_sent` may still be sent."""
+    `not_sent` may still be sent. `unverified` and `failed` with no sent entry: it is made already, or is not to be made
+    again, and it is not sent under this id either; the latest such entry says which."""
     sent = tuple(r for r in rows if r.payload_key == payload_key and _sent(r))
     states = {r.current_state for r in sent}
     if WriteState.VERIFIED in states:
@@ -343,7 +364,12 @@ def child_status(rows: tuple, payload_key: str) -> tuple:
         return "blocking", sent
     if WriteState.ACKNOWLEDGED_UNVERIFIED in states:
         return "unverified", sent
-    return ("failed" if sent else "not_sent"), sent
+    if sent:
+        return "failed", sent
+    seen = [r for r in rows if r.payload_key == payload_key and seen_in_place(r)]
+    if seen:
+        return ("failed" if seen[-1].error_class == NOT_REPEATED else "unverified"), sent
+    return "not_sent", sent
 
 
 def current_action() -> Optional[tuple]:
@@ -479,11 +505,14 @@ class MemoryJournal:
         """A journal that stores writes the whole of what is about to count. Raising keeps the change out. `releases` is given
         when a release is what changes, `requests` when a write list is declared."""
 
-    def _put(self, record: ActionRecord) -> ActionRecord:
+    def _put(self, record: ActionRecord, *beside: ActionRecord) -> ActionRecord:
+        """`beside`: entries that change with it, in the same write: all of them count, or none."""
+        changed = {each.action_id: each for each in (record, *beside)}
         if self._on_write is not None:
-            self._on_write(dataclasses.asdict(record))
-        self._commit({**self._rows, record.action_id: record}, self._runs)
-        self._rows[record.action_id] = record
+            for each in changed.values():
+                self._on_write(dataclasses.asdict(each))
+        self._commit({**self._rows, **changed}, self._runs)
+        self._rows.update(changed)
         return record
 
     def _put_run(self, run: RunRecord) -> RunRecord:
@@ -563,9 +592,9 @@ class MemoryJournal:
             payload_key = payload_key or intent_key
             rows = self.request_entries(request_key)
             answer, word = "not_asked", ""
-            if bound_elsewhere(rows, payload_key, run_id):
+            if self._bound_elsewhere(rows, request_key, payload_key, run_id):
                 word = "request_conflict"
-            elif any(r.payload_key == payload_key and _sent(r) for r in rows):
+            elif any(r.payload_key == payload_key and (_sent(r) or seen_in_place(r)) for r in rows):
                 pass
             elif any(r.payload_key == payload_key and r.run_id != run_id and self._on_its_way(r, rows) for r in rows):
                 word = "reconciliation_required"
@@ -579,13 +608,21 @@ class MemoryJournal:
                                 operation=operation, target=target, call_n=call_n, request_key=request_key,
                                 payload_key=payload_key, owner_key=owner_key, approval_state=answer, error_class=word)
 
+    def _bound_elsewhere(self, rows: tuple, request_key: str, payload: str, run_id: str) -> bool:
+        """As `bound_elsewhere`. With a write list on record it is the list that says what the request is, not its first run:
+        that one may be a run that could not save the list, and noted down only some of its writes."""
+        declared = self.declared(request_key) if request_key else None
+        if declared is None:
+            return bound_elsewhere(rows, payload, run_id)
+        return all(w.payload_key != payload for w in declared.writes)
+
     def _on_its_way(self, record: ActionRecord, rows: tuple) -> bool:
         """Is a run that is still going about to send this entry, or asking a person whether it may? Only the holder of the
         request, the user of its first entry, can have one."""
         run = self._runs.get(record.run_id)
         return (record.current_state == WriteState.REQUESTED and record.approval_state not in _TURNED_DOWN + ("not_asked",)
                 and record.owner_key == rows[0].owner_key and run is not None and run.status == "running"
-                and not bound_elsewhere(rows, record.payload_key, record.run_id))
+                and not self._bound_elsewhere(rows, record.request_key, record.payload_key, record.run_id))
 
     def answered(self, action_id: str, approval_state: str) -> ActionRecord:
         """What came of asking. The write itself stays as it is: not sent."""
@@ -613,7 +650,7 @@ class MemoryJournal:
                 raise JournalError("only a requested action is sent")
             key = record.request_key
             asked = self.request_entries(key)
-            if bound_elsewhere(asked, record.payload_key, record.run_id):
+            if self._bound_elsewhere(asked, key, record.payload_key, record.run_id):
                 raise RequestConflict("this request id was used for something else")
             before = [r for r in asked if r.payload_key == record.payload_key and r.action_id != action_id and _sent(r)]
             if any(other.action_id != action_id for other in self.open_actions(record.intent_key)) or any(
@@ -623,6 +660,8 @@ class MemoryJournal:
                 raise DuplicateIntent("this request already carried this intent out")
             if before:
                 raise RequestSpent("this request already sent this intent")
+            if any(r.payload_key == record.payload_key and r.action_id != action_id and seen_in_place(r) for r in asked):
+                raise RequestSpent("this request saw this write in place, and does not send it")
             since = self._started.get(record.run_id, self._asked.get(action_id, 0))       # neither: an entry read from disk
             if any(mark > since and (not key or not other or other == key)
                    for other, mark in self._confirmed.get(record.intent_key, {}).items()):
@@ -677,8 +716,14 @@ class MemoryJournal:
             # "plan_changed" stays: a listed write that reads differently today was not asked for as something else
             if (state in (WriteState.REFUSED, WriteState.CANCELLED) and record.dispatched_at is None
                     and error_class != "plan_changed"
-                    and bound_elsewhere(self.request_entries(record.request_key), record.payload_key, record.run_id)):
+                    and self._bound_elsewhere(self.request_entries(record.request_key), record.request_key,
+                                              record.payload_key, record.run_id)):
                 error_class = "request_conflict"    # whatever else turned it down, the id was used for something else
+            # the open write it is refused beside may have been confirmed between the look and this line
+            if (error_class == "reconciliation_required" and record.dispatched_at is None and record.request_key
+                    and any(mark > self._asked.get(action_id, 0) and other != record.request_key
+                            for other, mark in self._confirmed.get(record.intent_key, {}).items())):
+                evidence = tuple(evidence) + ((MADE_SINCE, ""),)
             if call_n and record.dispatched_at is None:     # on record before it was asked about: numbered by when given up
                 self._put(dataclasses.replace(record, call_n=call_n))
             return self._change(action_id, state, error_class=error_class, receipt=receipt, readback=readback,
@@ -691,14 +736,23 @@ class MemoryJournal:
             if state == WriteState.DISPATCHED or not allowed(record.current_state, state):
                 raise JournalError(f"{record.current_state} does not become {state}")
             proof = tuple(record.evidence) + tuple(evidence)
-            changed = self._put(dataclasses.replace(
+            changed = dataclasses.replace(
                 record, current_state=state, completed_at=self._now(), evidence=proof,
                 error_class=error_class or record.error_class, receipt=receipt or record.receipt,
                 readback=readback or record.readback, approval_state=approval_state or record.approval_state,
-                reconciliation_required=state in OPEN and record.dispatched_at is not None))
+                reconciliation_required=state in OPEN and record.dispatched_at is not None)
+            self._put(changed, *(self._refused_beside(changed) if state == WriteState.VERIFIED else ()))
             if state == WriteState.VERIFIED:
                 self._confirmed.setdefault(record.intent_key, {})[record.request_key] = next(self._order)
             return changed
+
+    def _refused_beside(self, made: ActionRecord) -> tuple:
+        """The entries of other requests that were refused because this write was open. It is confirmed made now, so they are
+        marked, in the same write: their request ids do not send it. Confirmed not made, they are left as they are."""
+        return tuple(dataclasses.replace(r, evidence=tuple(r.evidence) + ((MADE_SINCE, made.action_id),))
+                     for r in self._rows.values()
+                     if r.intent_key == made.intent_key and r.request_key not in ("", made.request_key)
+                     and r.dispatched_at is None and r.error_class == "reconciliation_required" and not seen_in_place(r))
 
     def claim(self, action_id: str, sentence: str) -> None:
         with self._lock:
@@ -769,19 +823,18 @@ class MemoryJournal:
                 seq=seq, child_key=child_hash(w["child_write_key"]), child_write_key=w["child_write_key"],
                 payload_key=w["payload_key"], tool_name=w["tool_name"], operation=w["operation"], permission=w["permission"],
                 mode=mode, target=tuple(w["resources"]), arguments=w["arguments"], after=tuple(w["after"]),
-                needs_step=w["needs_step"])
+                needs_step=w["needs_step"], waits_on=w.get("waits_on", ""))
                 for seq, w in enumerate(writes))
             if len({w.child_key for w in listed}) != len(listed) or len({w.payload_key for w in listed}) != len(listed):
                 raise RequestConflict("a write is listed twice")
-            if found is None and rows:
+            if found is None and rows and not list_not_saved(rows, {w.payload_key for w in listed}):
                 raise RequestConflict("this request id was used without a write list")
             plan = write_plan_digest(request_key, owner_key, mode, listed)
             if found is not None:
                 known = {w.child_key: w.payload_key for w in found.writes}
                 if any(known.get(w.child_key) != w.payload_key for w in listed):
                     raise RequestConflict("a write is not the one on record under its key")
-                if _identity(listed) != _identity(found.writes) or any(
-                        old.needs_step and not new.needs_step for old, new in zip(found.writes, listed)):
+                if _identity(listed) != _identity(found.writes):
                     raise NotNow("plan_changed")
             made = {w.seq: self._new_record(
                         intent_key=given["intent_key"], run_id=run_id, principal_id=principal_id, tool_name=w.tool_name,
@@ -870,7 +923,7 @@ class MemoryJournal:
             held = Reservation(len(self.releases(request_key)), entries, why)
             declared = self.declared(request_key)
             if declared is None:
-                return held
+                return dataclasses.replace(held, status=NOT_DECLARED) if list_not_saved(entries) else held
             found = [child_status(entries, w.payload_key)[0] for w in declared.writes]
 
             def can_still_go(seq: int) -> bool:          # not sent, and nothing it waits for is closed or unconfirmed
@@ -988,7 +1041,8 @@ class MemoryJournal:
                     going = r.current_state == WriteState.REQUESTED and run is not None and run.status == "running"
                     if going and refused and r.approval_state == "pending_approval":
                         continue
-                    if going and r.approval_state not in _TURNED_DOWN and not bound_elsewhere(rows, r.payload_key, r.run_id):
+                    if (going and r.approval_state not in _TURNED_DOWN
+                            and not self._bound_elsewhere(rows, request_key, r.payload_key, r.run_id)):
                         # its run is still going and may yet send it: this is a view, nothing on record changes
                         r = dataclasses.replace(r, current_state=WriteState.RECONCILIATION_REQUIRED)
                     left[r.payload_key] = r
