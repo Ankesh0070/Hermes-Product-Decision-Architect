@@ -9,7 +9,7 @@ from test_write_truth import DONE, Store, put, use
 from test_write_truth import App as Plain
 
 from hermes_agent.effects import OPEN
-from hermes_agent.journal import RequestSpent
+from hermes_agent.journal import ReleaseRefused, RequestSpent
 from hermes_agent.testing import ScriptedApprover
 from hermes_store import FileJournal
 
@@ -213,7 +213,7 @@ def test_a_plain_agent_holds_it_through_any_lost_save(tmp_path, readable, how):
         store.how_get = "ok"
         ask("B")
         ask("B")
-        assert len(store.puts) == (1 if on_record or retried else 2), (n, retried, on_record, sends_of(app))
+        assert len(store.puts) == (1 if on_record or retried else 2), (n, retried, on_record, len(store.puts))
         journal.close()
         if not reached and retried:
             break
@@ -516,3 +516,133 @@ def test_after_a_death_at_any_save_a_restarted_request_is_never_busy_and_sends_n
         if not reached:
             break
     assert n > 5
+
+
+# ------------------------------------------------------------------------------------------------ each rule of the note
+# While a person is asked about the first write of `req-2`, `req-0` sends "a". Nothing was open when `req-2` asked, so only
+# the note that send leaves on an entry says the two met. Each test here is for one condition on writing or reading it.
+BOTH_MODES = ["best_effort", "approve_all_first"]
+
+
+def sent_while_asked(tmp_path, mode, *steps, store, answer=True, dies=False):
+    """`req-2` runs `steps` that way. Then it gets `answer`, or with `dies` its process is gone with nothing more saved."""
+    journal = Fault(tmp_path / "journal.json")
+    app = App(tmp_path, mode=mode, store=store, journal=journal)
+
+    def asked(_principal, _request):
+        app.approver, app.plan_approver = ScriptedApprover(True), PlanYes(True)
+        app.run(w("a"), rid="req-0")
+        if dies:
+            journal.arm(1, "kill_before")
+        return answer
+
+    app.approver = app.plan_approver = asked
+    until_it_dies(lambda: app.run(*steps, rid="req-2"))
+    app.approver, app.plan_approver = ScriptedApprover(True), PlanYes(True)
+    if dies:
+        app.restart()
+    return app
+
+
+def held_by(app, rid="req-2"):
+    return app.journal.reservation(app.key(rid=rid))
+
+
+def notes_on(entry):
+    return {source for source, _value in entry.evidence}
+
+
+def release(app, held, reason):
+    app.journal.release(app.key(rid="req-2"), request_id="req-2", generation=held.generation, reason=reason, by="app")
+
+
+@pytest.mark.parametrize("confirmed_by", ["a person", "a read-back"])
+@pytest.mark.parametrize("mode", BOTH_MODES)
+def test_a_request_answered_no_is_not_released_once_the_write_it_had_in_hand_is_confirmed_made(tmp_path, mode,
+                                                                                               confirmed_by):
+    app = sent_while_asked(tmp_path, mode, w("a"), store=Keyed(a="ack_lost", blind={"a"}), answer=False)
+    if confirmed_by == "a person":
+        settle_what_is_open(app)
+    else:
+        app.store.blind.clear()
+        app.store.by_key.clear()
+        app.recover(rid="req-0")
+    app.restart()                                       # what is known of it has to be in the file
+    held = held_by(app)
+    if held.releasable:                                 # what an application does with a request id it may have back
+        release(app, held, "approval_denied")
+    app.run(w("a"), rid="req-2")
+    assert sends_of(app) == 1, "sent a second time under the id that had it in hand"
+    assert held.why == "effect_may_exist" and notes_on(held.entries[0]) == {"in_hand", "made_since"}
+
+
+@pytest.mark.parametrize("mode", BOTH_MODES)
+def test_a_dead_run_that_had_the_write_in_hand_keeps_its_id_while_nothing_says_what_came_of_it(tmp_path, mode):
+    app = sent_while_asked(tmp_path, mode, w("a"), store=Keyed(a="ack_lost", blind={"a"}), dies=True)
+    key, held = app.key(rid="req-2"), held_by(app)
+    (left,) = held.entries
+    try:                                                # what an application does with the id of a dead run
+        app.journal.confirm_not_sent(left.action_id, request_key=key, by="ops")
+        release(app, held_by(app), "not_sent_confirmed")
+        refused = ""
+    except ReleaseRefused as error:
+        refused = error.why
+    settle_what_is_open(app)
+    app.run(w("a"), rid="req-2")
+    assert sends_of(app) == 1, "sent a second time under the id that had it in hand"
+    assert refused == held.why == "effect_may_exist"
+    assert notes_on(left) == {"in_hand"}                # on record from the send itself: nothing was saved after it
+
+
+@pytest.mark.parametrize("the_send", ["read back by its own run", "found not made"])
+@pytest.mark.parametrize("mode", BOTH_MODES)
+def test_a_request_answered_no_gets_its_id_back_where_the_write_it_had_in_hand_left_no_doubt(tmp_path, mode, the_send):
+    clean = the_send == "read back by its own run"
+    store = Keyed() if clean else Keyed(a="lost_before", blind={"a"})
+    app = sent_while_asked(tmp_path, mode, w("a"), store=store, answer=False)
+    if not clean:
+        app.journal.reconcile(app.sent_rows()[0].action_id, S.FAILED, by="ops")
+        app.store.blind.clear()
+        app.store.by_key.clear()
+    app.restart()
+    held = held_by(app)
+    assert notes_on(held.entries[0]) == {"in_hand"}     # the note stays; the answer says what came of the entry
+    assert held.releasable, held.why
+    release(app, held, "approval_denied")
+    assert app.run(w("c"), rid="req-2").ok and sends_of(app, "c") == 1          # the id is free for another write
+
+
+@pytest.mark.parametrize("mode", BOTH_MODES)
+def test_another_write_in_hand_at_the_send_is_not_noted_and_still_goes_after_a_restart(tmp_path, mode):
+    app = sent_while_asked(tmp_path, mode, w("c"), store=Keyed(a="ack_lost", blind={"a"}), dies=True)
+    held = held_by(app)
+    settle_what_is_open(app)
+    again = app.run(w("c"), rid="req-2")
+    assert sends_of(app, "c") == 1, refused_with(again)
+    assert again.ok and sends_of(app) == 1
+    (left,) = held.entries                              # "a" went out, and this entry is not of "a"
+    assert left.target == "note c" and left.evidence == () and held.why == "reconciliation_required_first"
+
+
+@pytest.mark.parametrize("mode", BOTH_MODES)
+def test_a_write_in_hand_at_the_send_holds_itself_and_not_the_next_one_on_the_list(tmp_path, mode):
+    app = sent_while_asked(tmp_path, mode, w("a"), w("c"), store=Keyed(a="ack_lost", blind={"a"}), dies=True)
+    settle_what_is_open(app)
+    again = app.run(w("a"), w("c"), rid="req-2")
+    assert sends_of(app, "c") == 1, refused_with(again)
+    assert sends_of(app) == 1
+
+
+@pytest.mark.parametrize("mode", BOTH_MODES)
+def test_a_dead_run_that_had_the_write_in_hand_sends_it_once_the_other_send_is_found_not_made(tmp_path, mode):
+    app = sent_while_asked(tmp_path, mode, w("a"), store=Keyed(a="lost_before", blind={"a"}), dies=True)
+    app.run(w("a"), rid="req-2")
+    assert sends_of(app) == 1, "sent while the first is unknown"
+    app.journal.reconcile(app.sent_rows()[0].action_id, S.FAILED, by="ops")
+    app.store.blind.clear()
+    app.store.by_key.clear()
+    app.restart()
+    again = app.run(w("a"), rid="req-2")
+    assert sends_of(app) == 2 and app.store.data == {"a": "text a"}, refused_with(again)
+    app.run(w("a"), rid="req-2")
+    assert sends_of(app) == 2                           # and only once
