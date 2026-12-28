@@ -486,7 +486,7 @@ write.
 
 ### Validation status and open risks (29 December 2026)
 
-This is about request mode and the hold across request ids, as in the changes on top of commit `13bea95`.
+This is about request mode and the hold across request ids, as in commit `7cbbdf4` (on top of `13bea95`).
 
 - **The duplicate-send rules are tested. That is not an exactly-once guarantee.** The tests (`test_multi_write.py`,
   `test_multi_write_fixes.py`, `test_lost_saves.py`: failing saves and process deaths) show what the journal does with what is
@@ -504,19 +504,27 @@ This is about request mode and the hold across request ids, as in the changes on
   **9 rows are stale** (M25, M31, M225, M254, M255, M257, M347, M389, M391): their patterns no longer match the source, they
   are skipped, and they are **not** counted as passed. 38 temporary mutants, written by the author and not in the repository,
   were all caught.
-- **Platform.** The results here are from one Windows machine. CI (Ubuntu) has not run on these changes.
+- **Platform.** CI (Ubuntu, Python 3.10 to 3.13) ran on commit `7cbbdf4`: 25 of 25 checks passed, 0 failed. The mutation runs
+  and the probes were on one Windows machine.
 - **Power loss: not tested.** The journal flushes the new file, then renames it over the old one. On Windows the rename itself
   is not flushed (from reading `file_journal.py`), so a power cut might bring back the previous file and lose the last save,
   such as the record that a write was sent. A journal file that is missing opens as an empty one.
 - **Several processes.** Probed on one machine: a second process is refused `JournalBusy`, the lock is free once its holder is
   killed, and a cut-off file is refused `JournalCorrupt` and left as it is. Not tested: two machines, network drives. The fault,
   restart and thread sweeps of the review used an in-memory journal, not `FileJournal`.
-- **Skipped tests.** Agent suite: 3741 passed, none skipped. Baseline suite: 1340 passed, 2 skipped:
-  `test_outputguard_tools.py:217`, "creating symlinks needs privileges on Windows" (the environment), and
-  `secbase/testing/rag_contract.py:87`, "covered by test_a_data_carrying_image_link_never_reaches_a_user" (not the environment).
-  The chat adapter, Claude adapter and root suites were not run on these changes. CI on `13bea95` reported 4 skipped in the
-  Claude adapter ("the anthropic SDK is not installed") and 3 in the root suite (2 "set RUN_LIVE=1 to run live Claude evals",
-  1 Windows-only test).
+- **Test results.** CI on `7cbbdf4`, the same on each Python version. Offline evaluations and repository hygiene passed too.
+
+  | Suite | Passed | Skipped, and why |
+  |---|---|---|
+  | Agent | 3741 | none |
+  | Baseline | 1341 | 1: "covered by test_a_data_carrying_image_link_never_reaches_a_user" (not the environment) |
+  | Root | 2053 | 3, the environment: two "set RUN_LIVE=1 to run live Claude evals", and one Windows-only test ("POSIX lets you rename an open file; Windows refuses, which is the guard") |
+  | Chat adapter | 621 | none |
+  | Claude adapter | 346 | 4, the environment: "the anthropic SDK is not installed" |
+
+  The CI log prints counts, not reasons: the reasons are the ones the tests give. Locally on Windows: agent 3741 passed, none
+  skipped; baseline 1340 passed, 2 skipped, the one above and `test_outputguard_tools.py:217`, "creating symlinks needs
+  privileges on Windows" (the environment). The other suites were not run locally.
 - **Not covered.** The hold lives in `MemoryJournal`, which `FileJournal` builds on: another `ActionJournal` has to keep these
   rules itself. The journal's size and speed as entries add up are not measured.
 - **Review.** Two reviews by AI agents. No person has reviewed this change.
