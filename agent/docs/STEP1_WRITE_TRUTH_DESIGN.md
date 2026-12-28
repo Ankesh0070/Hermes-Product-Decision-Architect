@@ -493,13 +493,19 @@ This is about request mode and the hold across request ids, as in commit `7cbbdf
   on its record. They can not show that an external service acts once.
 - **Live provider validation is pending.** Every model and service in these tests is a stand-in. Not checked: that a real
   provider applies a delivery once, honours the idempotency key, or answers its read-back truthfully.
-- **Test gaps, open.** Of 27 mutants of `journal.py` written by a reviewer, the three test files above caught 10, and 17
-  survived them. Six of the survivors change behaviour, and the rest of the agent suite passes with each of them too: in
-  `_keeps_the_id` the `seen_in_place` condition, the whole `in_hand` clause and its `requested` condition; in `_asking_beside`
-  the same-intent condition; in `_left_unsaid` the same-payload condition and the condition that the other write was
-  confirmed. The repository mutation tool has no rows for `journal.py`.
-- **A test bug, open.** `test_lost_saves.py`, `test_a_plain_agent_holds_it_through_any_lost_save`: the message of an assert
-  (line 216) names `app`, which is not defined there. If that assert fails, a `NameError` shows in place of the message.
+- **Review finding 1, test gaps: tests added in `9e40165`.** Of 27 mutants of `journal.py` written by a reviewer, the
+  three test files above, as of `7cbbdf4`, caught 10, and 17 survived them. Six of the survivors change behaviour, and the
+  rest of the agent suite passed with each of them too: in `_keeps_the_id` the `seen_in_place` condition, the whole
+  `in_hand` clause and its `requested` condition; in `_asking_beside` the same-intent condition; in `_left_unsaid` the
+  same-payload condition and the condition that the other write was confirmed. `test_lost_saves.py` now has tests for them
+  (16 cases): with any one of the six removed, on a private copy, at least one of them fails. **Still open:** the tests are
+  by the same author as the code and have had no independent review; none were written for the other 11 survivors; and the
+  repository mutation tool has no rows for `journal.py`.
+- **Review finding 8, a test bug: fixed in `9e40165`.** In `test_a_plain_agent_holds_it_through_any_lost_save` the message
+  of an assert named `app`, which is not defined there, so a failure showed a `NameError` in place of the message. Checked
+  by making the test fail on a private copy: the message now shows its values.
+- **CI with these tests.** On `9e40165`, 25 of 25 checks passed, with 3757 tests in the agent suite. The counts in the
+  table below are those of `7cbbdf4`.
 - **Mutation rows.** 20 of the repository tool's 398 rows were run, around the changed code: 20 caught. 378 were not run.
   **9 rows are stale** (M25, M31, M225, M254, M255, M257, M347, M389, M391): their patterns no longer match the source, they
   are skipped, and they are **not** counted as passed. 38 temporary mutants, written by the author and not in the repository,
