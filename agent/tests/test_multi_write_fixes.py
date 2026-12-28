@@ -418,7 +418,8 @@ def test_a_confirmation_and_the_marks_it_leaves_are_saved_together_or_not_at_all
         journal.reconcile(sent, S.VERIFIED, by="ops")
     app.restart()
     assert app.sent_rows()[0].current_state != S.VERIFIED
-    assert not any(row["evidence"] for row in app.journal.snapshot())                    # no mark without the confirmation
+    notes = {source for row in app.journal.snapshot() for source, _ in row["evidence"]}
+    assert notes == {"beside"}                  # noted when it asked; no mark without the confirmation
     app.journal.reconcile(sent, S.VERIFIED, by="ops")
     app.restart()
     readable_again(app)

@@ -80,7 +80,9 @@ RELEASE_REASONS = ("user_cancelled", "approval_denied", "approval_expired", "not
 # a write never sent whose effect may be there all the same: it keeps its request id
 _MAY_EXIST = (ALREADY_DONE, NOT_REPEATED, IN_PLACE, "reconciliation_required", "unknown_outcome")
 NOT_DECLARED = "not_declared"          # a write noted down because its list could not be saved
-MADE_SINCE = "made_since"              # evidence on a refused entry: the open write it was refused beside is confirmed made
+MADE_SINCE = "made_since"              # evidence on an entry not sent: the open write it met is confirmed made
+BESIDE = "beside"                      # evidence on an entry: another request's write of this was open when it was asked for
+IN_HAND = "in_hand"                    # evidence on an entry: another request sent this while its run had it still to send
 
 
 @dataclass(frozen=True)
@@ -118,7 +120,7 @@ def _sent(record: ActionRecord) -> bool:
 
 def seen_in_place(record: ActionRecord) -> bool:
     """Not sent by this entry, and the request id it is under never sends that write: a read-back showed it made already, it
-    was not to be made again, or the open write it was refused beside has since been confirmed."""
+    was not to be made again, or the open write it met has since been confirmed."""
     return record.dispatched_at is None and (
         (record.current_state == WriteState.REFUSED and record.error_class in (IN_PLACE, NOT_REPEATED))
         or any(pair[0] == MADE_SINCE for pair in record.evidence))
@@ -148,7 +150,9 @@ def _keeps_the_id(record: ActionRecord) -> str:
     if _shadow(record):                                  # the write it stood beside says for itself what became of it
         return ""
     never_sent = record.current_state in (WriteState.REQUESTED, WriteState.REFUSED, WriteState.CANCELLED)
-    if not never_sent or record.error_class in _MAY_EXIST:
+    met = {pair[0] for pair in record.evidence}
+    if (not never_sent or record.error_class in _MAY_EXIST or seen_in_place(record) or BESIDE in met
+            or (IN_HAND in met and record.current_state == WriteState.REQUESTED)):      # and nothing says what came of it
         return "effect_may_exist"
     return ""
 
@@ -576,10 +580,13 @@ class MemoryJournal:
         earlier = sum(1 for r in self._rows.values() if r.intent_key == intent_key)
         self._asked[action_id] = next(self._order)
         idempotency = _hashed("idem/1", request_key, intent_key) if request_key else action_id
+        # asked while another request's write of it is open: on record from the first save, not from a later one that may fail
+        beside = tuple((BESIDE, r.action_id) for r in self.open_actions(intent_key)
+                       if request_key and r.request_key != request_key)
         return ActionRecord(action_id, intent_key, idempotency, tool_name, operation, target, self._now(), retry_count=earlier,
                             run_id=run_id, principal_id=principal_id, call_n=call_n, request_key=request_key,
                             approval_state=approval_state, payload_key=payload_key or intent_key,
-                            owner_key=owner_key or owner_hash(principal_id), error_class=error_class)
+                            owner_key=owner_key or owner_hash(principal_id), error_class=error_class, evidence=beside)
 
     def reserve(self, *, intent_key: str, run_id: str, principal_id: str, tool_name: str, operation: str, target: str,
                 call_n: int = 0, request_key: str = "", payload_key: str = "", owner_key: str = "") -> ActionRecord:
@@ -660,8 +667,10 @@ class MemoryJournal:
                 raise DuplicateIntent("this request already carried this intent out")
             if before:
                 raise RequestSpent("this request already sent this intent")
-            if any(r.payload_key == record.payload_key and r.action_id != action_id and seen_in_place(r) for r in asked):
+            if any(r.payload_key == record.payload_key and seen_in_place(r) for r in asked):     # this entry included
                 raise RequestSpent("this request saw this write in place, and does not send it")
+            if any(self._left_unsaid(r, record) for r in asked):
+                raise RequestSpent("this request had this write in hand when it was sent, and nothing says why it did not")
             since = self._started.get(record.run_id, self._asked.get(action_id, 0))       # neither: an entry read from disk
             if any(mark > since and (not key or not other or other == key)
                    for other, mark in self._confirmed.get(record.intent_key, {}).items()):
@@ -679,9 +688,27 @@ class MemoryJournal:
             if record.approval_state == "not_asked":
                 raise JournalError("nobody was asked about this write")
             self._may_go(record, asked, child_write_key, plan_digest)
-            return self._put(dataclasses.replace(record, current_state=WriteState.DISPATCHED, dispatched_at=self._now(),
-                                                 approval_state=approval_state, reconciliation_required=True,
-                                                 call_n=call_n or record.call_n))
+            going = dataclasses.replace(record, current_state=WriteState.DISPATCHED, dispatched_at=self._now(),
+                                        approval_state=approval_state, reconciliation_required=True,
+                                        call_n=call_n or record.call_n)
+            return self._put(going, *self._asking_beside(going))
+
+    def _asking_beside(self, going: ActionRecord) -> tuple:
+        """What other requests' running runs have asked for and not sent, of the write that goes out now: noted on their
+        entries in the same write, so that no later save has to succeed for it to be known."""
+        return tuple(dataclasses.replace(r, evidence=tuple(r.evidence) + ((IN_HAND, going.action_id),))
+                     for r in self._rows.values()
+                     if r.intent_key == going.intent_key and r.request_key not in ("", going.request_key)
+                     and r.current_state == WriteState.REQUESTED and self._running(r.run_id))
+
+    def _left_unsaid(self, earlier: ActionRecord, record: ActionRecord) -> bool:
+        """Is this an earlier run's entry of the same write, in hand when another request sent it and confirmed made since,
+        that says nothing of why it was not sent: its refusal was not saved, or the process died?"""
+        if (earlier.payload_key != record.payload_key or earlier.run_id == record.run_id or self._running(earlier.run_id)
+                or earlier.current_state != WriteState.REQUESTED or earlier.approval_state in _TURNED_DOWN):
+            return False
+        made = (self._rows.get(value) for source, value in earlier.evidence if source == IN_HAND)
+        return any(other is not None and other.current_state == WriteState.VERIFIED for other in made)
 
     def _may_go(self, record: ActionRecord, rows: tuple, child_write_key: str, plan_digest: str) -> None:
         """What else holds before a write of a request is sent. Another run's write that may or may not have happened stops
@@ -747,12 +774,20 @@ class MemoryJournal:
             return changed
 
     def _refused_beside(self, made: ActionRecord) -> tuple:
-        """The entries of other requests that were refused because this write was open. It is confirmed made now, so they are
-        marked, in the same write: their request ids do not send it. Confirmed not made, they are left as they are."""
+        """The entries of other requests that met this write open and did not send it. It is confirmed made now, so they are
+        marked, in the same write: their request ids do not send it, however their own run ended. Confirmed not made, they are
+        left as they are. Met it: asked for while it was open (`BESIDE`); refused because it was open; or in hand when it was
+        sent (`IN_HAND`), unless the run that sent it got an answer and read it back itself: then nothing was ever in doubt.
+        Both notes are made by an earlier save, so no save after it has to succeed. Called before the confirmation is put:
+        `_rows` still has the state it comes from."""
+        noted, sender = [(BESIDE, made.action_id)], self._rows[made.action_id]
+        if not (sender.current_state == WriteState.ACKNOWLEDGED_UNVERIFIED and self._running(sender.run_id)):
+            noted.append((IN_HAND, made.action_id))
         return tuple(dataclasses.replace(r, evidence=tuple(r.evidence) + ((MADE_SINCE, made.action_id),))
                      for r in self._rows.values()
                      if r.intent_key == made.intent_key and r.request_key not in ("", made.request_key)
-                     and r.dispatched_at is None and r.error_class == "reconciliation_required" and not seen_in_place(r))
+                     and r.dispatched_at is None and not seen_in_place(r)
+                     and (r.error_class == "reconciliation_required" or any(pair in r.evidence for pair in noted)))
 
     def claim(self, action_id: str, sentence: str) -> None:
         with self._lock:
@@ -790,13 +825,18 @@ class MemoryJournal:
             return ""
 
     def end_lease(self, run_id: str) -> None:
-        """For when a run is over however it ended: one that never closed is on record as interrupted."""
+        """For when a run is over however it ended: one that never closed is on record as interrupted. It is over even when
+        that can not be saved (this raises then): its lease is let go and it counts as interrupted here, and the next save that
+        works writes that down, as a restart reads it."""
         with self._lock:
-            run = self._runs.get(run_id)
-            if run is not None and run.status == "running":
-                self._put_run(dataclasses.replace(run, status="interrupted", completion=Completion.UNKNOWN))
-                self._for.pop(run_id, None)
             self._leases = {key: held for key, held in self._leases.items() if held != run_id}
+            run = self._runs.get(run_id)
+            if run is None or run.status != "running":
+                return
+            over = dataclasses.replace(run, status="interrupted", completion=Completion.UNKNOWN)
+            self._runs[run_id] = over                   # before the save: one that fails does not keep the run going
+            self._for.pop(run_id, None)
+            self._put_run(over)
 
     def _running(self, run_id: Optional[str]) -> bool:
         run = self._runs.get(run_id or "")
