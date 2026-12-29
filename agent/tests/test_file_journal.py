@@ -1,17 +1,22 @@
 """The journal on disk: what survives the process, what a damaged file does, and that a change that was not stored did not happen.
 Offline; every file is in the test's own temporary folder."""
+import _thread
+import contextlib
+import inspect
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
 from test_write_truth import DONE, App, Store, put, use
 
 from hermes_agent import Completion, Stop, WriteState
-from hermes_agent.journal import JournalError
+from hermes_agent.journal import JournalError, MemoryJournal
 from hermes_store import FileJournal, JournalBusy, JournalCorrupt, file_journal
 
 S = WriteState
@@ -187,14 +192,14 @@ class Watched:
     def __init__(self, lock, moved):
         self.lock, self.moved, self.waited = lock, moved, False
 
-    def __enter__(self):
+    def acquire(self, blocking=True):
         if not self.lock.acquire(blocking=False):
             self.waited = True
             self.moved.set()
             self.lock.acquire()
-        return self
+        return True
 
-    def __exit__(self, *exc):
+    def release(self):
         self.lock.release()
 
 
@@ -202,7 +207,7 @@ def close_elsewhere(journal):
     """`journal.close()` on another thread. Comes back once that thread waits for the lock, or has returned without waiting:
     which of the two is the second thing given back. No time is guessed; the 20 seconds only stop a test that hangs."""
     moved = threading.Event()
-    journal._lock = watched = Watched(journal._lock, moved)
+    journal._turn_lock = watched = Watched(journal._turn_lock, moved)
 
     def close():
         journal.close()
@@ -337,13 +342,12 @@ class NotYet:
     def __init__(self, lock):
         self.lock, self.reached, self.go_on = lock, threading.Event(), threading.Event()
 
-    def __enter__(self):
+    def acquire(self, blocking=True):
         self.reached.set()
         self.go_on.wait(20)
-        self.lock.acquire()
-        return self
+        return self.lock.acquire()
 
-    def __exit__(self, *exc):
+    def release(self):
         self.lock.release()
 
 
@@ -351,13 +355,15 @@ def test_a_save_after_close_is_called_is_refused_though_close_does_not_have_the_
     path = tmp_path / "journal.json"
     journal = FileJournal(path)
     action_id = a_sent_write(journal)
-    lock = journal._lock
-    journal._lock = slow = NotYet(lock)
+    with pytest.raises(JournalError):
+        journal.dispatch(action_id)                         # refused: what it noted goes with it all the same
+    lock = journal._turn_lock
+    journal._turn_lock = slow = NotYet(lock)
     closer = threading.Thread(target=journal.close, daemon=True)
     closer.start()
     try:
         assert slow.reached.wait(20)                        # close() is called and has not got the lock
-        journal._lock = lock                                # this thread takes it the ordinary way, ahead of close()
+        journal._turn_lock = lock                           # this thread takes it the ordinary way, ahead of close()
         with pytest.raises(JournalError, match="closed"):
             journal.claim(action_id, "late")
     finally:
@@ -404,7 +410,7 @@ def test_close_ends_while_other_threads_go_on_saving_and_reading(tmp_path):
     late = []
 
     def save(source, target):
-        late.append(journal._turns.asked)                   # had close() been called when this save reached the disk?
+        late.append(journal._close_called)                         # had close() been called when this save reached the disk?
         FileJournal._replace(source, target)
         saved.set()
 
@@ -488,3 +494,180 @@ def test_two_closes_at_once_are_harmless(tmp_path):
     second.join(20)
     assert not first.is_alive() and not second.is_alive()
     FileJournal(path).close()
+
+
+class Doors:
+    """The journal's thread lock, running what a test left for a thread as that thread comes to take it."""
+
+    def __init__(self, lock):
+        self.lock, self.before = lock, {}
+
+    def acquire(self, blocking=True):
+        self.before.pop(threading.current_thread().name, lambda: None)()
+        return self.lock.acquire()
+
+    def release(self):
+        self.lock.release()
+
+
+def free(lock):
+    """Whether another thread can take `lock` now."""
+    took = []
+
+    def look():
+        if lock.acquire(blocking=False):
+            took.append(True)
+            lock.release()
+
+    thread = threading.Thread(target=look)
+    thread.start()
+    thread.join(20)
+    return took == [True]
+
+
+def test_a_save_that_was_waiting_for_the_lock_when_close_was_called_is_refused(tmp_path):
+    """The thread comes for the lock before close() is called and gets it afterwards, ahead of close(). What counts is when it
+    got the lock, not when it asked for it."""
+    path = tmp_path / "journal.json"
+    journal = FileJournal(path)
+    action_id, said = a_sent_write(journal), []
+    waiting, closing, let_close = threading.Event(), threading.Event(), threading.Event()
+    lock = journal._turn_lock
+    doors = Doors(lock)
+
+    def claim():
+        try:
+            journal.claim(action_id, "waited")
+        except JournalError as error:
+            said.append(str(error))
+
+    def held_back():
+        closing.set()
+        let_close.wait(20)
+
+    waiter = threading.Thread(target=claim, name="waiter", daemon=True)
+    closer = threading.Thread(target=journal.close, name="closer", daemon=True)
+    with lock:
+        journal._turn_lock = doors
+        doors.before.update(waiter=waiting.set, closer=held_back)
+        waiter.start()
+        assert waiting.wait(20)
+        closer.start()
+        assert closing.wait(20)                  # close() is called, and is kept from the lock until the waiter is done
+    waiter.join(20)
+    let_close.set()
+    closer.join(20)
+    assert said == ["the journal is closed"] and not closer.is_alive()
+    with FileJournal(path) as again:
+        assert again.get(action_id).user_visible_claim != "waited"
+
+
+def test_close_lets_an_operation_that_calls_another_finish(tmp_path):
+    """reserve() saves through request(). close() is called between the two: what the first one noted holds for both."""
+    path = tmp_path / "journal.json"
+    journal = FileJournal(path)
+    journal.open_run("r")
+    holding, go_on, said = threading.Event(), threading.Event(), []
+    entries = journal.request_entries
+
+    def held(request_key):                      # reserve() asks for these under the lock, before it calls request()
+        holding.set()
+        go_on.wait(20)
+        return entries(request_key)
+
+    journal.request_entries = held
+
+    def reserve():
+        try:
+            journal.reserve(intent_key="i", run_id="r", principal_id="p", tool_name="t", operation="t", target="t")
+        except JournalError as error:
+            said.append(str(error))
+
+    thread = threading.Thread(target=reserve)
+    thread.start()
+    try:
+        assert holding.wait(20)
+        closer, waited = close_elsewhere(journal)
+        assert waited
+    finally:
+        go_on.set()
+        thread.join(20)
+    closer.join(20)
+    assert said == []
+    with FileJournal(path) as again:
+        assert len(again.snapshot()) == 1
+
+
+@pytest.mark.parametrize("operation", ["get", "claim"])
+@pytest.mark.parametrize("send", ["signalled", "noted"])
+def test_a_ctrl_c_while_waiting_for_the_lock_does_not_leave_it_held(tmp_path, send, operation):
+    """Another thread has the lock when the Ctrl+C comes. Where the wait goes on, the interrupt is raised once the lock is had,
+    and nothing may stand between that and giving it back. "noted" only marks the signal as come, so the wait goes on
+    everywhere; "signalled" raises it, which on Windows from CPython 3.14 ends the wait."""
+    press = {"signalled": lambda: signal.raise_signal(signal.SIGINT), "noted": _thread.interrupt_main}[send]
+    path = tmp_path / "journal.json"
+    journal = FileJournal(path)
+    action_id = a_sent_write(journal)
+    lock = journal._turn_lock
+    held, calling = threading.Event(), threading.Event()
+
+    def hold():
+        with lock:
+            held.set()
+            calling.wait(20)
+            time.sleep(0.2)                     # the main thread is waiting for the lock by now
+            press()
+            time.sleep(0.1)                     # still waiting, or let go by the interrupt
+
+    wanted = [True]
+
+    def interrupt(signum, frame):
+        if wanted:                              # once the test is over, a late signal must not stop the whole run
+            raise KeyboardInterrupt
+
+    handler = signal.signal(signal.SIGINT, interrupt)       # with Ctrl+C ignored nothing would be raised
+    holder = threading.Thread(target=hold, daemon=True)
+    try:
+        holder.start()
+        assert held.wait(20)
+        with pytest.raises(KeyboardInterrupt):
+            calling.set()
+            journal.get(action_id) if operation == "get" else journal.claim(action_id, "x")
+        holder.join(20)
+        assert free(lock)
+    finally:
+        wanted.clear()
+        holder.join(20)
+        signal.signal(signal.SIGINT, handler)
+    journal.close()
+
+
+def test_a_ctrl_c_as_an_operation_fails_leaves_nothing_held_or_noted(tmp_path):
+    """CPython 3.10 handles a waiting signal before the first instruction of a `finally` that an error has reached, which would
+    skip what the block is there to do. Later versions do not, so there this passes however the cleanup is written."""
+    def fails(journal):
+        max(filter(None, map(_thread.interrupt_main, (signal.SIGINT,))))     # one C call: the signal waits as this raises
+
+    handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with FileJournal(tmp_path / "journal.json") as journal:
+            with pytest.raises(KeyboardInterrupt):
+                file_journal._turn(fails)(journal)
+            assert journal._turn_late is None
+            assert free(journal._turn_lock)
+    finally:
+        signal.signal(signal.SIGINT, handler)
+
+
+def test_only_a_turn_takes_the_lock_of_a_journal_on_disk(tmp_path):
+    """The `with self._lock:` in MemoryJournal's operations takes nothing here, so it has nothing for an interrupt to leave held
+    (CPython 3.14 can, with any `with`). Each of those operations is a turn instead."""
+    with FileJournal(tmp_path / "journal.json") as journal:
+        assert isinstance(journal._lock, contextlib.nullcontext)
+    for name, value in vars(MemoryJournal).items():
+        if name.startswith("_"):
+            continue
+        if inspect.isfunction(value):
+            assert getattr(FileJournal, name).__wrapped__ is value, name
+        else:
+            assert not hasattr(value, "__get__"), name          # a property and the like would not be made a turn
