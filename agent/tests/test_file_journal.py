@@ -322,13 +322,15 @@ def test_no_save_begins_once_close_is_called(tmp_path):
 
 
 def test_close_ends_while_other_threads_go_on_saving_and_reading(tmp_path):
+    """Nothing hangs and nothing is starved. It can not tell a journal marked before close() waits for the lock from one marked
+    after; test_no_save_begins_once_close_is_called does that."""
     path = tmp_path / "journal.json"
     journal = FileJournal(path)
     action_id, closed, saved = a_sent_write(journal), threading.Event(), threading.Event()
     late = []
 
     def save(source, target):
-        late.append(journal._closing)                       # had close() been called when this save reached the disk?
+        late.append(journal._closing)                       # was the journal marked when this save reached the disk?
         FileJournal._replace(source, target)
         saved.set()
 
@@ -353,7 +355,7 @@ def test_close_ends_while_other_threads_go_on_saving_and_reading(tmp_path):
     for thread in threads:
         thread.join(30)
     assert not closer.is_alive() and not any(thread.is_alive() for thread in threads)
-    assert late.count(True) <= 1                            # only the one that was already under way
+    assert late.count(True) <= 1                            # once marked, only the one that was already under way
     FileJournal(path).close()
 
 

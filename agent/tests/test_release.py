@@ -819,7 +819,7 @@ def test_no_other_unreconciled_entry_passes_for_a_turned_away_one(tmp_path, chan
     assert file.read_bytes() == before
 
 
-# ------------------------------------------------------------------------------ what was released stays as it was
+# ------------------------------------------------------------------------- what was released keeps state and approval
 def released_after_two_clicks(store, journal):
     click_twice(store, journal)
     release(desk(store, journal), reason="approval_denied")
@@ -858,7 +858,7 @@ def test_no_other_call_changes_a_released_entry_either(tmp_path):
                 journal.dispatch(row["action_id"])
         assert file.read_bytes() == before
         for row in rows:
-            journal.claim(row["action_id"], "noted")             # the sentence is not part of what the release names
+            journal.claim(row["action_id"], "noted")             # still rewritten: a release does not name the sentence
     with FileJournal(file) as journal:
         assert len(journal.releases()) == 1
 
