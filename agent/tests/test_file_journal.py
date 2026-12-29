@@ -293,7 +293,82 @@ def a_sent_write(journal):
     return entry.action_id
 
 
-def test_no_save_begins_once_close_is_called(tmp_path):
+def test_a_save_that_holds_the_lock_before_close_does_is_not_refused(tmp_path):
+    """The lock is taken and the save has not reached `_commit`. close() is called then: it waits, and the save goes through."""
+    path = tmp_path / "journal.json"
+    journal = FileJournal(path)
+    action_id, said = a_sent_write(journal), []
+    holding, go_on = threading.Event(), threading.Event()
+    commit = journal._commit
+
+    def not_yet_begun(*args, **kwargs):                 # under the journal's lock, before `_commit` has looked at anything
+        holding.set()
+        go_on.wait(20)
+        commit(*args, **kwargs)
+
+    journal._commit = not_yet_begun
+
+    def claim():
+        try:
+            journal.claim(action_id, "x")
+        except JournalError as error:
+            said.append(str(error))
+
+    thread = threading.Thread(target=claim)
+    thread.start()
+    try:
+        assert holding.wait(20)
+        closer, waited = close_elsewhere(journal)
+        assert waited
+    finally:
+        go_on.set()
+        thread.join(20)
+    closer.join(20)
+    assert said == [] and not closer.is_alive()
+    with pytest.raises(JournalError, match="closed"):
+        journal.claim(action_id, "late")
+    with FileJournal(path) as again:
+        assert again.get(action_id).user_visible_claim == "x"
+
+
+class NotYet:
+    """The journal's thread lock, holding back whoever comes to take it through this, just before it does."""
+
+    def __init__(self, lock):
+        self.lock, self.reached, self.go_on = lock, threading.Event(), threading.Event()
+
+    def __enter__(self):
+        self.reached.set()
+        self.go_on.wait(20)
+        self.lock.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.lock.release()
+
+
+def test_a_save_after_close_is_called_is_refused_though_close_does_not_have_the_lock_yet(tmp_path):
+    path = tmp_path / "journal.json"
+    journal = FileJournal(path)
+    action_id = a_sent_write(journal)
+    lock = journal._lock
+    journal._lock = slow = NotYet(lock)
+    closer = threading.Thread(target=journal.close, daemon=True)
+    closer.start()
+    try:
+        assert slow.reached.wait(20)                        # close() is called and has not got the lock
+        journal._lock = lock                                # this thread takes it the ordinary way, ahead of close()
+        with pytest.raises(JournalError, match="closed"):
+            journal.claim(action_id, "late")
+    finally:
+        slow.go_on.set()
+        closer.join(20)
+    assert not closer.is_alive()
+    with FileJournal(path) as again:
+        assert again.get(action_id).user_visible_claim != "late"
+
+
+def test_close_lets_both_saves_of_the_operation_that_holds_the_lock_finish(tmp_path):
     path = tmp_path / "journal.json"
     journal = FileJournal(path)
     action_id, said = a_sent_write(journal), []
@@ -315,22 +390,21 @@ def test_no_save_begins_once_close_is_called(tmp_path):
         go_on.set()
         thread.join(20)
     closer.join(20)
-    assert said == ["the journal is closed"]
+    assert said == []
     with FileJournal(path) as again:
-        assert again.get(action_id).current_state == S.RECONCILIATION_REQUIRED      # the save under way was kept
-        assert again.reconcile(action_id, "failed", by="ann").current_state == S.FAILED
+        assert again.get(action_id).current_state == S.FAILED
 
 
 def test_close_ends_while_other_threads_go_on_saving_and_reading(tmp_path):
-    """Nothing hangs and nothing is starved. It can not tell a journal marked before close() waits for the lock from one marked
-    after; test_no_save_begins_once_close_is_called does that."""
+    """Nothing hangs and nothing is starved: once close() is called only the one that has the lock still saves, so close() gets
+    it soon, though the others go on trying."""
     path = tmp_path / "journal.json"
     journal = FileJournal(path)
     action_id, closed, saved = a_sent_write(journal), threading.Event(), threading.Event()
     late = []
 
     def save(source, target):
-        late.append(journal._closing)                       # was the journal marked when this save reached the disk?
+        late.append(journal._turns.asked)                   # had close() been called when this save reached the disk?
         FileJournal._replace(source, target)
         saved.set()
 
@@ -351,11 +425,13 @@ def test_close_ends_while_other_threads_go_on_saving_and_reading(tmp_path):
     closer = threading.Thread(target=journal.close, daemon=True)
     closer.start()
     closer.join(30)
+    starved = closer.is_alive()                             # looked at while the others are still at it
     closed.set()
     for thread in threads:
         thread.join(30)
-    assert not closer.is_alive() and not any(thread.is_alive() for thread in threads)
-    assert late.count(True) <= 1                            # once marked, only the one that was already under way
+    closer.join(20)
+    assert not starved and not closer.is_alive() and not any(thread.is_alive() for thread in threads)
+    assert late.count(True) <= 1                            # once close() is called, only the one that had the lock
     FileJournal(path).close()
 
 

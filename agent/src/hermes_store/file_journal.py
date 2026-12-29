@@ -86,6 +86,33 @@ def _read(path: str) -> tuple:
     return tuple(actions), tuple(runs), tuple(releases)
 
 
+class _Turns:
+    """The journal's thread lock, noting for whoever takes it whether close() had been called by then: one that has the lock
+    when close() is called saves all it means to, and one that takes it later saves nothing."""
+
+    def __init__(self, lock):
+        self._lock, self._depth = lock, 0
+        self.asked = False                      # close() has been called
+        self.late = False                       # whether it had been, when the thread now holding the lock took it
+
+    def acquire(self, blocking: bool = True) -> bool:
+        if not self._lock.acquire(blocking):
+            return False
+        if not self._depth:                     # taken again from inside, it is still the same turn
+            self.late = self.asked
+        self._depth += 1
+        return True
+
+    def release(self) -> None:
+        self._depth -= 1
+        self._lock.release()
+
+    __enter__ = acquire
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
 class FileJournal(MemoryJournal):
     """`MemoryJournal` that survives the process. Close it, or use it in a `with`, to let another open the same file."""
 
@@ -98,6 +125,7 @@ class FileJournal(MemoryJournal):
                 super().__init__(actions, runs=runs, releases=releases, now=now)
             except (ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
                 raise JournalCorrupt(self.path, str(error)[:80]) from None
+            self._lock = self._turns = _Turns(self._lock)
         except BaseException:
             self.close()
             raise
@@ -105,7 +133,7 @@ class FileJournal(MemoryJournal):
     def _commit(self, rows: Mapping, runs: Mapping, releases: Optional[tuple] = None) -> None:
         if self._handle is None:
             raise JournalError("the journal is closed")
-        if self._closing:                          # close() was called and may still be waiting for the lock
+        if self._closing or self._turns.late:      # or close() had been called when this thread took the lock
             raise JournalError("the journal is closed")
         body = {"actions": [dataclasses.asdict(r) for r in rows.values()], "runs": [dataclasses.asdict(r) for r in runs.values()]}
         version = VERSION
@@ -142,15 +170,18 @@ class FileJournal(MemoryJournal):
                     raise
                 time.sleep(0.02 * attempt)
 
-    _closing = False                           # set as close() is called: no save begins after that
+    _closing = False                           # set by close() once it has the journal's lock: no save after that
+    _turns: Optional[_Turns] = None
 
     def close(self) -> None:
-        """Waits for a save under way in another thread: with the lock given up half way through one, another journal would
-        read the old file, and what each of them saved after that would undo the other's. No save begins once this is called,
-        so threads that go on saving can not keep it waiting. Not guarded: the saving thread itself calling this from inside
-        its own save, as a signal handler could."""
-        self._closing = True                       # before waiting for the lock
-        with getattr(self, "_lock", contextlib.nullcontext()):   # there is none yet when the file would not open
+        """Waits for another thread that has the journal's lock, which saves all it means to: with the file lock given up half
+        way through, another journal would read the old file, and what each of them saved after that would undo the other's.
+        Whoever takes the lock after this is called saves nothing, so threads that go on saving can not keep this waiting. Not
+        guarded: the saving thread itself calling this from inside its own save, as a signal handler could."""
+        if self._turns is not None:                             # there is none yet when the file would not open
+            self._turns.asked = True                            # noted before waiting for the lock
+        with getattr(self, "_lock", contextlib.nullcontext()):
+            self._closing = True
             handle, self._handle = getattr(self, "_handle", None), None
             if handle is None:
                 return
