@@ -181,19 +181,37 @@ def held_save(journal, holding=b""):
     return saving, go_on
 
 
+class Watched:
+    """The journal's thread lock, noting that a thread had to wait for it."""
+
+    def __init__(self, lock, moved):
+        self.lock, self.moved, self.waited = lock, moved, False
+
+    def __enter__(self):
+        if not self.lock.acquire(blocking=False):
+            self.waited = True
+            self.moved.set()
+            self.lock.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.lock.release()
+
+
 def close_elsewhere(journal):
-    """`journal.close()` on another thread, which is given half a second to come back."""
-    started = threading.Event()
+    """`journal.close()` on another thread. Comes back once that thread waits for the lock, or has returned without waiting:
+    which of the two is the second thing given back. No time is guessed; the 20 seconds only stop a test that hangs."""
+    moved = threading.Event()
+    journal._lock = watched = Watched(journal._lock, moved)
 
     def close():
-        started.set()
         journal.close()
+        moved.set()
 
-    thread = threading.Thread(target=close)
+    thread = threading.Thread(target=close, daemon=True)
     thread.start()
-    assert started.wait(20)
-    thread.join(0.5)
-    return thread
+    assert moved.wait(20)
+    return thread, watched.waited
 
 
 def test_close_waits_for_a_save_that_is_under_way(tmp_path):
@@ -206,7 +224,8 @@ def test_close_waits_for_a_save_that_is_under_way(tmp_path):
     sender.start()
     try:
         assert saving.wait(20)
-        closer = close_elsewhere(journal)
+        closer, waited = close_elsewhere(journal)
+        assert waited
         with pytest.raises(JournalBusy):                       # the file is still this one's: the save is not done
             FileJournal(path).close()
     finally:
@@ -219,13 +238,22 @@ def test_close_waits_for_a_save_that_is_under_way(tmp_path):
 
 def test_a_close_during_the_save_of_a_send_does_not_let_the_write_go_twice(tmp_path):
     path = tmp_path / "journal.json"
-    store, first, early = Store(), FileJournal(path), []
+    first, early, closers = FileJournal(path), [], []
+
+    class AnswersAfterTheClose(Store):
+        def put(self, key, text):
+            for thread in closers:
+                thread.join(20)                                     # so the result is saved after the close, never before
+            return super().put(key, text)
+
+    store = AnswersAfterTheClose()
     saving, go_on = held_save(first, b'"current_state":"dispatched"')
     run = threading.Thread(target=App(use(put()), DONE, store=store, journal=first).run)
     run.start()
     try:
         assert saving.wait(20)
-        closer = close_elsewhere(first)
+        closer, _waited = close_elsewhere(first)
+        closers.append(closer)
         try:
             early.append(FileJournal(path))                    # only if the lock was given up under the save
         except JournalBusy:
@@ -255,3 +283,130 @@ def test_a_close_while_the_tool_is_running_does_not_wait_for_it_and_leaves_the_w
     store = Closes()
     App(use(put()), DONE, store=store, journal=first).run()
     assert found == ["unknown_write"] and store.puts == [("a", "hello")]
+
+
+def a_sent_write(journal):
+    """The id of a write on record as sent and not settled."""
+    journal.open_run("r")
+    entry = journal.request(intent_key="i", run_id="r", principal_id="p", tool_name="t", operation="t", target="t")
+    journal.dispatch(entry.action_id)
+    return entry.action_id
+
+
+def test_no_save_begins_once_close_is_called(tmp_path):
+    path = tmp_path / "journal.json"
+    journal = FileJournal(path)
+    action_id, said = a_sent_write(journal), []
+    saving, go_on = held_save(journal)
+
+    def reconcile():
+        try:
+            journal.reconcile(action_id, "failed", by="ann")        # two saves under one hold of the lock
+        except JournalError as error:
+            said.append(str(error))
+
+    thread = threading.Thread(target=reconcile)
+    thread.start()
+    try:
+        assert saving.wait(20)
+        closer, waited = close_elsewhere(journal)
+        assert waited
+    finally:
+        go_on.set()
+        thread.join(20)
+    closer.join(20)
+    assert said == ["the journal is closed"]
+    with FileJournal(path) as again:
+        assert again.get(action_id).current_state == S.RECONCILIATION_REQUIRED      # the save under way was kept
+        assert again.reconcile(action_id, "failed", by="ann").current_state == S.FAILED
+
+
+def test_close_ends_while_other_threads_go_on_saving_and_reading(tmp_path):
+    path = tmp_path / "journal.json"
+    journal = FileJournal(path)
+    action_id, closed, saved = a_sent_write(journal), threading.Event(), threading.Event()
+    late = []
+
+    def save(source, target):
+        late.append(journal._closing)                       # had close() been called when this save reached the disk?
+        FileJournal._replace(source, target)
+        saved.set()
+
+    journal._replace = save
+
+    def hammer(call):
+        while not closed.is_set():
+            try:
+                call()                                      # refused calls are tried again on purpose
+            except JournalError:
+                pass
+
+    calls = [lambda: journal.claim(action_id, "x")] * 8 + [lambda: journal.get(action_id)] * 4
+    threads = [threading.Thread(target=hammer, args=(call,), daemon=True) for call in calls]
+    for thread in threads:
+        thread.start()
+    assert saved.wait(20)
+    closer = threading.Thread(target=journal.close, daemon=True)
+    closer.start()
+    closer.join(30)
+    closed.set()
+    for thread in threads:
+        thread.join(30)
+    assert not closer.is_alive() and not any(thread.is_alive() for thread in threads)
+    assert late.count(True) <= 1                            # only the one that was already under way
+    FileJournal(path).close()
+
+
+def test_a_save_that_fails_while_close_waits_still_lets_the_file_go(tmp_path):
+    path = tmp_path / "journal.json"
+    journal = FileJournal(path)
+    action_id, said = a_sent_write(journal), []
+    before = path.read_bytes()
+    saving, go_on = threading.Event(), threading.Event()
+
+    def fails(source, target):
+        saving.set()
+        go_on.wait(20)
+        raise OSError("disk")
+
+    journal._replace = fails
+
+    def claim():
+        try:
+            journal.claim(action_id, "x")
+        except OSError:
+            said.append("OSError")
+
+    thread = threading.Thread(target=claim)
+    thread.start()
+    try:
+        assert saving.wait(20)
+        closer, waited = close_elsewhere(journal)
+        assert waited
+    finally:
+        go_on.set()
+        thread.join(20)
+    closer.join(20)
+    assert said == ["OSError"] and path.read_bytes() == before and not list(tmp_path.glob("*.tmp"))
+    FileJournal(path).close()
+
+
+def test_two_closes_at_once_are_harmless(tmp_path):
+    path = tmp_path / "journal.json"
+    journal = FileJournal(path)
+    action_id = a_sent_write(journal)
+    saving, go_on = held_save(journal)
+    thread = threading.Thread(target=journal.claim, args=(action_id, "x"))
+    thread.start()
+    try:
+        assert saving.wait(20)
+        first, _waited = close_elsewhere(journal)
+        second = threading.Thread(target=journal.close, daemon=True)
+        second.start()
+    finally:
+        go_on.set()
+        thread.join(20)
+    first.join(20)
+    second.join(20)
+    assert not first.is_alive() and not second.is_alive()
+    FileJournal(path).close()

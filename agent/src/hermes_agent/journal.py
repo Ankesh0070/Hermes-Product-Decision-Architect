@@ -512,6 +512,8 @@ class MemoryJournal:
     def settle(self, action_id: str, state: str, *, error_class: str = "", receipt: str = "", readback: str = "",
                evidence: tuple = (), approval_state: str = "", call_n: int = 0) -> ActionRecord:
         with self._lock:
+            if action_id in self._released:          # the release on record names the state it was in: it stays so
+                raise JournalError("a released entry does not change")
             if any(pair[0] == "person" for pair in evidence):
                 raise JournalError("a person's finding is recorded with reconcile")
             record = self._rows[action_id]

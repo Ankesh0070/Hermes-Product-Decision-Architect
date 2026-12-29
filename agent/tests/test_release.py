@@ -817,3 +817,87 @@ def test_no_other_unreconciled_entry_passes_for_a_turned_away_one(tmp_path, chan
     with pytest.raises(JournalCorrupt):
         FileJournal(file)
     assert file.read_bytes() == before
+
+
+# ------------------------------------------------------------------------------ what was released stays as it was
+def released_after_two_clicks(store, journal):
+    click_twice(store, journal)
+    release(desk(store, journal), reason="approval_denied")
+    return journal.snapshot()
+
+
+@pytest.mark.parametrize("state", sorted(WriteState.ALL))
+def test_a_released_entry_is_never_changed(tmp_path, state):
+    file = tmp_path / "journal.json"
+    proof = {"readback": "passed", "evidence": (("readback", "passed"),)} if state == S.VERIFIED else {}
+    with FileJournal(file) as journal:
+        rows = released_after_two_clicks(Store(), journal)
+        before, accepted = file.read_bytes(), []
+        for row, approval in itertools.product(rows, ("", "granted", "denied")):
+            try:
+                journal.settle(row["action_id"], state, approval_state=approval, **proof)
+            except JournalError:
+                continue
+            accepted.append((row["current_state"], approval))
+        assert accepted == [] and file.read_bytes() == before and journal.snapshot() == rows
+    with FileJournal(file) as journal:
+        assert len(journal.releases()) == 1
+
+
+def test_no_other_call_changes_a_released_entry_either(tmp_path):
+    file = tmp_path / "journal.json"
+    with FileJournal(file) as journal:
+        rows = released_after_two_clicks(Store(), journal)
+        before = file.read_bytes()
+        for row in rows:
+            with pytest.raises(JournalError):
+                journal.reconcile(row["action_id"], S.FAILED, by="ann")
+            with pytest.raises(JournalError):
+                journal.confirm_not_sent(row["action_id"], request_key=row["request_key"], by="ann")
+            with pytest.raises(JournalError):
+                journal.dispatch(row["action_id"])
+        assert file.read_bytes() == before
+        for row in rows:
+            journal.claim(row["action_id"], "noted")             # the sentence is not part of what the release names
+    with FileJournal(file) as journal:
+        assert len(journal.releases()) == 1
+
+
+def test_a_release_of_a_later_generation_with_turned_away_runs_opens(tmp_path):
+    file, store = tmp_path / "journal.json", Store()
+    with FileJournal(file) as journal:
+        for generation in range(3):
+            click_twice(store, journal)
+            release(desk(store, journal), generation=generation, reason="approval_denied")
+    with FileJournal(file) as journal:
+        assert [r.generation for r in journal.releases()] == [0, 1, 2] and store.puts == []
+
+
+def test_nothing_is_sent_once_close_is_called(tmp_path):
+    file, store = tmp_path / "journal.json", Store()
+    journal, asked = FileJournal(file), []
+
+    def approve(*_):
+        asked.append(True)
+        journal.close()
+        return True
+
+    result = app(store, journal, approver=approve).run(request_id="req-1")
+    assert asked and store.puts == [] and result.completion != Completion.COMPLETED
+    with FileJournal(file) as again:
+        assert [r["dispatched_at"] for r in again.snapshot()] == [None]
+
+
+def test_a_release_after_a_run_turned_away_at_dispatch_opens(tmp_path):
+    file, store = tmp_path / "journal.json", Store()
+    with FileJournal(file) as journal:
+        def approve(*_):                               # an unplanned agent asks nobody: it is stopped at the send itself
+            App(use(put()), DONE, store=store, journal=journal, **POLICY).run(request_id="req-1")
+            return False
+
+        app(store, journal, approver=approve).run(request_id="req-1")
+        states = [(e.current_state, e.approval_state) for e in entries(journal)]
+        assert (S.RECONCILIATION_REQUIRED, "not_asked") in states, states
+        release(desk(store, journal), reason="approval_denied")
+    with FileJournal(file) as journal:
+        assert len(journal.releases()) == 1 and store.puts == []

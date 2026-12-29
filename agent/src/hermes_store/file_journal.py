@@ -105,6 +105,8 @@ class FileJournal(MemoryJournal):
     def _commit(self, rows: Mapping, runs: Mapping, releases: Optional[tuple] = None) -> None:
         if self._handle is None:
             raise JournalError("the journal is closed")
+        if self._closing:                          # close() was called and may still be waiting for the lock
+            raise JournalError("the journal is closed")
         body = {"actions": [dataclasses.asdict(r) for r in rows.values()], "runs": [dataclasses.asdict(r) for r in runs.values()]}
         version = VERSION
         releases = self._releases if releases is None else releases
@@ -140,9 +142,14 @@ class FileJournal(MemoryJournal):
                     raise
                 time.sleep(0.02 * attempt)
 
+    _closing = False                           # set as close() is called: no save begins after that
+
     def close(self) -> None:
         """Waits for a save under way in another thread: with the lock given up half way through one, another journal would
-        read the old file, and what each of them saved after that would undo the other's."""
+        read the old file, and what each of them saved after that would undo the other's. No save begins once this is called,
+        so threads that go on saving can not keep it waiting. Not guarded: the saving thread itself calling this from inside
+        its own save, as a signal handler could."""
+        self._closing = True                       # before waiting for the lock
         with getattr(self, "_lock", contextlib.nullcontext()):   # there is none yet when the file would not open
             handle, self._handle = getattr(self, "_handle", None), None
             if handle is None:
