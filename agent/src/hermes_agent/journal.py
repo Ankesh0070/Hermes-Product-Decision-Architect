@@ -315,8 +315,10 @@ def _load_release(raw: Mapping, rows: Mapping, before: tuple, released: frozense
         raise JournalError("a saved release names no entry, or one twice")
     for action_id in named:
         row = rows.get(action_id)
+        # a second run that was turned away leaves an unreconciled entry, which is released with the write it stood beside
+        turned_away = row is not None and _shadow(row) and row.current_state == WriteState.RECONCILIATION_REQUIRED
         if (row is None or row.request_key != record.request_key or row.dispatched_at is not None
-                or row.current_state not in (WriteState.REFUSED, WriteState.CANCELLED)):
+                or not (turned_away or row.current_state in (WriteState.REFUSED, WriteState.CANCELLED))):
             raise JournalError("a saved release does not fit its entries")
     if record.intent_keys != tuple(dict.fromkeys(rows[action_id].intent_key for action_id in named)):
         raise JournalError("a saved release does not fit its entries")
@@ -337,11 +339,11 @@ class MemoryJournal:
         self._on_write, self._now = on_write, now
         self._lock = threading.RLock()
         # the order of things in this process: when each run started (a task counts from its parent) and each entry was asked
-        # for, and when each intent was last confirmed
+        # for, and when each confirmation was begun: read it with `_confirmed_since`
         self._order = itertools.count(1)
         self._started: dict = {}
         self._asked: dict = {}
-        self._confirmed: dict = {}
+        self._confirming: dict = {}                   # intent_key -> {action_id: mark}
         for raw in records:
             record = _load(raw)
             if record.current_state == WriteState.DISPATCHED:        # the process ended while the call was running
@@ -489,8 +491,7 @@ class MemoryJournal:
             if before:
                 raise RequestSpent("this request already sent this intent")
             since = self._started.get(record.run_id, self._asked.get(action_id, 0))       # neither: an entry read from disk
-            if any(mark > since and (not key or not other or other == key)
-                   for other, mark in self._confirmed.get(record.intent_key, {}).items()):
+            if any(not key or not other or other == key for other in self._confirmed_since(record.intent_key, since)):
                 raise DuplicateIntent("the same intent was confirmed while this run was going on")
             if asked:
                 holder = record.owner_key == asked[0].owner_key
@@ -507,9 +508,17 @@ class MemoryJournal:
             return self._put(dataclasses.replace(record, current_state=WriteState.DISPATCHED, dispatched_at=self._now(),
                                                  approval_state=approval_state, reconciliation_required=True))
 
+    def _confirmed_since(self, intent_key: str, since: int) -> tuple:
+        """The request keys of the entries of this intent confirmed after `since`. A mark is noted before `verified` is saved,
+        so it counts only once the entry says `verified`: a save that did not happen confirmed nothing."""
+        return tuple(self._rows[action_id].request_key for action_id, mark in self._confirming.get(intent_key, {}).items()
+                     if mark > since and self._rows[action_id].current_state == WriteState.VERIFIED)
+
     def settle(self, action_id: str, state: str, *, error_class: str = "", receipt: str = "", readback: str = "",
                evidence: tuple = (), approval_state: str = "", call_n: int = 0) -> ActionRecord:
         with self._lock:
+            if action_id in self._released:          # the release on record names the state it was in: it stays so
+                raise JournalError("a released entry does not change")
             if any(pair[0] == "person" for pair in evidence):
                 raise JournalError("a person's finding is recorded with reconcile")
             record = self._rows[action_id]
@@ -531,14 +540,14 @@ class MemoryJournal:
             if state == WriteState.DISPATCHED or not allowed(record.current_state, state):
                 raise JournalError(f"{record.current_state} does not become {state}")
             proof = tuple(record.evidence) + tuple(evidence)
-            changed = self._put(dataclasses.replace(
+            # before the save: noted after it, a Ctrl+C in between left the entry verified and a run already going sent again
+            if state == WriteState.VERIFIED:
+                self._confirming.setdefault(record.intent_key, {})[action_id] = next(self._order)
+            return self._put(dataclasses.replace(
                 record, current_state=state, completed_at=self._now(), evidence=proof,
                 error_class=error_class or record.error_class, receipt=receipt or record.receipt,
                 readback=readback or record.readback, approval_state=approval_state or record.approval_state,
                 reconciliation_required=state in OPEN and record.dispatched_at is not None))
-            if state == WriteState.VERIFIED:
-                self._confirmed.setdefault(record.intent_key, {})[record.request_key] = next(self._order)
-            return changed
 
     def claim(self, action_id: str, sentence: str) -> None:
         with self._lock:
@@ -653,10 +662,13 @@ class MemoryJournal:
                                    tuple(dict.fromkeys(r.intent_key for r in entries)),
                                    tuple((r.action_id, r.current_state, r.approval_state) for r in entries),
                                    reason, by[:64], self._now())
-            releases = self._releases + (record,)
+            # nothing is written that the next open would refuse to read
+            _load_release(dataclasses.asdict(record), self._rows, self._releases, self._released)
+            releases, released = self._releases + (record,), self._released | {r.action_id for r in entries}
             self._commit(self._rows, self._runs, releases)          # one write: all of it counts, or none
-            self._releases = releases
-            self._released |= {r.action_id for r in entries}
+            # One call into C, so an interrupt can not leave the record here and its entries still held: released again from
+            # there, it would be written twice, and the next open would refuse the file.
+            vars(self).update(_releases=releases, _released=released)
             return record
 
     def confirm_not_sent(self, action_id: str, *, request_key: str, by: str) -> ActionRecord:

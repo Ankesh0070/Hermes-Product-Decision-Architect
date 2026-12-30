@@ -1,11 +1,15 @@
 """Step 1A: the action journal on its own. Offline."""
+import contextlib
 import dataclasses
+import itertools
 import json
 
 import pytest
 
 from hermes_agent import ActionRecord, JournalError, MemoryJournal, WriteState, current_action
 from hermes_agent.journal import DuplicateIntent, RequestConflict, RequestSpent, acting, intent_key
+from hermes_store import FileJournal
+from test_release import interrupted_at
 
 S = WriteState
 ASKED_FOR = {"action_id", "intent_key", "idempotency_key", "tool_name", "operation", "target", "requested_at", "dispatched_at",
@@ -254,3 +258,131 @@ def test_a_saved_entry_without_a_request_key_is_refused():
     del saved["request_key"]
     with pytest.raises(JournalError):
         MemoryJournal((saved,))
+
+
+# ------------------------------------------------------------------------------------------------ Ctrl+C at a confirmation
+def by_read_back(journal, entry):
+    journal.settle(entry.action_id, S.VERIFIED, readback="passed", evidence=(("readback", "passed"),))
+
+
+def by_a_person(journal, entry):
+    journal.reconcile(entry.action_id, S.VERIFIED, by="operator")
+
+
+def sent_and_waited_for(journal):
+    """One intent, two runs that are both going: the first has sent it, the second has asked for it."""
+    journal.open_run("r1")
+    journal.open_run("r2")
+    first, second = asked(journal, "r1"), asked(journal, "r2")
+    journal.dispatch(first.action_id)
+    journal.settle(first.action_id, S.ACKNOWLEDGED_UNVERIFIED)
+    return first, second
+
+
+@pytest.mark.parametrize("stored", [False, True], ids=["memory", "file"])
+@pytest.mark.parametrize("confirm_it,inside", [
+    (by_read_back, MemoryJournal.settle), (by_read_back, MemoryJournal._change), (by_read_back, MemoryJournal._put),
+    (by_a_person, MemoryJournal.reconcile), (by_a_person, MemoryJournal._change), (by_a_person, MemoryJournal._put),
+], ids=["settle", "settle-change", "settle-put", "reconcile", "reconcile-change", "reconcile-put"])
+def test_an_interrupt_anywhere_in_a_confirmation_never_sends_the_intent_again(tmp_path, stored, confirm_it, inside):
+    """A Ctrl+C after `verified` was saved and before the confirmation was noted let the run that was already going send the
+    same intent again. It takes a second run (another thread, or code that catches the interrupt), and at least one of the two
+    runs has no request id."""
+    left = set()
+    for stop in itertools.count(1):
+        with FileJournal(tmp_path / f"{stop}.json") if stored else contextlib.nullcontext(MemoryJournal()) as journal:
+            first, second = sent_and_waited_for(journal)
+            if not interrupted_at(stop, inside.__code__, lambda: confirm_it(journal, first)):
+                break
+            verified = journal.get(first.action_id).current_state == S.VERIFIED
+            left.add(verified)
+            try:
+                journal.dispatch(second.action_id)
+                refused = None
+            except JournalError as error:
+                refused = type(error)
+            assert refused is (DuplicateIntent if verified else JournalError), (stop, verified)
+            if not verified:                        # nothing that counts was noted: shown to have failed, the other one goes
+                journal.settle(first.action_id, S.FAILED)
+                assert journal.dispatch(second.action_id).current_state == S.DISPATCHED, stop
+    assert left == {False, True}                    # interrupted on both sides of the save
+
+
+def test_a_confirmation_that_could_not_be_saved_does_not_count():
+    fail = []
+
+    def on_write(row):
+        if fail:
+            raise OSError("disk")
+
+    journal = MemoryJournal(on_write=on_write)
+    first, second = sent_and_waited_for(journal)
+    fail.append(1)
+    with pytest.raises(OSError):
+        by_read_back(journal, first)
+    fail.clear()
+    journal.settle(first.action_id, S.FAILED)
+    assert journal.dispatch(second.action_id).current_state == S.DISPATCHED
+
+
+def failing_journal():
+    """A journal, and a list: while the list holds something, every save of an entry fails."""
+    fail = []
+
+    def on_write(row):
+        if fail:
+            raise OSError("disk")
+
+    return MemoryJournal(on_write=on_write), fail
+
+
+def not_saved(fail, journal, entry):
+    """`entry` is confirmed by read-back and the save of it fails."""
+    fail.append(1)
+    with pytest.raises(OSError):
+        by_read_back(journal, entry)
+    fail.clear()
+
+
+def test_a_confirmation_made_after_one_that_was_not_saved_counts_from_when_it_was_made():
+    journal, fail = failing_journal()
+    first = asked(journal, "r1")
+    journal.dispatch(first.action_id)
+    journal.settle(first.action_id, S.ACKNOWLEDGED_UNVERIFIED)
+    not_saved(fail, journal, first)
+    meanwhile = asked(journal, "r2")                    # waiting when the confirmation below is made
+    by_a_person(journal, first)
+    with pytest.raises(DuplicateIntent):
+        journal.dispatch(meanwhile.action_id)
+
+
+def test_a_confirmation_that_was_not_saved_does_not_hide_an_earlier_one_of_the_intent():
+    journal, fail = failing_journal()
+    waiting, one = asked(journal, "r0"), asked(journal, "r1")
+    confirm(journal, one)
+    two = asked(journal, "r2")                          # asked after `one` was confirmed: meant again
+    journal.dispatch(two.action_id)
+    journal.settle(two.action_id, S.ACKNOWLEDGED_UNVERIFIED)
+    not_saved(fail, journal, two)
+    journal.settle(two.action_id, S.FAILED)
+    with pytest.raises(DuplicateIntent):
+        journal.dispatch(waiting.action_id)
+
+
+def confirmed_again(journal, entry):
+    with pytest.raises(JournalError):                   # `verified` is final, so this one is refused
+        by_read_back(journal, entry)
+
+
+def claimed(journal, entry):
+    journal.claim(entry.action_id, "done")              # a later save of the verified entry
+
+
+@pytest.mark.parametrize("afterwards", [confirmed_again, claimed])
+def test_nothing_after_a_confirmation_moves_it_later(afterwards):
+    journal = MemoryJournal()
+    first = asked(journal, "r1")
+    confirm(journal, first)
+    anew = asked(journal, "r2")                         # asked after it: means the write again
+    afterwards(journal, first)
+    assert journal.dispatch(anew.action_id).current_state == S.DISPATCHED
