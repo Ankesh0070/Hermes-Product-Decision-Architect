@@ -24,7 +24,7 @@ task -> screen -> envelope -> model -> (tool call -> ToolRunner -> envelope -> m
 
 ## Stop reasons
 
-`done` · `budget` (detail: `steps`, `tool_calls`, `calls_per_turn`, `seconds`, `chars`) · `denied` · `loop_detected` · `error`
+`done` · `budget` (detail: `steps`, `tool_calls`, `calls_per_turn`, `seconds`, `chars`, and in request mode `probes`: a listed write could not be read back) · `denied` · `loop_detected` · `error`
 (detail: `model_failed`, `tool_failed`, `too_many_failures`, `bad_turn`, `bad_arguments`, `arguments_too_large`, `empty_answer`) · `output_withheld` ·
 `cancelled` · `input_refused` (detail: `bad_task`, `task_too_long`, `task_flagged`). Every run that does not finish leaves one
 `AGENT_STOPPED` event with these words. The specific reason for a refused tool call is in secbase's `TOOL_DENIED` event.

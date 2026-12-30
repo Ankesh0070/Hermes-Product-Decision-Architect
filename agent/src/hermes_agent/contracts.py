@@ -67,12 +67,14 @@ class WritePolicy:
     `classify(arguments, reply_text)` gives a ReplyClass; anything else, or a raise, is ERROR. `receipt(arguments, reply_text,
     action_id)` gives the service's reference for this write, or "". `rejects_cleanly`: a handler that raises
     ToolDenied("not_applied") has changed nothing. `absence_is_final`: a read-back that does not find the effect proves that it
-    did not happen and will not happen."""
+    did not happen and will not happen. `transactional`: the service carries out one call of this tool completely or not at
+    all; only such a tool may be written in "atomic" mode (RequestPolicy). It is the application's word: nothing checks it."""
     classify: Callable
     receipt: Optional[Callable] = None
     operation: str = ""                  # a fixed word for the journal: create, update, send; "" means the tool's name
     rejects_cleanly: bool = False
     absence_is_final: bool = False
+    transactional: bool = False
 
     def __post_init__(self):
         if not callable(self.classify):
@@ -83,6 +85,8 @@ class WritePolicy:
             raise ValueError("operation is a short word")
         if not isinstance(self.rejects_cleanly, bool) or not isinstance(self.absence_is_final, bool):
             raise ValueError("rejects_cleanly and absence_is_final are True or False")
+        if not isinstance(self.transactional, bool):
+            raise ValueError("transactional is True or False")
 
 
 @dataclass(frozen=True)

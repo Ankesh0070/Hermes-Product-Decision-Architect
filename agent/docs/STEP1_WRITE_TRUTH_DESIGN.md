@@ -25,10 +25,10 @@ deliver a false claim.
 | A read-back that does not find the effect | `failed` with `absence_is_final`, else `reconciliation_required` |
 | Repeat of an open intent | The old entry goes to `reconciliation_required` and is read back once; nothing is sent. No approval skips this |
 | A call still `dispatched` elsewhere | Left alone; the new request is blocked |
-| Two runs that want the same thing at once | It is sent once. `dispatch` refuses while the other is open, and, when the other was confirmed after this run started (a task counts from its parent run), nothing is sent: the write is read back and the entry is `refused` as `in_place` or `not_repeated`. A run that starts after the confirmation means it anew. Two runs with two different request ids are two requests: a confirmation under one does not stop the other |
+| Two runs that want the same thing at once | It is sent once. `dispatch` refuses while the other is open, and, when the other was confirmed after this run started (a task counts from its parent run), nothing is sent: the write is read back and the entry is `refused` as `in_place` or `not_repeated`. A run that starts after the confirmation means it anew. Two runs with two different request ids are two requests: a confirmation under one does not stop the other, except where the other met it open (below) |
 | Holds in the same run | For unknown, partial and to-be-reconciled writes. An accepted write holds nothing but its own intent |
 | `ok` | False unless every write is verified, or there is none, in both modes |
-| Asked again for a verified write | Not sent again **within one run**, when another run confirmed it while this one was going on, or **under the same request id**. A later run without that id sends it again. Where it is not sent, it is read back first. Found, and this run sent it: `already_done` (counts as verified). Found, and this run did not send it: `in_place` (`unconfirmed`). Not found, or it can not be read (no probe, no budget): `not_repeated` (`failed`). So after A, B, A again, the third is `not_repeated` |
+| Asked again for a verified write | Not sent again **within one run**, when another run confirmed it while this one was going on, or **under the same request id**. A later run without that id sends it again. Where it is not sent, it is read back first. Found, and this run sent it: `already_done` (counts as verified). Found, and this run did not send it: `in_place` (`unconfirmed`). Not found, or it can not be read (no probe, no budget): `not_repeated` (`failed`). So after A, B, A again, the third is `not_repeated`. A write a run saw in place, and did not send, is not sent under that run or request id afterwards either |
 | A plan step that can only write | Ends `not_written` when no write was asked for, and the run is `failed`, also when the step was skipped or never reached. A step that may also read, and a run without a plan, say nothing about what had to be written |
 | `report` with a journal | A run that asked or needed to write gets the composed answer, the same as `enforce`. A run with no write gets the model's reply without the sentences `claim_words` reads as "done", followed by "Nothing was changed, saved or sent in this run."; a reply that claims nothing is delivered as it is |
 | `enforce` with a journal | The answer is composed; no correction call is made; the reply only chooses which reads to quote |
@@ -41,13 +41,34 @@ deliver a false claim.
 
 One JSON file holds the whole journal, with a checksum. Every change is written to a temporary file in the same folder, flushed,
 fsynced and renamed over the old one **before the change counts**; a change that can not be stored does not happen, so the write is
-not sent. The file is version 3, and version 4 from the first release on (below). Versions 1 and 2, written when a request id
-was held under a user, are refused. One process holds a journal at a time, by an operating system lock that ends with the
-process. It is in its own package because the kernel may not touch files.
+not sent. The file is version 3, version 4 from the first release on (below), and version 5 once it holds a request's write
+list ("What the journal holds"). Versions 1 and 2, written when a request id was held under a user, are refused. One process
+holds a journal at a time, by an operating system lock that ends with the process. It is in its own package because the kernel
+may not touch files.
 
 **A damaged file** (cut, edited, not a journal, an entry `verified` with nothing that verifies it) raises `JournalCorrupt`, is
 left byte for byte as it was, and the journal does not open. Nothing recovers it on its own: an empty journal would forget which
 writes are open and let them be sent again. A person inspects it, restores it, or moves it away knowing that.
+
+### What the journal holds
+
+**An entry keeps no argument, result or model text as such.** It holds hashes, states, reasons and ids. Its `target` is what the
+application's `describe` says of the call, or else the tool's name, cleaned and redacted, and `user_visible_claim` is the
+server's sentence about the entry (decision C). A `describe` that names an argument puts it there.
+
+**A request's write list does hold the arguments.** A planned run with `VerificationPolicy(requests=RequestPolicy(...))` puts
+the whole list on record before anyone is asked and before anything is sent, so that `PlannedAgent.resume` needs only the
+journal. Of each write it keeps the `child_write_key` (the plan step's id), the tool, its action word, permission and mode, the
+names its `resources` gives, its arguments as canonical JSON, what it waits for, and its fingerprint.
+
+- The arguments are plain text, as first asked: not normalised and not redacted. Neither are the `resources` names. Nothing is
+  encrypted, so whoever can read the file can read them.
+- A plan in which secbase's rules find a secret is refused (`secret_in_plan`) before anything is on record. What the rules do not
+  recognise is written as it is.
+- A write that is later denied, refused or never sent is on the list all the same.
+- No call removes a list, and a release does not either. How long it is kept is not decided, and
+  [ARCHITECTURE.md](ARCHITECTURE.md) asks for a retention decision of a store that keeps arguments.
+- Without `RequestPolicy` no list is written.
 
 ### Runs
 
@@ -105,7 +126,9 @@ The table is about the holder of the id, the user who asked first. What another 
 | `verified` | Not sent. Read back first: found, `already_done` (the run can be `completed`); not found, `not_repeated` (`failed`). Where the tool has no read-back, a person's finding is reused |
 | `unknown_write`, `acknowledged_unverified`, `partially_completed`, `reconciliation_required`, `dispatched` (a crash after the send) | Not sent, and the retry settles nothing: `reconciliation_required`. A person settles it (`reconcile`) |
 | `failed` | Not sent: `not_repeated`. To try again, use a new request id |
-| Never sent (refused, cancelled), one of the first run's writes, and no run is on it | Sent, once it is approved where it needs approval |
+| None under this id: it was refused `reconciliation_required` because the same write was open under another | While that one is open, `reconciliation_required`. Confirmed made, by a read-back or a person: not sent by this id, ever; read back, it is `in_place` (`unconfirmed`), else `not_repeated` (`failed`). Confirmed not made: sent, once it is approved where it needs approval, unless another request has sent the same write and had it confirmed by then (then not sent by this id). A new request id asks for it anew |
+| Not sent, because a read-back showed it made (`in_place`) or it was not to be made again (`not_repeated`) | Not sent, now or later under this id. Read back again: found, `in_place` (`unconfirmed`); else `not_repeated` (`failed`). A new request id sends it |
+| Never sent (refused, cancelled), one of the first run's writes, and no run is on it | Sent, once it is approved where it needs approval. Not while another write of the request, sent by another run, has not said how it ended (`dispatched`, `unknown_write`, `partially_completed`, `reconciliation_required`): then nobody is asked, and the word is `request_unsettled` |
 | Anything, but the retry asks for another tool, action, target or arguments | `request_conflict`: no person is asked, nothing is sent, and the run is `failed`; `unknown` beside a write that was sent and is not settled, which the answer then calls `reconciliation_required`. That is the reason on record whatever else would also have turned it down. A request id is what the **first run that asked for a write** under it asked for, so one run may ask for several writes, and a later run can not add to them |
 | Sent and not verified, and no entry of the retry speaks of it | The run takes it into its completion and its answer; it is not `completed` or `no_write`. It reads as the write stands: `unknown`, `unconfirmed` for `acknowledged_unverified`, `partial` for `partially_completed` |
 | Never sent, and the retry does not ask for it: **any write under the id, whichever run asked**, a conflict included | The run takes it in as not carried out; it is not `completed` or `no_write`. While the run that asked for it is still going and may yet send it: `unknown`, except that a run refused as a conflict says nothing of a write another run is still awaiting approval for |
@@ -123,8 +146,8 @@ The idempotency key a handler is given (`current_action()`) is the same for ever
 approver is called (`journal.reserve`): state `requested`, `approval_state` `pending_approval`. From then on the id is held for
 it, however that run ends. The journal decides whether the id is free, under its lock, in the same step as the record.
 
-**Who is asked.** `reserve` answers `pending_approval` only to the holder of the id, for a write that was never sent and that
-no other run is on. Every other answer is `not_asked`, with the word the write is refused with in `error_class`. So nobody
+**Who is asked.** `reserve` answers `pending_approval` only to the holder of the id, for a write that was never sent, that
+no other run is on, and beside which no other run's write of the request is unsettled. Every other answer is `not_asked`, with the word the write is refused with in `error_class`. So nobody
 is asked about a write the request has sent, or one another run of it is having approved or is about to send; a write that
 was never sent can be asked about again. A `not_asked` entry is never sent: `dispatch` refuses it, and the loop would not
 call the tool if a journal of the application's let it by. `dispatch` also refuses a user who does not hold the id, so a
@@ -136,7 +159,7 @@ the answer may yet be no.
 |---|---|---|
 | Awaiting approval, or about to be sent, its run going | Not asked, not sent: `unknown` | The same |
 | Sent | Not asked, not sent: as in the retry table | The same |
-| Never sent (denied, stale, no approver, cancelled, out of time, refused, crashed), no run on it | Asked; sent on a yes | Not asked: `request_conflict`, `failed` |
+| Never sent (denied, stale, no approver, cancelled, out of time, refused, crashed), no run on it | Asked; sent on a yes, unless another write of the request is unsettled (`request_unsettled`) | Not asked: `request_conflict`, `failed` |
 
 The entry a turned-away run leaves beside a write that is on its way (`not_asked`, never sent) is no write of its own: it
 keeps no id from being released, and is left out of later runs where the write it stood beside is on record.
@@ -168,13 +191,24 @@ nothing, and is refused while any run of the request is open, an orchestrated on
 | Refused with | When | The way on |
 |---|---|---|
 | `dispatched` | a write under the id was ever marked as sent: in flight, unknown, partial, `verified`, `failed`, reconciled to `failed`, or turned down by the runner after the mark | a new request id |
-| `effect_may_exist` | never sent, and it may be there all the same: `reconciliation_required`, `in_place`, `already_done`, `not_repeated`, `unknown_outcome` | a new request id |
+| `effect_may_exist` | never sent, and it may be there all the same: `reconciliation_required`, `in_place`, `already_done`, `not_repeated`, `unknown_outcome`; or noted against another request's open write (below the table) | a new request id |
 | `run_still_running` | a run of the request is open | stop it and let it end |
-| `reconciliation_required_first` | a run was cut off by a crash, or left a write `requested` | an operator looks, then `confirm_not_sent` |
+| `reconciliation_required_first` | a run was cut off by a crash, or left a write `requested` | an operator looks, then `confirm_not_sent` (not for a noted write, below the table) |
+| `other_write_open` | a write under the id was in hand when another request sent it, and nothing says yet what came of that send (below the table) | have the other send settled, by a read-back or `reconcile`, then look again. A new request id is no way round it: first asked for after the other is confirmed made, it sends the write again |
 | `nothing_held` | nothing holds the id | none needed |
 | `unknown_generation` | the number is ahead of the releases on record | look again |
 | `bad_request` | no usable id, reason or number | correct the call |
 | `not_authorized` | the actor has no permission, the two are not of one same tenant, one of them can not be told apart, or a user's own permission is used on a request another user was first to write under | |
+
+**A write that met another request's open send** is noted on its entry. Noted `beside` (asked for while the other was open), or
+noted `in_hand` and still `requested` (a run had it when the other was sent and never said what came of it), it keeps the id:
+release and `confirm_not_sent` are refused `effect_may_exist`, **also after the other write is confirmed not made**. The work
+is not stuck: in the cases probed (request mode), a `resume` or a retry under the same id then sent the write once, after approval.
+
+Noted `in_hand` and given up (turned down, cancelled, or refused for a reason of its own), **the id is not released while the
+other send is open**: `other_write_open`. A released id asks anew, and would send the write again should the other turn out
+made. Once that is known: confirmed made, `effect_may_exist`; confirmed not made, or read back by the run that sent it, the id
+can be released. `release` alone asks this: a release already on record is read back as it was written.
 
 One write under the id that is refused refuses the whole release. `release_permission` lets a caller release a request they
 were the first to write under. `operator_permission` lets an operator record a finding, and release a request of anyone in the
@@ -209,13 +243,15 @@ and the release is refused, or the run has ended and there is none to come.
 - A run that waits for its approver is open until the approver returns: cancelling it takes effect then, not before.
 - A run ended by an exception the loop does not catch is never closed. Release is refused until a restart, and then needs a
   finding.
+- Without `RequestPolicy`, a run whose end can not be saved stays `running` in this process: release is refused
+  `run_still_running` until a restart. Request mode does not have this.
 - Afterwards a released write is on record only: a run that writes nothing under the id can be `no_write`.
 - There is no approval expiry. `approval_expired` is the caller's word for a run that ran out of time or was given up.
 - "Never changed" is what the journal's calls guarantee. Whoever can write the file can rewrite it: the checksum is no
   signature.
 - `on_write` is told of entries, not of releases.
-- **A file with a release is version 4, and a build without releases does not open it.** Going back to one after the first
-  release takes a person deciding what to do with the file.
+- **A file with a release is version 4 (5 where it also holds a write list), and a build without releases does not open it.**
+  Going back to one after the first release takes a person deciding what to do with the file.
 
 The path of a planned write:
 
@@ -232,6 +268,26 @@ The path of a planned write:
 
 - **Provider-level deduplication is not solved.** A service may act twice on one delivery, ignore the key, or forget it. Whether
   the handler passes the key on is the handler's.
+- **Across two request ids a second send is held back only where one met the other's open write and that meeting was saved.**
+  This is not an exactly-once promise. The one that met it
+  never sends the write once the open one is confirmed made, however its own run ended: refused `reconciliation_required`,
+  turned down, halted, cancelled, a save that failed, or a dead process. Nor is its id released to send it (above). Met it
+  means asked for while it was open (noted on the entry, `beside`, by the save that first records it), or refused because it
+  was open. An entry a running run already had when the other was sent is noted `in_hand`, by the save that records the send.
+  That one is held, except where the run that
+  sent got an answer and read it back itself; even then it is held where nothing says why the entry was not sent.
+  The mark is written in the same save as the confirmation, so no later save has to succeed. A request noted `beside` is not
+  released, also where the other write is confirmed not made. Confirmed not made, the write may be sent. Not held, each being
+  another request: a write asked for without a request id, one first asked for after the confirmation, and one waiting while
+  the other was sent and read back in one go.
+- **Where the meeting is not on record, the write can be sent twice.**
+  - No ask made while the other write was open could be saved, also where an older entry of the request is on record from
+    before the other was sent. Nothing says it was asked for then, so its later retry sends again.
+  - The id was released before `other_write_open` existed, while the other send was open. That release stays on record, and a
+    later run under the id asks anew.
+  - The journal was written by the earlier build (`13bea95`), which made no `beside` or `in_hand` notes: a write turned down
+    beside an open one is sent again (one refused `reconciliation_required` is still held). Going back to that build loses
+    the hold in the same way.
 - **Nothing is exactly-once, and without a request id a retry is not safe.** What is still held back: a write of the same tool,
   target and arguments while the earlier one is not settled. It is not sent, and reads `reconciliation_required`, or `in_place`
   (`unconfirmed`) when the read-back finds it, never `verified`. What is not held back: a retry worded differently, which is
@@ -270,7 +326,7 @@ The path of a planned write:
 - It holds for one journal. Another journal, a lost file or a second host knows nothing of it. A journal file written before
   `request_key` existed is refused.
 - A run without the id still reads back an open write and, where `absence_is_final` shows it did not happen, sends it.
-- A retry reads back at most `max_probes` writes; one that can not be read is `not_repeated`.
+- A retry reads back at most `max_probes` writes (4 when not set); one that can not be read is `not_repeated`.
 - What another request, or a run without a request id, sent or left open is looked at after the approver's answer: a person
   may be asked about a write that is then not sent.
 - While an approver does not return, every other run of that write is `unknown`. So is it after a run that ended on an
@@ -340,6 +396,160 @@ Their own run changes nothing on the holder's record but what a retry of the sam
   refuses a journal that lacks the method; what the method does is not checked.
 - The holder is a user id. Two people an application gives one user id are one holder.
 
+### Several writes under one request id (request mode, added after Step 1A)
+
+Off unless `VerificationPolicy(requests=RequestPolicy(mode=...))`. It needs a journal that outlasts the process
+(`FileJournal`) and a `PlannedAgent`, and a plan that writes needs a `request_id` (`request_id_required`). The sections above
+describe a request id without it. What differs in request mode is here.
+
+**The list.** Every write is a `fixed_call` step; a plan that leaves one to a tool step is not accepted (`undeclared_write`).
+The whole ordered list goes on record, with an entry for each write not yet sent, before anybody is asked and before anything is
+sent. `on_declared`, where given, is handed a copy; if it raises, nothing is asked or sent (`not_saved`).
+
+**A list that could not be saved.** Nothing is asked or sent and the run ends with the detail `journal`. The id is not spent:
+`reservation()` says `not_declared` and that it can be released, `resume` says `not_declared`, and the same id can declare the
+list again. Until it does, the id takes no other write. Nothing of the first list is kept: the next list that is saved is the one
+that counts, also where it differs. Once a list is on record, it is the list that says which writes the id is for, not what a
+first run managed to note down.
+
+| `mode` | Who is asked, and when | When a write is not accepted |
+|---|---|---|
+| `best_effort` (the default) | The approver, for each write that needs it, just before it is sent | It and what waits for it stop; the others go on in that run, one whose outcome is unknown notwithstanding |
+| `approve_all_first` | `plan_approver`, once in a run, for the writes still to be sent that can go in it. One that can not go is not asked about and not sent: it reads its own word (`dependency_open`, `precheck`, `not_authorised`, …), `held` names it, and the others go on. A write goes only once each write it waits for is `verified`, and its precheck is asked when it has nothing left to wait for | After a write that was tried and not accepted, none of those still to go is sent by this run (`request_halted`). A later run asks again for what is left and can go, and says which were accepted and which failed |
+| `atomic` | As `best_effort` | It takes one write, of a tool whose `WritePolicy` says `transactional`, else `atomic_unsupported`. A partial one is left to a person |
+
+Nothing is rolled back in any mode, and `transactional` is the application's word.
+
+**Two open exceptions in `approve_all_first`.** A write that is open under another request id is still put to the person, and
+then refused `reconciliation_required`. And a write that was put to the person and then does not go, because it is refused or
+because what it waits for is not confirmed or fails, halts the rest of that run (`request_halted`), writes that do not depend on it
+included. What was halted is left for a later run.
+
+**One run at a time** holds a request. Another gets `request_busy`; a user who does not hold the request gets
+`request_conflict`. The hold is in memory and ends with the run, also where the end of the run can not be saved: the run then
+counts as interrupted, and the next save that works writes that down.
+
+**Asked again, a listed write whose earlier send is** as follows.
+
+| Earlier send | What happens |
+|---|---|
+| `verified` | Not sent, and not read back again: it is reported done from the record |
+| `acknowledged_unverified` | Not sent. Where its tool has a probe it is read back once: found, it is `verified` and what waits for it can go. Otherwise nothing changes: it counts as accepted, and a write that waits for it does not go (`dependency_open`) |
+| `failed` | Not sent under this id |
+| None, but a run saw it in place or was not to make it again (`in_place`, `not_repeated`) | Not sent under this id. Read back where there is room: found, `in_place` (`unconfirmed`); else `not_repeated` (`failed`). A write that waits for it does not go (`dependency_open`) |
+| `dispatched`, `unknown_write`, `partially_completed`, `reconciliation_required` | Read back once, never sent. Confirmed, it is `verified`. Otherwise no other write of the list goes (`request_unsettled`) until a person settles it (`reconcile`) |
+| Never sent | Sent once what it waits for is `verified`, and once approved where it needs approval. A yes does not carry over from one run to another |
+
+**A changed list** sends nothing and asks nobody, and the list on record stays as it was.
+
+| What differs | Word |
+|---|---|
+| Another tool, target or argument under a key, the same write under a new key, or a write the list does not have | `request_conflict` |
+| The same writes in another order, dependency or mode, or a write left out | `plan_changed` |
+| A step that is no write, which a write waits for, added, left out or changed: its id, kind, tools, literal call or the writes behind it, not its title or `max_calls` | `plan_changed` |
+| `resume` from the journal alone, where the tool or its contract now reads a stored write as another one | `plan_changed` |
+| The id was used before without a list | `request_conflict` |
+| A run without `RequestPolicy` tries to write under a declared id | `plan_changed` |
+
+Two spellings of one call (`a.txt` and `./a.txt`) are one write, not a change.
+
+**Read-backs.** `VerificationPolicy.max_probes` is the most probe calls one run makes. A number (1 to 32) is the limit as it
+is. Not set (`None`), it is 4, and in request mode it is worked out from the list (`read_back_budget`): one for each write
+whose tool has a probe and that is either unconfirmed, or not sent with nothing in its way (every write it waits for is
+`verified`, or one this run can confirm). One seen in place and never sent counts as unconfirmed. Never fewer than 4, never more than 32; a list has at most 20 writes. A read-back is
+also a tool call, so `max_tool_calls` bounds it too.
+
+- A listed write whose tool has a probe is sent only with room to read it back: a probe left, and two tool calls. Without
+  that the run stops (`budget`, detail `probes` or `tool_calls`), that write and those after it stay unsent, and a later run
+  sends them. No room can be kept that way against the time limit, a cancellation or the character budget: a write sent
+  just before one of these can be left unverified by that run, and a later run reads it.
+- At the start of a run the unsettled writes are read first, then the accepted ones, those that others wait for before the
+  rest, and last those seen in place and never sent. While a write is ready to be sent, the room to read it back is left.
+- Only a read that finds an accepted write changes anything. One that does not find it, or fails, settles nothing: a later
+  run reads it again, or a person settles it (`reconcile`). No read-back sends anything.
+
+**`resume`.** `PlannedAgent.resume(principal, request_id=...)` reads the list from the journal, calls no model and sends what may
+still go. An id with no list is `unknown_request`, or `not_declared` where the list could not be saved. It runs writes only,
+so a write that waits for a read or reasoning step of its own is not sent (`run_needed`; what waits for it is
+`dependency_open`, and the others go on, in every mode). A new `run` whose plan matches the list does that step and sends the
+write.
+
+**Limits of request mode.**
+
+- `reservation()` says where a declared request stands: `in_progress`, `blocked`, `done`, `resumable` or `ended_incomplete`,
+  and `not_declared` where the list could not be saved. It also says `resumable` for a write that only a new run can send.
+  `done` means none is left to send: one of them may still be unverified, and it can be said of a write this request never
+  sent and never read, refused because another request's send of it was open.
+- A write noted `in_hand` (above) is held also where its run never got to say what became of it: the process died, or a save
+  failed, even while the run was busy with an earlier write of the list. `reservation()` can still say `resumable` and the
+  approver can be asked; the write is then refused `not_repeated`.
+- What waits for a held write does not go under this id either. Where the other write is confirmed made, the way on is a new
+  request id holding only what is left.
+- A write seen in place and never sent by this request is not verified, so what waits for it does not go under this id.
+- `ended_incomplete` is also said where a later run may still confirm an unverified write and then go on.
+- With a `max_probes` set lower than the number of writes that stay unconfirmed, the same ones are read first in each run, and
+  another may not be read at all until the number is raised or the earlier ones are settled.
+- With a very small `max_probes` (or `max_tool_calls`), a write that is ready and is refused run after run (by the approver or
+  its precheck) keeps the room meant for it, so an unconfirmed write is not read until that one goes or the limit is raised.
+- A new run has to plan the same list again. Where its model does not, the run is refused and nothing is sent.
+- While a tool or contract is changed under an open request, `resume` says `plan_changed` and a new `run` says
+  `request_conflict`, until it is changed back. The other way on is a new id, once a person has looked at what was sent.
+
+### Validation status and open risks (29 December 2026)
+
+This is about request mode and the hold across request ids, as in commit `7cbbdf4` (on top of `13bea95`).
+
+- **The duplicate-send rules are tested. That is not an exactly-once guarantee.** The tests (`test_multi_write.py`,
+  `test_multi_write_fixes.py`, `test_lost_saves.py`: failing saves and process deaths) show what the journal does with what is
+  on its record. They can not show that an external service acts once.
+- **Live provider validation is pending.** Every model and service in these tests is a stand-in. Not checked: that a real
+  provider applies a delivery once, honours the idempotency key, or answers its read-back truthfully.
+- **Review finding 1, test gaps: tests added in `9e40165`.** Of 27 mutants of `journal.py` written by a reviewer, the
+  three test files above, as of `7cbbdf4`, caught 10, and 17 survived them. Six of the survivors change behaviour, and the
+  rest of the agent suite passed with each of them too: in `_keeps_the_id` the `seen_in_place` condition, the whole
+  `in_hand` clause and its `requested` condition; in `_asking_beside` the same-intent condition; in `_left_unsaid` the
+  same-payload condition and the condition that the other write was confirmed. `test_lost_saves.py` now has tests for them
+  (16 cases): with any one of the six removed, on a private copy, at least one of them fails. **Still open:** the tests are
+  by the same author as the code and have had no independent review; none were written for the other 11 survivors; and the
+  repository mutation tool has no rows for `journal.py`.
+- **Review finding 8, a test bug: fixed in `9e40165`.** In `test_a_plain_agent_holds_it_through_any_lost_save` the message
+  of an assert named `app`, which is not defined there, so a failure showed a `NameError` in place of the message. Checked
+  by making the test fail on a private copy: the message now shows its values.
+- **CI with these tests.** On `9e40165`, 25 of 25 checks passed, with 3757 tests in the agent suite. The counts in the
+  table below are those of `7cbbdf4`.
+- **Mutation rows.** 20 of the repository tool's 398 rows were run, around the changed code: 20 caught. 378 were not run.
+  **9 rows are stale** (M25, M31, M225, M254, M255, M257, M347, M389, M391): their patterns no longer match the source, they
+  are skipped, and they are **not** counted as passed. 38 temporary mutants, written by the author and not in the repository,
+  were all caught.
+- **Platform.** CI (Ubuntu, Python 3.10 to 3.13) ran on commit `7cbbdf4`: 25 of 25 checks passed, 0 failed. The mutation runs
+  and the probes were on one Windows machine.
+- **Power loss: not tested.** The journal flushes the new file, then renames it over the old one. On Windows the rename itself
+  is not flushed (from reading `file_journal.py`), so a power cut might bring back the previous file and lose the last save,
+  such as the record that a write was sent. A journal file that is missing opens as an empty one.
+- **Several processes.** Probed on one machine: a second process is refused `JournalBusy`, the lock is free once its holder is
+  killed, and a cut-off file is refused `JournalCorrupt` and left as it is. Not tested: two machines, network drives. The fault,
+  restart and thread sweeps of the review used an in-memory journal, not `FileJournal`.
+- **Test results.** CI on `7cbbdf4`, the same on each Python version. Offline evaluations and repository hygiene passed too.
+
+  | Suite | Passed | Skipped, and why |
+  |---|---|---|
+  | Agent | 3741 | none |
+  | Baseline | 1341 | 1: "covered by test_a_data_carrying_image_link_never_reaches_a_user" (not the environment) |
+  | Root | 2053 | 3, the environment: two "set RUN_LIVE=1 to run live Claude evals", and one Windows-only test ("POSIX lets you rename an open file; Windows refuses, which is the guard") |
+  | Chat adapter | 621 | none |
+  | Claude adapter | 346 | 4, the environment: "the anthropic SDK is not installed" |
+
+  The CI log prints counts, not reasons: the reasons are the ones the tests give. Locally on Windows: agent 3741 passed, none
+  skipped; baseline 1340 passed, 2 skipped, the one above and `test_outputguard_tools.py:217`, "creating symlinks needs
+  privileges on Windows" (the environment). The other suites were not run locally.
+- **Not covered.** The hold lives in `MemoryJournal`, which `FileJournal` builds on: another `ActionJournal` has to keep these
+  rules itself. The journal's size and speed as entries add up are not measured.
+- **A release while the other send was open: fixed on 31 December 2026.** A review of `0743b0f` found that releasing such an
+  id, and then having the other write confirmed made, sent the write a second time. `release` now refuses `other_write_open`.
+  `test_lost_saves.py` has tests for it (25 cases).
+- **Review.** Two reviews by AI agents of that commit. A later one, of `0743b0f`, asked for changes; the merge of `main` and
+  the fix above have had no review. No person has reviewed this change.
+
 ### What the user is told in `enforce`
 
 A summary line when there is more than one write, one line per write by its state, and the reads the reply pointed at. A run with
@@ -363,7 +573,7 @@ unchanged, a false claim included**. With a journal, `report` delivers as the ta
 
 | Level | In this step |
 |---|---|
-| Per run | What exists: `Limits` (model calls, tool calls, seconds, characters) and `VerificationPolicy.max_probes`; a read-back is a tool call |
+| Per run | What exists: `Limits` (model calls, tool calls, seconds, characters) and `VerificationPolicy.max_probes` (not set: 4, in request mode sized by the write list); a read-back is a tool call |
 | Child agent | What exists: `TreeBudget`, `RecursionPolicy.child_limits`; a child can not write |
 | Per tool (calls or writes per run) | **Deferred.** Only `secbase`'s `Tool.per_minute` rate applies |
 | Writes per run, global window, money, tokens of a plain run | **Deferred** (section 8) |
@@ -371,8 +581,8 @@ unchanged, a false claim included**. With a journal, `report` delivers as the ta
 **Not built:** `announce` (section 6), judge 3 (section 7), the deferred budgets, the maintenance hook (section 10).
 
 **Remaining gaps:** the file is rewritten whole and nothing is pruned; on Windows the rename itself can not be fsynced; one
-process per journal file; `max_probes` (4 by default) limits read-backs, so a fifth write in one run stays
-`acknowledged_unverified` unless it is raised; a read-back is only as good as the contract's `probe` (an effect that was already
+process per journal file; without a `RequestPolicy`, `max_probes` not set is 4 read-backs, so a fifth write in one run stays
+`acknowledged_unverified` unless it is set higher; a read-back is only as good as the contract's `probe` (an effect that was already
 there reads as verified); a run without a plan whose model never calls the write tool is `no_write` and `ok`, because nothing
 says a write was needed.
 
@@ -449,8 +659,9 @@ class ActionJournal(Protocol):
 ```
 
 * `intent_key = sha256(principal id, tool, canonical arguments)`. As built it holds more: section 0A, "Intent identity".
-* `Evidence` is a source (`runner`, `classifier`, `receipt`, `readback`, `approval`, `cancel`, `person`) and hashes. The journal
-  holds no argument, result or model text.
+* `Evidence` is a source (`runner`, `classifier`, `receipt`, `readback`, `approval`, `cancel`, `person`) and hashes. What the
+  journal keeps of arguments is in section 0A, "What the journal holds": an entry has only what `describe` puts in `target`, a
+  request's write list has all of them.
 * `request` raises: nothing is dispatched. `settle` raises: the entry stays open, which reads as `unknown_write`.
 * The application hands the journal in. `MemoryJournal` holds for one process; only a durable one survives a restart.
 
@@ -767,7 +978,7 @@ Unchanged: `CallState` and `CallRecord` (a test fixes their fields), `secbase`, 
 | AC11 | `journal.request` raising: the handler is not called. `settle` raising: the entry reads `unknown_write` | 1 |
 | AC12 | No policy and `report` `as_is`: every existing test passes unchanged | — |
 | AC13 | Cancel before dispatch: `cancelled`; during: the real state | — |
-| AC14 | Events, trace and journal hold no argument, result or model text | — |
+| AC14 | Events and trace hold no argument, result or model text. What the journal keeps of arguments: 0A | — |
 | AC15 | Purity tests pass: no file, network or database import in the kernel | — |
 | AC16 | Mutation check of transitions and composer leaves no survivor | — |
 

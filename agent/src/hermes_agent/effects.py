@@ -20,6 +20,8 @@ class WriteState:
 # A write that was sent and ends in one of these may have changed something: the same intent is not sent again.
 OPEN = frozenset({WriteState.DISPATCHED, WriteState.ACKNOWLEDGED_UNVERIFIED, WriteState.PARTIALLY_COMPLETED,
                   WriteState.UNKNOWN_WRITE, WriteState.RECONCILIATION_REQUIRED})
+# Of those, the ones that nothing says how they ended: no other write of the same request goes out beside one.
+BLOCKING = OPEN - {WriteState.ACKNOWLEDGED_UNVERIFIED}
 
 _S = WriteState
 TRANSITIONS = {
@@ -103,5 +105,5 @@ def standing(entries: tuple) -> tuple:
     return tuple(reversed(kept))
 
 
-__all__ = ["WriteState", "Completion", "OPEN", "TRANSITIONS", "ALREADY_DONE", "NOT_REPEATED", "IN_PLACE", "allowed",
+__all__ = ["WriteState", "Completion", "OPEN", "BLOCKING", "TRANSITIONS", "ALREADY_DONE", "NOT_REPEATED", "IN_PLACE", "allowed",
            "completion", "worst", "standing"]

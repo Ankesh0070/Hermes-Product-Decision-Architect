@@ -27,6 +27,7 @@ _TEXT = {
         "in_place": "Not sent by this run. A check just now shows it is in place: {what}.",
         "unrecorded": "An action was not carried out, because it could not be recorded.",
         "turned_away": "Not carried out: this request id can not be used by this caller.",
+        "busy": "Not carried out: another run is working on this request right now.",
         "held_open": "Needs checking: an earlier action under this request id is not settled.",
         "nothing": "Nothing was changed, saved or sent in this run.",
         "stopped": "I could not finish the answer.",
@@ -54,6 +55,7 @@ _TEXT = {
         "in_place": "Is run ne nahi bheja. Abhi ki jaanch mein yeh maujood hai: {what}.",
         "unrecorded": "Ek action nahi kiya gaya, kyunki use record nahi kiya ja saka.",
         "turned_away": "Nahi kiya gaya: yeh request id is caller ke liye istemal nahi ho sakta.",
+        "busy": "Nahi kiya gaya: is request par abhi ek aur run kaam kar raha hai.",
         "held_open": "Jaanch zaroori hai: is request id par pehle ka ek action abhi tay nahi hua hai.",
         "nothing": "Is run mein kuch badla, save ya bheja nahi gaya.",
         "stopped": "Main jawab poora nahi kar saka.",
@@ -81,6 +83,7 @@ _TEXT = {
         "in_place": "इस रन ने नहीं भेजा। अभी की जाँच में यह मौजूद है: {what}।",
         "unrecorded": "एक काम नहीं किया गया, क्योंकि उसे दर्ज नहीं किया जा सका।",
         "turned_away": "नहीं किया गया: यह request id इस caller के लिए इस्तेमाल नहीं हो सकती।",
+        "busy": "नहीं किया गया: इस request पर अभी एक और रन काम कर रहा है।",
         "held_open": "जाँच ज़रूरी है: इस request id पर पहले का एक काम अभी तय नहीं हुआ है।",
         "nothing": "इस रन में कुछ बदला, सहेजा या भेजा नहीं गया।",
         "stopped": "मैं जवाब पूरा नहीं कर सका।",
@@ -106,7 +109,15 @@ _WHY = {
            "no_evidence": "there is no way to check it", "restart": "the program restarted while it was running",
            "already_asked": "it was already asked for in this run", "not_approved": "it was not approved",
            "skipped": "an earlier step did not finish", "stopped": "the run ended first", "journal": "it could not be recorded",
-           "not_written": "nothing was written"},
+           "not_written": "nothing was written",
+           "request_busy": "another run is working on this request",
+           "request_unsettled": "an earlier write of this request is not settled",
+           "request_halted": "an earlier write of this request did not go through",
+           "request_id_required": "no request id was given", "plan_changed": "the list of writes is not the one on record",
+           "not_saved": "the application could not save the list of writes",
+           "not_declared": "the list of writes could not be recorded",
+           "dependency_open": "a write it waits for is not confirmed",
+           "run_needed": "it waits for a step that only a new run carries out"},
     "hinglish": {"denied": "approval nahi mili", "stale": "approval purani ho gayi thi", "no_approver": "approve karne wala koi nahi",
                  "precheck": "pehle ki jaanch fail hui", "precheck_inconclusive": "pehle ki jaanch nahi ho saki",
                  "cancelled": "run cancel kiya gaya", "tool_calls": "tool limit poori ho gayi", "seconds": "samay khatam ho gaya",
@@ -115,7 +126,15 @@ _WHY = {
                  "no_evidence": "jaanchne ka koi tareeka nahi", "restart": "chalte hue program restart hua",
                  "already_asked": "is run mein pehle hi maanga gaya tha", "not_approved": "approval nahi mili",
                  "skipped": "pehle wala step poora nahi hua", "stopped": "run pehle khatam ho gaya",
-                 "journal": "record nahi ho saka", "not_written": "kuch likha nahi gaya"},
+                 "journal": "record nahi ho saka", "not_written": "kuch likha nahi gaya",
+                 "request_busy": "is request par ek aur run chal raha hai",
+                 "request_unsettled": "is request ka pehle ka ek write abhi tay nahi hua",
+                 "request_halted": "is request ka pehle wala write poora nahi hua",
+                 "request_id_required": "request id nahi di gayi", "plan_changed": "writes ki list record wali list nahi hai",
+                 "not_saved": "application writes ki list save nahi kar saki",
+                 "not_declared": "writes ki list record nahi ho saki",
+                 "dependency_open": "jis write ka intezaar tha woh confirm nahi",
+                 "run_needed": "yeh aise step ke baad aata hai jo sirf naya run chalata hai"},
     "hi": {"denied": "मंज़ूरी नहीं मिली", "stale": "मंज़ूरी पुरानी हो गई थी", "no_approver": "मंज़ूरी देने वाला कोई नहीं",
            "precheck": "पहले की जाँच विफल रही", "precheck_inconclusive": "पहले की जाँच नहीं हो सकी",
            "cancelled": "रन रद्द किया गया", "tool_calls": "टूल सीमा पूरी हो गई", "seconds": "समय खत्म हो गया",
@@ -123,7 +142,15 @@ _WHY = {
            "unclassified": "टूल का जवाब समझ नहीं आया", "no_evidence": "जाँचने का कोई तरीका नहीं",
            "restart": "चलते हुए प्रोग्राम दोबारा शुरू हुआ", "already_asked": "इस रन में पहले ही माँगा गया था",
            "not_approved": "मंज़ूरी नहीं मिली", "skipped": "पहले वाला चरण पूरा नहीं हुआ", "stopped": "रन पहले खत्म हो गया",
-           "journal": "दर्ज नहीं हो सका", "not_written": "कुछ लिखा नहीं गया"},
+           "journal": "दर्ज नहीं हो सका", "not_written": "कुछ लिखा नहीं गया",
+           "request_busy": "इस request पर एक और रन चल रहा है",
+           "request_unsettled": "इस request का पहले का एक write अभी तय नहीं हुआ",
+           "request_halted": "इस request का पहले वाला write पूरा नहीं हुआ",
+           "request_id_required": "request id नहीं दी गई", "plan_changed": "writes की सूची दर्ज सूची नहीं है",
+           "not_saved": "application writes की सूची सहेज नहीं सकी",
+           "not_declared": "writes की सूची दर्ज नहीं हो सकी",
+           "dependency_open": "जिस write का इंतज़ार था वह पक्का नहीं",
+           "run_needed": "यह ऐसे चरण के बाद आता है जिसे सिर्फ़ नया run चलाता है"},
 }
 
 
@@ -155,7 +182,7 @@ def write_line(entry, language: str, plain: bool = False) -> str:
 
 
 def compose(entries: tuple, *, language: str = "en", reads: tuple = (), steps: tuple = (), unrecorded: bool = False,
-            stopped: bool = False, plain: bool = False, turned_away: bool = False) -> tuple:
+            stopped: bool = False, plain: bool = False, turned_away: bool = False, busy: bool = False) -> tuple:
     """(the answer, {action_id: its sentence}). `reads` is (tool, whole result) of each read to quote, `steps` (number, status)
     of each plan step that did not finish."""
     text = _TEXT[language]
@@ -181,6 +208,8 @@ def compose(entries: tuple, *, language: str = "en", reads: tuple = (), steps: t
         lines.append(text["more"].format(n=len(said) - MAX_WRITE_LINES))
     if turned_away:
         lines.append(text["turned_away"])
+    elif busy:
+        lines.append(text["busy"])
     elif unrecorded:
         lines.append(text["unrecorded"])
     elif not entries:

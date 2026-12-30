@@ -19,7 +19,7 @@ The records hold numbers, fixed words and registered tool names: no task, argume
 """
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
 from .composer import LANGUAGES
 from .contracts import ProbeOutcome, ToolContract, Verdict
@@ -27,7 +27,8 @@ from .execution import CallState
 from .identity import FIELD_NAME
 from .types import Stop
 
-MAX_PROBES = 32
+MAX_PROBES = 32                       # per run, whatever a configuration or a write list asks for
+DEFAULT_PROBES = 4                    # per run when none is set, where no write list says more
 MAX_CHECK_SECONDS = 60.0
 MAX_CLAIMS = 50
 MAX_PHRASE = 200                        # one of the server's sentences, or one added word
@@ -113,13 +114,45 @@ class Wording:
                 raise ValueError(f"{name} is a tuple of words")
 
 
+REQUEST_MODES = ("best_effort", "approve_all_first", "atomic")
+
+
+@dataclass(frozen=True)
+class RequestPolicy:
+    """A planned run treats a request's writes as one ordered list. Without one, each write is treated by itself.
+
+    Every write has to be a `fixed_call` of the plan, and the whole list is on record before anything is sent. `mode`:
+    "best_effort" asks for each write just before it is sent; "approve_all_first" asks once, for the whole list, and stops at
+    the first write that is not accepted; "atomic" takes one write, of a tool whose WritePolicy says `transactional`. Nothing
+    is ever rolled back.
+
+    The journal keeps the list, each write with its arguments, and `PlannedAgent.resume` carries it out from there. A write
+    that would have to be read back is sent only with room to do that (`VerificationPolicy.max_probes`).
+    `on_declared(request_id, writes)` is handed it too (approval.PlannedWrite) before anybody is asked, for an application
+    that wants its own copy. If it raises, nothing is asked or sent. `plan_approver(principal, PlanApprovalRequest)` is
+    required by "approve_all_first"; only True is a yes."""
+    mode: str = "best_effort"
+    on_declared: Optional[Callable] = None
+    plan_approver: Optional[Callable] = None
+
+    def __post_init__(self):
+        if self.mode not in REQUEST_MODES:
+            raise ValueError(f"mode is one of {', '.join(REQUEST_MODES)}")
+        if not all(given is None or callable(given) for given in (self.on_declared, self.plan_approver)):
+            raise ValueError("on_declared and plan_approver are functions or None")
+        if self.mode == "approve_all_first" and self.plan_approver is None:
+            raise ValueError('"approve_all_first" needs a plan_approver')
+
+
 @dataclass(frozen=True)
 class VerificationPolicy:
     """Giving an agent one of these turns the checks on. `report` changes no stop. `enforce` does not deliver an answer that
     fails a claim check; it has to be asked for by name, together with `require_claims`."""
     mode: str = "report"                                  # "report" | "enforce"
     contracts: Mapping = field(default_factory=dict, hash=False)      # tool name -> ToolContract
-    max_probes: int = 4                                   # probe calls in one run; they count as tool calls too
+    # probe calls in one run; they count as tool calls too. A number is the limit as it is. None: DEFAULT_PROBES, and under a
+    # RequestPolicy as many as the write list can need (read_back_budget)
+    max_probes: Optional[int] = None
     max_check_seconds: float = 5.0                        # one function of a contract
     require_claims: bool = False                          # the final reply is typed parts, and they are checked
     max_claims: int = 20                                  # parts in one reply
@@ -140,6 +173,7 @@ class VerificationPolicy:
     # the tenant of an application that declares it has only one: a caller who names none is of this one, and a caller who
     # names another is turned down. "" declares nothing
     single_tenant: str = ""
+    requests: Optional[RequestPolicy] = None              # None: each write by itself
 
     def __post_init__(self):
         if self.mode not in ("report", "enforce"):
@@ -159,7 +193,7 @@ class VerificationPolicy:
             raise ValueError("contracts maps a tool name to a ToolContract")
         object.__setattr__(self, "contracts", MappingProxyType(dict(self.contracts)))     # a copy nothing can add to
         probes, seconds = self.max_probes, self.max_check_seconds
-        if isinstance(probes, bool) or not isinstance(probes, int) or not 0 < probes <= MAX_PROBES:
+        if probes is not None and (isinstance(probes, bool) or not isinstance(probes, int) or not 0 < probes <= MAX_PROBES):
             raise ValueError(f"max_probes must be a whole number from 1 to {MAX_PROBES}")
         # one chain: NaN fails every comparison, so it fails here too
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 < seconds <= MAX_CHECK_SECONDS:
@@ -176,6 +210,13 @@ class VerificationPolicy:
                 for name in ("open_run", "close_run", "request", "dispatch", "settle", "claim", "open_actions", "entries",
                              "request_entries", "carried", "reserve", "answered", "held_by_another_tenant")):
             raise ValueError("journal is an ActionJournal or None")
+        if self.requests is not None:
+            if not isinstance(self.requests, RequestPolicy):
+                raise ValueError("requests is a RequestPolicy or None")
+            if getattr(self.journal, "durable", False) is not True or not all(
+                    callable(getattr(self.journal, name, None))
+                    for name in ("lease", "end_lease", "declare", "declared", "run_record", "reservation")):
+                raise ValueError("requests needs an ActionJournal that outlasts the process: hermes_store.FileJournal is one")
         key = self.tenant_key
         if not isinstance(key, str) or (key and (key == "id" or not FIELD_NAME.fullmatch(key))):
             raise ValueError("tenant_key is the name of a field, or \"\"")
@@ -244,6 +285,21 @@ class Verification:
     entries: tuple = ()                    # journal.ActionRecord of this run, when there is an action journal
     completion: str = ""                   # an effects.Completion, then; "" without a journal
     claim_signals: tuple = ()           # claim_words codes of the final reply: a signal, nothing more
+
+
+def read_back_budget(found: Sequence[str], after: Sequence[Sequence[int]], readable: Sequence[bool],
+                     stuck: Collection[int] = ()) -> int:
+    """How many read-backs a run of a declared write list may make when none is set: one for each write that can be read back
+    and is either unconfirmed, or still to be sent with nothing in its way, each write it waits for being verified or one
+    this run can confirm. Never fewer than DEFAULT_PROBES, never more than MAX_PROBES. In list order: `found` is
+    journal.child_status of each write, `after` the places it waits for (all earlier ones), `readable` whether its tool has a
+    probe, `stuck` the places this run will not send."""
+    possible: list = []
+    for place, state in enumerate(found):
+        to_send = state == "not_sent" and place not in stuck and all(
+            found[dep] == "verified" or possible[dep] for dep in after[place])
+        possible.append(bool(readable[place]) and (state in ("blocking", "unverified") or to_send))
+    return min(MAX_PROBES, max(DEFAULT_PROBES, sum(possible)))
 
 
 @dataclass

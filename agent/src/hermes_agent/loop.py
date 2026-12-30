@@ -51,12 +51,12 @@ from .effects import Completion, WriteState
 from .execution import CallRecord, CallState, ExecutionPolicy, classify
 from .identity import (TENANT_CONFLICT, caller_key, caller_of, id_of, known_caller, log_id, tenant_key_of,   # noqa: F401
                        tenant_of_request)                        # `caller_key` is read from here by callers of this module
-from .journal import (DuplicateIntent, JournalError, ReleaseRefused, RequestConflict, RequestSpent, TenantConflict, acting,
-                      bound_elsewhere, digest, intent_key, owner_hash)
+from .journal import (NOT_DECLARED, DuplicateIntent, JournalError, NotNow, ReleaseRefused, RequestConflict, RequestSpent,
+                      TenantConflict, acting, bound_elsewhere, digest, intent_key, owner_hash, seen_in_place)
 from .plan import intent_arguments, target_arguments, tool_roots
 from .types import Limits, Message, RunResult, Stop, ToolCall, TraceStep, Turn
-from .verify import (ActionsState, Advice, CallNote, ClaimsState, Escalation, Rejection, Verdict, VerificationPolicy, check_run,
-                     VerificationStatus, not_checked, with_claims)
+from .verify import (DEFAULT_PROBES, ActionsState, Advice, CallNote, ClaimsState, Escalation, Rejection, Verdict,
+                     VerificationPolicy, VerificationStatus, check_run, not_checked, with_claims)
 
 AGENT_STOPPED = "AGENT_STOPPED"            # a run ended for any reason other than a finished answer (kinds and counts only)
 RELEASE_REFUSED = "RELEASE_REFUSED"        # a release of a request id was not done; a caller who may not is AUTHZ_DENIED
@@ -123,7 +123,8 @@ class _State:
                  "freshness", "unresolved", "unresolved_all", "held", "probes", "given", "task", "review", "unfinished",
                  "principal", "rejections", "corrections", "run_id", "principal_key", "approvals", "journaled", "unrecorded",
                  "reason", "shown", "run_recorded", "signals", "missing", "request_key", "reused", "caller", "ahead",
-                 "denied")
+                 "denied", "write_plan", "child_keys", "payloads", "settled", "halted", "plan_yes", "plan_asked",
+                 "resumed", "from_record", "after", "probe_budget", "undeclared")
 
     def __init__(self, start: float):
         self.start, self.steps, self.calls, self.chars, self.denials = start, 0, 0, 0, 0
@@ -138,6 +139,7 @@ class _State:
         self.unresolved_all = False                 # such a write whose resources could not be told
         self.held: set = set()                      # tools of such a write that declare no resources
         self.probes = 0                             # probe calls made: they are among `calls`
+        self.probe_budget = 0                       # worked out from a declared write list when max_probes is not set
         self.given: set = set()                     # numbers of the calls whose results the model was sent
         self.task = ""                              # the task as the model was given it
         self.review: Optional[claims.Review] = None  # what was found in the answer, when claims are checked
@@ -161,6 +163,18 @@ class _State:
         self.request_key = ""                       # of the application's request id, "" without one
         self.denied = ""                            # why this caller may not use the request id: nothing under it is sent
         self.reused = ""                            # the entry answered from what this request had already done
+        # set only under a RequestPolicy, by the planned agent
+        self.write_plan = ""                        # the digest of the declared write list: every send carries it
+        self.after: tuple = ()                      # of each listed write, the places of the writes it waits for
+        self.child_keys: dict = {}                  # plan step number -> the key its write has in the request
+        self.payloads: dict = {}                    # plan step number -> what its write asks for (the journal's key of it)
+        self.settled: dict = {}                     # plan step number -> its status, where nothing is to be sent for it
+        self.halted = ""                            # why the whole request is not carried out
+        self.undeclared = False                     # the write list could not be saved: what is noted down says so
+        self.plan_yes: dict = {}                    # plan step number -> (tool, document) the whole list was approved with
+        self.plan_asked = False
+        self.resumed = None                         # the request's record, when this run is a `resume`
+        self.from_record = False                    # and the list it carries out was read from that record
 
 
 _REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
@@ -200,6 +214,7 @@ class Agent:
     _run_id = ""
     _parent_run = ""
     _run_kind = "run"
+    _declares_writes = False                  # can it list a request's writes before the first is sent? A RequestPolicy needs that
 
     def __init__(self, model: Callable[[str, tuple, tuple], Turn], runner: ToolRunner, *, system_prompt: str = BASE_PROMPT,
                  limits: Limits = Limits(), guard: Optional[outputguard.OutputGuard] = None, log: Optional[events.SecurityLog] = None,
@@ -226,6 +241,8 @@ class Agent:
         self._tenant_key = "" if verification is None else tenant_key_of(runner, verification.tenant_key)
         self._single_tenant = "" if verification is None else verification.single_tenant
         self._check_contracts()
+        if verification is not None and verification.requests is not None and not self._declares_writes:
+            raise ValueError("a RequestPolicy needs a plan that lists its writes: use PlannedAgent")
 
     def _check_contracts(self) -> None:
         """A contract that could never apply, or a probe that could change something, is refused here."""
@@ -588,6 +605,9 @@ class Agent:
         else:
             st.unresolved |= resources
 
+    def _probe_limit(self, st: _State) -> int:
+        return st.probe_budget or self.verification.max_probes or DEFAULT_PROBES
+
     def _probe(self, st: _State, principal: Any, contract: ToolContract, arguments: dict,
                cancel: Optional[Callable[[], bool]], cid: str, pid: Optional[str], step: int, of: Optional[int] = None,
                before: str = "") -> str:
@@ -597,7 +617,7 @@ class Agent:
         at = -1 if before else (len(st.records) - 1 if of is None else of)
         signature = before or st.signatures[at]
         probe, policy, unknown = contract.probe, self.verification, ProbeOutcome.STILL_UNKNOWN
-        if st.probes >= policy.max_probes or st.calls >= self.limits.max_tool_calls or self._over(st, cancel):
+        if st.probes >= self._probe_limit(st) or st.calls >= self.limits.max_tool_calls or self._over(st, cancel):
             return unknown
         tool = self.runner.registry.get(probe.tool)
         if not self._read_only(tool) or not self._runs_unasked(tool):        # asked again now, not only at construction
@@ -695,15 +715,13 @@ class Agent:
         try:
             operation = (write.operation if write else "") or name
             key, payload = self._intent(st, name, arguments, contract, operation)
-            signature = name + "\x00" + json.dumps(dict(arguments), sort_keys=True, separators=(",", ":"), allow_nan=False)
-            target = self._what(name, signature)
-            if len(target) > MAX_TARGET_CHARS or _SENTENCE.search(target):      # it must not read as a second sentence
-                target = name
+            target = self._target(name, arguments)
             write_down = self._journal.reserve if reserve else self._journal.request
             action = write_down(
                 intent_key=key, run_id=st.run_id, principal_id=st.principal_key[:64], tool_name=name,
                 operation=operation, target=target, call_n=st.calls + 1, request_key=st.request_key, payload_key=payload,
-                owner_key=owner_hash(st.principal_key))
+                owner_key=owner_hash(st.principal_key),
+                **({"error_class": NOT_DECLARED} if st.undeclared else {}))
         except TenantConflict:                                   # another tenant wrote under the id since this run began
             self._event(events.AUTHZ_DENIED, cid, pid, reason="request", why=TENANT_CONFLICT)
             st.denied = TENANT_CONFLICT
@@ -715,6 +733,14 @@ class Agent:
         st.journaled.add(step)
         return action
 
+    def _target(self, name: str, arguments: dict) -> str:
+        """What the write is called on record and in the answer."""
+        signature = name + "\x00" + json.dumps(dict(arguments), sort_keys=True, separators=(",", ":"), allow_nan=False)
+        target = self._what(name, signature)
+        if len(target) > MAX_TARGET_CHARS or _SENTENCE.search(target):      # it must not read as a second sentence
+            return name
+        return target
+
     def _intent(self, st: _State, name: str, arguments: dict, contract: Optional[ToolContract], operation: str) -> tuple:
         """(the key of what this caller asks for, the key of what is asked for whoever asks). Raises when the application
         declares what the call writes to and that can not be told: a key without it might not match an earlier write of the
@@ -724,13 +750,19 @@ class Agent:
         if canonical is None:                        # arguments that do not fit: journaled as asked, and refused further on
             return tuple(intent_key(who, name, {"?": dict(arguments)}, action=operation, roots=roots)
                          for who in (st.caller, ""))
-        target: frozenset = frozenset()
-        if contract is not None and contract.resources is not None:
-            target = resources_of(contract, target_arguments(tool, canonical), self.clock, self.verification.max_check_seconds)
-            if target is None:
-                raise ValueError("what the call writes to can not be told")
-        return tuple(intent_key(who, name, canonical, action=operation, target=tuple(target), roots=roots)
+        target = self._written(tool, contract, canonical)
+        return tuple(intent_key(who, name, canonical, action=operation, target=target, roots=roots)
                      for who in (st.caller, ""))
+
+    def _written(self, tool: Any, contract: Optional[ToolContract], canonical: Mapping) -> tuple:
+        """What the application's `resources` says a call writes to, sorted; () where it declares none. Raises when it can
+        not be told."""
+        if contract is None or contract.resources is None:
+            return ()
+        found = resources_of(contract, target_arguments(tool, canonical), self.clock, self.verification.max_check_seconds)
+        if found is None:
+            raise ValueError("what the call writes to can not be told")
+        return tuple(sorted(found))
 
     def _settle(self, action: Any, state: str, cid: str, pid: Optional[str], **what) -> str:
         """The state now on record. A change that can not be written leaves a sent write open: that reads as not known."""
@@ -749,13 +781,16 @@ class Agent:
         """"" once the write is on record as sent, else the word it is refused with."""
         try:
             self._journal.dispatch(action.action_id,
-                                   approval_state="approved" if st.approvals.get(step) == "granted" else "not_required")
+                                   approval_state="approved" if st.approvals.get(step) == "granted" else "not_required",
+                                   **self._listed(st, step))
         except DuplicateIntent:                                  # another run sent it meanwhile, and it is confirmed
             return effects.ALREADY_DONE
         except RequestConflict:
             return "request_conflict"
         except RequestSpent:
             return effects.NOT_REPEATED
+        except NotNow as err:                                    # another write of the request, or its list, stands in the way
+            return err.word
         except JournalError:                                     # the same intent is open: another run sent it meanwhile
             return "reconciliation_required"
         except Exception:                                        # noqa: BLE001
@@ -766,6 +801,13 @@ class Agent:
             return "reconciliation_required"
         return ""
 
+    @staticmethod
+    def _listed(st: _State, step: int) -> dict:
+        """What a write of a declared request is sent with: its key there, the list it was approved under, its call's number."""
+        if not st.write_plan:
+            return {}
+        return {"child_write_key": st.child_keys.get(step, ""), "plan_digest": st.write_plan, "call_n": st.calls}
+
     def _before_write(self, st: _State, principal: Any, contract: ToolContract, arguments: dict, sig: str, action: Any,
                       cancel: Optional[Callable[[], bool]], cid: str, pid: Optional[str], step: int) -> str:
         """What the journal already holds of the same intent, looked at before anything is sent. An open write is read back
@@ -775,19 +817,22 @@ class Agent:
             key, payload = action.intent_key, action.payload_key
             asked = self._journal.request_entries(st.request_key) if st.request_key else ()
             open_ = self._journal.open_actions(key)
-            mine = [e for e in self._journal.entries(st.run_id)
-                    if e.intent_key == key and e.action_id != action.action_id and e.dispatched_at is not None
-                    and e.current_state != WriteState.REFUSED]
+            own = [e for e in self._journal.entries(st.run_id) if e.intent_key == key and e.action_id != action.action_id]
+            mine = [e for e in own if e.dispatched_at is not None and e.current_state != WriteState.REFUSED]
         except Exception:                                        # noqa: BLE001 - what can not be read is not ruled out
             self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
             return "journal"
         if asked:                                                # what the same request did in earlier runs comes first
-            if bound_elsewhere(asked, payload, st.run_id):
+            # a declared write is one of its list, which the journal holds it to; the first run may have noted only some
+            if not st.write_plan and bound_elsewhere(asked, payload, st.run_id):
                 return "request_conflict"
             sent = [e for e in asked if e.payload_key == payload and e.run_id != st.run_id and e.dispatched_at is not None
                     and e.current_state != WriteState.REFUSED]
             if sent:
                 return self._same_request(st, principal, contract, arguments, sig, action, sent, cancel, cid, pid, step)
+        # this request, or this run, has seen it in place and not sent it: it never does. It is read back and said as it is
+        if not mine and any(map(seen_in_place, (*own, *(e for e in asked if e.payload_key == payload)))):
+            return self._repeat(st, principal, contract, arguments, sig, False, cancel, cid, pid, step)
         if not open_:                                            # inside one run an intent is sent once
             if any(e.current_state == WriteState.VERIFIED for e in mine):   # what was true then may not be now
                 return self._repeat(st, principal, contract, arguments, sig, True, cancel, cid, pid, step)
@@ -1326,6 +1371,7 @@ class Agent:
             self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_journal")
             entries = None
         unwritten = st.unrecorded or st.missing or bool(st.denied)    # a write that was needed has no entry: never a success
+        unwritten = unwritten or st.halted == "request_busy"          # what another run is doing is not this run's success
         carried: tuple = ()                                      # left open or unsent by earlier runs of this request
         if st.request_key and st.run_recorded and entries is not None:
             try:
@@ -1404,7 +1450,7 @@ class Agent:
             try:
                 text, claimed = composer.compose(entries, language=language, reads=() if plain else reads, steps=st.unfinished,
                                                  unrecorded=st.unrecorded, turned_away=bool(st.denied),
-                                                 stopped=stop != Stop.DONE, plain=plain)
+                                                 stopped=stop != Stop.DONE, plain=plain, busy=st.halted == "request_busy")
                 said, _cleaned = self.guard.inspect(text)
             except outputguard.OutputWithheld as err:
                 self._event(events.OUTPUT_WITHHELD, cid, pid, kinds=list(err.kinds), fields=list(err.fields))
