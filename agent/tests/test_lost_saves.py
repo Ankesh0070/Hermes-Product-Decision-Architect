@@ -5,7 +5,8 @@ import os
 
 import pytest
 from test_multi_write import ABC, SENT, App, Keyed, Killed, PlanYes, S, refused_with, w
-from test_write_truth import DONE, Store, put, use
+from test_tenant_identity import NORTH, TASK
+from test_write_truth import DONE, Store, plan, put, use
 from test_write_truth import App as Plain
 
 from hermes_agent.effects import OPEN
@@ -646,3 +647,123 @@ def test_a_dead_run_that_had_the_write_in_hand_sends_it_once_the_other_send_is_f
     assert sends_of(app) == 2 and app.store.data == {"a": "text a"}, refused_with(again)
     app.run(w("a"), rid="req-2")
     assert sends_of(app) == 2                           # and only once
+
+
+# ------------------------------------------------------------------------------------------------ released too early
+# `req-2` has "a" in hand, being asked, when `req-0` sends it, and then sends nothing. Its id must not be given back while
+# nothing says what came of that send: a released id asks anew, and would send the write again should it turn out made.
+def turned_down_while_the_other_send_is_open(tmp_path, mode, requests, end, *steps, outcome="ack_lost"):
+    app = App(tmp_path, mode=mode, store=Keyed(a=outcome, blind={"a"}))
+    sent = []
+
+    def asked(_principal, _request):
+        app.approver, app.plan_approver = ScriptedApprover(True), PlanYes(True)
+        app.run(w("a"), rid="req-0", requests=requests)
+        sent.append(sends_of(app))
+        return end == "cancelled"                   # a yes that comes too late: the run is cancelled
+
+    app.approver = app.plan_approver = asked
+    document = json.loads(plan(*steps))
+    document["goal"] = "carry out the task"         # what App.run asks, which has no way to cancel
+    app.agent(json.dumps(document), DONE, requests=requests).run(NORTH, TASK, request_id="req-2",
+                                                               cancel=lambda: end == "cancelled" and bool(sent))
+    assert sent == [1]
+    app.approver, app.plan_approver = ScriptedApprover(True), PlanYes(True)
+    app.restart()                                   # what is known of it has to be in the file
+    return app
+
+
+def refused_to_release(app, held):
+    with pytest.raises(ReleaseRefused) as refused:
+        release(app, held, "approval_denied")
+    return refused.value.why
+
+
+@pytest.mark.parametrize("outcome", ["ack_lost", "ok"])         # nothing said what came of it; acknowledged and not read
+@pytest.mark.parametrize("end", ["denied", "cancelled"])
+@pytest.mark.parametrize("mode, requests", ASKERS)
+def test_an_id_is_not_released_while_the_write_it_had_in_hand_is_still_open(tmp_path, mode, requests, end, outcome):
+    app = turned_down_while_the_other_send_is_open(tmp_path, mode, requests, end, w("a"), outcome=outcome)
+    held = held_by(app)
+    if held.releasable:                                 # what an application does with a request id it may have back
+        release(app, held, "approval_denied")
+    settle_what_is_open(app)                            # it was made
+    app.run(w("a"), rid="req-2", requests=requests)
+    assert sends_of(app) == 1, "sent a second time under the id that had it in hand"
+    assert held.why == "other_write_open" and notes_on(held.entries[0]) == {"in_hand"}
+    assert app.journal.releases(app.key(rid="req-2")) == ()
+    assert held_by(app).why == "effect_may_exist"       # for good, now that it is known
+
+
+@pytest.mark.parametrize("mode, requests", ASKERS)
+def test_an_id_kept_for_an_open_write_is_free_once_that_one_is_found_not_made(tmp_path, mode, requests):
+    app = turned_down_while_the_other_send_is_open(tmp_path, mode, requests, "denied", w("a"), outcome="lost_before")
+    assert refused_to_release(app, held_by(app)) == "other_write_open"
+    app.journal.reconcile(app.sent_rows()[0].action_id, S.FAILED, by="ops")
+    app.store.blind.clear()
+    app.store.by_key.clear()
+    held = held_by(app)
+    assert held.releasable, held.why
+    release(app, held, "approval_denied")
+    app.run(w("a"), rid="req-2", requests=requests)
+    assert sends_of(app) == 2 and app.store.data == {"a": "text a"}
+
+
+def test_an_id_is_not_released_for_a_write_on_its_list_that_another_request_is_still_sending(tmp_path):
+    """The whole list is turned down. The send met the second write on it, not the one that was first."""
+    app = turned_down_while_the_other_send_is_open(tmp_path, "approve_all_first", True, "denied", w("c"), w("a"))
+    held = held_by(app)
+    if held.releasable:
+        release(app, held, "approval_denied")
+    settle_what_is_open(app)
+    app.run(w("c"), w("a"), rid="req-2")
+    assert sends_of(app) == 1, "sent a second time under the id that had it in hand"
+    assert held.why == "other_write_open"
+
+
+def test_a_second_run_turned_away_beside_the_open_write_does_not_free_the_id(tmp_path):
+    """While the first run of `req-2` is asked, `req-0` sends "a" and a second run of `req-2` asks for it too. Without a
+    RequestPolicy the second run is not held off by a lease, and leaves an entry of its own."""
+    app = App(tmp_path, store=Keyed(a="ack_lost", blind={"a"}))
+
+    def asked(_principal, _request):
+        app.approver = ScriptedApprover(True)
+        app.run(w("a"), rid="req-0", requests=False)
+        app.run(w("a"), rid="req-2", requests=False)
+        return False
+
+    app.approver = asked
+    app.run(w("a"), rid="req-2", requests=False)
+    app.approver = ScriptedApprover(True)
+    app.restart()
+    held = held_by(app)
+    assert len(held.entries) == 2 and sends_of(app) == 1
+    assert refused_to_release(app, held) == "other_write_open"
+
+
+def test_a_release_made_before_this_rule_still_opens(tmp_path, monkeypatch):
+    """The rule is for `release` alone. In the loader it would turn an older file away."""
+    app = turned_down_while_the_other_send_is_open(tmp_path, "best_effort", True, "denied", w("a"))
+    with monkeypatch.context() as earlier:                      # as a build without the rule wrote it
+        earlier.setattr("hermes_agent.journal.OPEN", frozenset())
+        release(app, held_by(app), "approval_denied")
+    app.restart()
+    assert len(app.journal.releases(app.key(rid="req-2"))) == 1 and held_by(app).entries == ()
+
+
+@pytest.mark.parametrize("left", [None, S.ACKNOWLEDGED_UNVERIFIED, S.UNKNOWN_WRITE, S.PARTIALLY_COMPLETED,
+                                  S.RECONCILIATION_REQUIRED, S.FAILED, S.REFUSED])
+def test_only_a_send_that_is_still_open_keeps_the_id_of_what_had_it_in_hand(tmp_path, left):
+    """`left` is what became of the send of `one`, None while its tool call is still running."""
+    journal, wish = two_requests(tmp_path)
+    waiting = journal.request(run_id="r2", request_key="two.t", **wish)
+    first = journal.request(run_id="r1", request_key="one.t", **wish)
+    journal.dispatch(first.action_id)
+    if left is not None:
+        journal.settle(first.action_id, left)
+    journal.answered(waiting.action_id, "denied")
+    journal.settle(waiting.action_id, S.REFUSED, error_class="denied")
+    journal.close_run("r2", stop="final_answer")
+    held = journal.reservation("two.t")
+    assert held.why == ("" if left in (S.FAILED, S.REFUSED) else "other_write_open")
+    journal.close()

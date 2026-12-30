@@ -964,6 +964,11 @@ class MemoryJournal:
             return entries, "nothing_held"
         if any(self._unproven(r) for r in entries):
             return entries, "reconciliation_required_first"
+        # in hand when another request sent it, and nothing says yet what became of that send: a released id asks anew, and
+        # would send it again should it turn out made. Not asked of a release on record, which stays readable.
+        sent = (self._rows.get(value) for r in entries for source, value in r.evidence if source == IN_HAND)
+        if any(other is not None and other.current_state in OPEN for other in sent):
+            return entries, "other_write_open"
         return entries, ""
 
     def reservation(self, request_key: str) -> Reservation:

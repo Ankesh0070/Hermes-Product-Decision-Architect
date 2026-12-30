@@ -194,6 +194,7 @@ nothing, and is refused while any run of the request is open, an orchestrated on
 | `effect_may_exist` | never sent, and it may be there all the same: `reconciliation_required`, `in_place`, `already_done`, `not_repeated`, `unknown_outcome`; or noted against another request's open write (below the table) | a new request id |
 | `run_still_running` | a run of the request is open | stop it and let it end |
 | `reconciliation_required_first` | a run was cut off by a crash, or left a write `requested` | an operator looks, then `confirm_not_sent` (not for a noted write, below the table) |
+| `other_write_open` | a write under the id was in hand when another request sent it, and nothing says yet what came of that send (below the table) | have the other send settled, by a read-back or `reconcile`, then look again. A new request id is no way round it: first asked for after the other is confirmed made, it sends the write again |
 | `nothing_held` | nothing holds the id | none needed |
 | `unknown_generation` | the number is ahead of the releases on record | look again |
 | `bad_request` | no usable id, reason or number | correct the call |
@@ -203,6 +204,11 @@ nothing, and is refused while any run of the request is open, an orchestrated on
 noted `in_hand` and still `requested` (a run had it when the other was sent and never said what came of it), it keeps the id:
 release and `confirm_not_sent` are refused `effect_may_exist`, **also after the other write is confirmed not made**. The work
 is not stuck: in the cases probed (request mode), a `resume` or a retry under the same id then sent the write once, after approval.
+
+Noted `in_hand` and given up (turned down, cancelled, or refused for a reason of its own), **the id is not released while the
+other send is open**: `other_write_open`. A released id asks anew, and would send the write again should the other turn out
+made. Once that is known: confirmed made, `effect_may_exist`; confirmed not made, or read back by the run that sent it, the id
+can be released. `release` alone asks this: a release already on record is read back as it was written.
 
 One write under the id that is refused refuses the whole release. `release_permission` lets a caller release a request they
 were the first to write under. `operator_permission` lets an operator record a finding, and release a request of anyone in the
@@ -265,9 +271,10 @@ The path of a planned write:
 - **Across two request ids a second send is held back only where one met the other's open write and that meeting was saved.**
   This is not an exactly-once promise. The one that met it
   never sends the write once the open one is confirmed made, however its own run ended: refused `reconciliation_required`,
-  turned down, halted, cancelled, a save that failed, or a dead process. Met it means asked for while it was open (noted on
-  the entry, `beside`, by the save that first records it), or refused because it was open. An entry a running run already had
-  when the other was sent is noted `in_hand`, by the save that records the send. That one is held, except where the run that
+  turned down, halted, cancelled, a save that failed, or a dead process. Nor is its id released to send it (above). Met it
+  means asked for while it was open (noted on the entry, `beside`, by the save that first records it), or refused because it
+  was open. An entry a running run already had when the other was sent is noted `in_hand`, by the save that records the send.
+  That one is held, except where the run that
   sent got an answer and read it back itself; even then it is held where nothing says why the entry was not sent.
   The mark is written in the same save as the confirmation, so no later save has to succeed. A request noted `beside` is not
   released, also where the other write is confirmed not made. Confirmed not made, the write may be sent. Not held, each being
@@ -276,6 +283,8 @@ The path of a planned write:
 - **Where the meeting is not on record, the write can be sent twice.**
   - No ask made while the other write was open could be saved, also where an older entry of the request is on record from
     before the other was sent. Nothing says it was asked for then, so its later retry sends again.
+  - The id was released before `other_write_open` existed, while the other send was open. That release stays on record, and a
+    later run under the id asks anew.
   - The journal was written by the earlier build (`13bea95`), which made no `beside` or `in_hand` notes: a write turned down
     beside an open one is sent again (one refused `reconciliation_required` is still held). Going back to that build loses
     the hold in the same way.
@@ -535,7 +544,11 @@ This is about request mode and the hold across request ids, as in commit `7cbbdf
   privileges on Windows" (the environment). The other suites were not run locally.
 - **Not covered.** The hold lives in `MemoryJournal`, which `FileJournal` builds on: another `ActionJournal` has to keep these
   rules itself. The journal's size and speed as entries add up are not measured.
-- **Review.** Two reviews by AI agents. No person has reviewed this change.
+- **A release while the other send was open: fixed on 31 December 2026.** A review of `0743b0f` found that releasing such an
+  id, and then having the other write confirmed made, sent the write a second time. `release` now refuses `other_write_open`.
+  `test_lost_saves.py` has tests for it (25 cases).
+- **Review.** Two reviews by AI agents of that commit. A later one, of `0743b0f`, asked for changes; the merge of `main` and
+  the fix above have had no review. No person has reviewed this change.
 
 ### What the user is told in `enforce`
 
