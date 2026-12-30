@@ -222,8 +222,10 @@ nothing.
 **What a release does.** In one write it adds a `ReleaseRecord`: `reservation_released`, the request id and key, the
 generation, the old intent hashes, each entry's action id, state and approval state, the reason, who and when. No entry and no
 run is changed. The named entries no longer hold the id: the conflict check and later runs' completion pass over them. Records
-are only added; no call changes or removes one. The reason is one of `user_cancelled`, `approval_denied`, `approval_expired`,
-`not_sent_confirmed`; it is the caller's account, and the states in the record are the journal's.
+are only added; no call changes or removes one. A named entry keeps its state and approval state afterwards: `settle` refuses
+it. Its sentence to the person can still be rewritten (`claim`). One that a turned-away second run left stays
+`reconciliation_required`, so read it together with `releases()`. The reason is one of `user_cancelled`, `approval_denied`,
+`approval_expired`, `not_sent_confirmed`; it is the caller's account, and the states in the record are the journal's.
 
 **Asked twice, and races.** `generation` is how often the id had been released when the caller looked. Asked again with the
 same number, the first record is given back and whatever was reserved since is left alone. Reserving, dispatching and releasing
