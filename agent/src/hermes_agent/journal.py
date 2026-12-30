@@ -659,10 +659,11 @@ class MemoryJournal:
                                    reason, by[:64], self._now())
             # nothing is written that the next open would refuse to read
             _load_release(dataclasses.asdict(record), self._rows, self._releases, self._released)
-            releases = self._releases + (record,)
+            releases, released = self._releases + (record,), self._released | {r.action_id for r in entries}
             self._commit(self._rows, self._runs, releases)          # one write: all of it counts, or none
-            self._releases = releases
-            self._released |= {r.action_id for r in entries}
+            # One call into C, so an interrupt can not leave the record here and its entries still held: released again from
+            # there, it would be written twice, and the next open would refuse the file.
+            vars(self).update(_releases=releases, _released=released)
             return record
 
     def confirm_not_sent(self, action_id: str, *, request_key: str, by: str) -> ActionRecord:

@@ -758,6 +758,61 @@ def test_a_death_at_any_save_of_a_double_click_and_its_release_leaves_a_journal_
     assert 5 < save < 49
 
 
+def interrupted_at(stop, code, action):
+    """Run `action` with a KeyboardInterrupt raised before the `stop`th instruction `code` runs. False when it runs fewer. A
+    signal is looked at only between some instructions, and which ones differs from version to version: this tries them all."""
+    reached = 0
+
+    def inside(frame, event, arg):
+        nonlocal reached
+        if event == "opcode":
+            reached += 1
+            if reached == stop:
+                raise KeyboardInterrupt
+        return inside
+
+    def outside(frame, event, arg):
+        if frame.f_code is not code:
+            return None
+        frame.f_trace = inside                  # 3.13 and later need the tracer on the frame before the next line takes
+        frame.f_trace_opcodes = True
+        return inside
+
+    before = sys.gettrace()
+    sys._getframe().f_trace_opcodes = True      # 3.12 reports instructions only if a frame has asked as the tracer is set
+    sys.settrace(outside)
+    try:
+        action()
+    except KeyboardInterrupt:
+        return True
+    finally:
+        sys.settrace(before)
+    return False
+
+
+def test_an_interrupt_anywhere_in_release_leaves_a_journal_that_opens(tmp_path):
+    """The process catches the Ctrl+C, goes on with the same journal and releases again. A release that had reached the list of
+    releases and not the entries it names was written twice then, and the file could not be opened."""
+    first = tmp_path / "first.json"
+    with FileJournal(first) as journal:
+        turned_down(Store(), journal)
+        key = key_of(journal)
+    ask = dict(request_id="req-1", reason="approval_denied", by="writer")
+    for stop in itertools.count(1):
+        file = tmp_path / f"journal-{stop}.json"
+        file.write_bytes(first.read_bytes())
+        with FileJournal(file) as journal:
+            if not interrupted_at(stop, MemoryJournal.release.__code__, lambda: journal.release(key, generation=0, **ask)):
+                break
+            found = journal.reservation(key)
+            assert bool(found.entries) != bool(journal.releases(key)), stop             # in memory whole, or not at all
+            if found.releasable:
+                journal.release(key, generation=found.generation, **ask)
+        with FileJournal(file) as journal:
+            assert len(journal.releases(key)) == 1 and journal.request_entries(key) == (), stop
+    assert stop > 50                                                    # the instructions were in fact stepped through
+
+
 def test_a_release_that_would_not_read_back_is_never_written(tmp_path, monkeypatch):
     """What may be released and what the file is read by are two rules. Should they ever part, the release fails and the file
     stays as it was."""

@@ -644,7 +644,8 @@ def test_a_ctrl_c_while_waiting_for_the_lock_does_not_leave_it_held(tmp_path, se
 
 def test_a_ctrl_c_as_an_operation_fails_leaves_nothing_held_or_noted(tmp_path):
     """CPython 3.10 handles a waiting signal before the first instruction of a `finally` that an error has reached, which would
-    skip what the block is there to do. Later versions do not, so there this passes however the cleanup is written."""
+    skip what the block is there to do. Later versions pass this without the two `try`s in `_turn`'s cleanups, so of the
+    versions CI runs only 3.10 keeps those in place."""
     def fails(journal):
         max(filter(None, map(_thread.interrupt_main, (signal.SIGINT,))))     # one C call: the signal waits as this raises
 
