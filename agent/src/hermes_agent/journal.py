@@ -339,11 +339,11 @@ class MemoryJournal:
         self._on_write, self._now = on_write, now
         self._lock = threading.RLock()
         # the order of things in this process: when each run started (a task counts from its parent) and each entry was asked
-        # for, and when each intent was last confirmed
+        # for, and when each confirmation was begun: read it with `_confirmed_since`
         self._order = itertools.count(1)
         self._started: dict = {}
         self._asked: dict = {}
-        self._confirmed: dict = {}
+        self._confirming: dict = {}                   # intent_key -> {action_id: mark}
         for raw in records:
             record = _load(raw)
             if record.current_state == WriteState.DISPATCHED:        # the process ended while the call was running
@@ -491,8 +491,7 @@ class MemoryJournal:
             if before:
                 raise RequestSpent("this request already sent this intent")
             since = self._started.get(record.run_id, self._asked.get(action_id, 0))       # neither: an entry read from disk
-            if any(mark > since and (not key or not other or other == key)
-                   for other, mark in self._confirmed.get(record.intent_key, {}).items()):
+            if any(not key or not other or other == key for other in self._confirmed_since(record.intent_key, since)):
                 raise DuplicateIntent("the same intent was confirmed while this run was going on")
             if asked:
                 holder = record.owner_key == asked[0].owner_key
@@ -508,6 +507,12 @@ class MemoryJournal:
                 raise JournalError("nobody was asked about this write")
             return self._put(dataclasses.replace(record, current_state=WriteState.DISPATCHED, dispatched_at=self._now(),
                                                  approval_state=approval_state, reconciliation_required=True))
+
+    def _confirmed_since(self, intent_key: str, since: int) -> tuple:
+        """The request keys of the entries of this intent confirmed after `since`. A mark is noted before `verified` is saved,
+        so it counts only once the entry says `verified`: a save that did not happen confirmed nothing."""
+        return tuple(self._rows[action_id].request_key for action_id, mark in self._confirming.get(intent_key, {}).items()
+                     if mark > since and self._rows[action_id].current_state == WriteState.VERIFIED)
 
     def settle(self, action_id: str, state: str, *, error_class: str = "", receipt: str = "", readback: str = "",
                evidence: tuple = (), approval_state: str = "", call_n: int = 0) -> ActionRecord:
@@ -535,14 +540,14 @@ class MemoryJournal:
             if state == WriteState.DISPATCHED or not allowed(record.current_state, state):
                 raise JournalError(f"{record.current_state} does not become {state}")
             proof = tuple(record.evidence) + tuple(evidence)
-            changed = self._put(dataclasses.replace(
+            # before the save: noted after it, a Ctrl+C in between left the entry verified and a run already going sent again
+            if state == WriteState.VERIFIED:
+                self._confirming.setdefault(record.intent_key, {})[action_id] = next(self._order)
+            return self._put(dataclasses.replace(
                 record, current_state=state, completed_at=self._now(), evidence=proof,
                 error_class=error_class or record.error_class, receipt=receipt or record.receipt,
                 readback=readback or record.readback, approval_state=approval_state or record.approval_state,
                 reconciliation_required=state in OPEN and record.dispatched_at is not None))
-            if state == WriteState.VERIFIED:
-                self._confirmed.setdefault(record.intent_key, {})[record.request_key] = next(self._order)
-            return changed
 
     def claim(self, action_id: str, sentence: str) -> None:
         with self._lock:
