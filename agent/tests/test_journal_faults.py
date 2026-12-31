@@ -12,6 +12,7 @@ journal stored differently needs the helpers looked at, not only the marks.
 """
 import contextlib
 import dataclasses
+import faulthandler
 import inspect
 import itertools
 import json
@@ -47,6 +48,20 @@ def need(condition, what):
 
 def known_fault(reason):
     return pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason)
+
+
+@pytest.fixture(autouse=True)
+def a_hang_ends_the_run(capfd):
+    """A journal that never lets go of its lock stops a test for good, and a run that never ends is not a red one. After three
+    minutes in one test the process says where each thread is, and ends."""
+    with capfd.disabled():
+        terminal = os.dup(2)                        # past pytest's capture, where what is written would be lost
+    faulthandler.dump_traceback_later(180, exit=True, file=terminal)
+    try:
+        yield
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+        os.close(terminal)
 
 
 # ------------------------------------------------------------------------------------------------ how a fault gets in
@@ -143,6 +158,19 @@ def on_disk(path):
 def in_memory(journal):
     releases = [dataclasses.asdict(r) for r in journal.releases()]
     return json.loads(json.dumps([journal.snapshot(), journal.run_snapshot(), releases]))
+
+
+def state_on_file(path, action):
+    return {row["action_id"]: row["current_state"] for row in on_disk(path)[0]}.get(action)
+
+
+def can_be_had(path):
+    """Is the file free for another journal?"""
+    try:
+        FileJournal(path).close()
+    except JournalBusy:
+        return False
+    return True
 
 
 # ------------------------------------------------------------------------------------------------ every operation that saves
@@ -308,6 +336,48 @@ def test_an_error_after_the_new_file_is_in_place_leaves_object_and_file_agreeing
         assert in_memory(journal) == on_disk(path)
 
 
+class FolderThatWillNotSync:
+    """`os` as `file_journal` is to see it for one save: on any system the folder is synced after the swap, and that fails.
+    The rest is the real `os`."""
+
+    name = "posix"                                  # on Windows, which can not sync a folder, the journal does not try
+
+    def __init__(self, folder):
+        self.folder, self.handle, self.failed = folder, object(), False
+
+    def __getattr__(self, attribute):
+        return getattr(os, attribute)
+
+    def open(self, path, *args, **kwargs):
+        return self.handle if path == self.folder else os.open(path, *args, **kwargs)
+
+    def fsync(self, number):
+        if number is self.handle:
+            self.failed = True
+            raise OSError("the folder can not be synced")
+        os.fsync(number)
+
+    def close(self, number):
+        if number is not self.handle:
+            os.close(number)
+
+
+@known_fault("the folder is synced after the swap, and the object is updated after that")
+@pytest.mark.parametrize("operation", (request, close_run, release), ids=lambda op: op.__name__)     # one per way of updating
+def test_a_folder_that_will_not_sync_leaves_object_and_file_agreeing(tmp_path, monkeypatch, operation):
+    """The error comes from the journal's own save, not from `_replace`: handling only what comes out of that is not enough."""
+    path = tmp_path / "journal.json"
+    with FileJournal(path) as journal:
+        act = operation(journal)
+        seen = FolderThatWillNotSync(os.path.dirname(journal.path))
+        with monkeypatch.context() as patched:
+            patched.setattr(file_journal, "os", seen)
+            with contextlib.suppress(OSError, JournalError):
+                act()
+        need(seen.failed, "the folder was not synced")
+        assert in_memory(journal) == on_disk(path)
+
+
 @known_fault("a Ctrl+C after the file is swapped in leaves the object behind the file")
 @every_operation
 def test_a_ctrl_c_anywhere_leaves_object_and_file_agreeing(tmp_path, operation, no_fsync):
@@ -325,13 +395,17 @@ def test_a_ctrl_c_anywhere_leaves_object_and_file_agreeing(tmp_path, operation, 
 
 @every_operation
 def test_a_ctrl_c_anywhere_leaves_a_journal_that_goes_on_and_opens(tmp_path, operation, no_fsync):
-    """Holds today: no lock stays held, the next change is taken, and the file can be opened."""
+    """Holds today: no lock stays held, the next change is taken, a file that was there is still there, and it can be
+    opened."""
     swapped = []
     for stop in itertools.count(1):
         path = tmp_path / f"{stop}.json"
         with FileJournal(path) as journal:
-            if not interrupted_at(stop, operation(journal), swapped):
+            act = operation(journal)
+            was_there = path.exists()
+            if not interrupted_at(stop, act, swapped):
                 break
+            assert path.exists() or not was_there, f"an interrupt at place {stop} left no file: it reads as an empty journal"
             if path.exists():               # as the interrupt left it, on a copy: the next save would put a torn file right
                 FileJournal(shutil.copyfile(path, tmp_path / f"{stop}.left.json")).close()
             failed = []
@@ -447,11 +521,14 @@ def test_a_change_made_from_inside_a_save_is_not_undone_by_that_save(tmp_path):
                 taken.append(True)
 
         fired = at_next_save(journal, before=nested)
+        returned = []
         with contextlib.suppress(JournalError):
             journal.dispatch(one)
+            returned.append(True)
         need(fired, "nothing was saved")
         assert in_memory(journal) == on_disk(path)
         assert not taken or journal.get(other).current_state == S.FAILED        # both can agree on having lost it
+        assert not returned or state_on_file(path, one) == S.DISPATCHED         # or the outer one, and its tool is called
 
 
 @known_fault("a write sent from inside another save is not in the file that save puts in place")
@@ -472,15 +549,22 @@ def test_a_write_sent_from_inside_a_save_is_on_record_once_dispatch_returns(tmp_
         fired = at_next_save(journal, before=nested)
         with contextlib.suppress(JournalError):
             journal.dispatch(one)
+            went.append(one)                        # as is this one, which has to be on record too
         need(fired, "nothing was saved")
-        on_file = {row["action_id"]: row["current_state"] for row in on_disk(path)[0]}
-        assert all(on_file.get(action) == S.DISPATCHED for action in went)
+        assert all(state_on_file(path, action) == S.DISPATCHED for action in went)
 
 
 # ------------------------------------------------------------------------------------------------ close()
+# What close() owes a send that is under way is not settled. `test_no_tool_call_is_made_once_close_has_returned` states one
+# answer. Two tests in test_file_journal.py hold another today, that close() does not wait for the call, which is made:
+#     test_a_close_during_the_save_of_a_send_does_not_let_the_write_go_twice
+#     test_a_close_while_the_tool_is_running_does_not_wait_for_it_and_leaves_the_write_open
+# Tried with a close() that refuses during a send: it passes the test here and fails those two. Whoever settles this changes
+# one side or the other.
 @known_fault("close() called from inside a thread's own save gives the file up, and the save lands afterwards")
 def test_a_journal_that_has_given_its_file_up_writes_nothing_more(tmp_path):
-    path, taken = tmp_path / "journal.json", []
+    """A `close()` that returns has given the file up, or does so once the save it was called from is done."""
+    path, closed, taken, returned = tmp_path / "journal.json", [], [], []
     with FileJournal(path) as journal:
         a_run(journal)
         action = journal.request(**wish()).action_id
@@ -488,6 +572,7 @@ def test_a_journal_that_has_given_its_file_up_writes_nothing_more(tmp_path):
         def close_and_let_another_in():
             try:
                 journal.close()
+                closed.append(True)
                 with FileJournal(path) as other:
                     other.open_run("other-run")
             except JournalError:                    # refused, or put off: the file is still this one's
@@ -497,8 +582,11 @@ def test_a_journal_that_has_given_its_file_up_writes_nothing_more(tmp_path):
         fired = at_next_save(journal, before=close_and_let_another_in)
         with contextlib.suppress(JournalError):
             journal.dispatch(action)
-    need(fired, "nothing was saved")
+            returned.append(True)
+        need(fired, "nothing was saved")
+        assert not closed or can_be_had(path)       # a close() that does nothing has not closed
     assert not taken or "other-run" in {row["run_id"] for row in on_disk(path)[1]}
+    assert not returned or state_on_file(path, action) == S.DISPATCHED         # or the tool is called with no record
 
 
 @known_fault("close() between the save of `dispatched` and the call returns, and the call is made all the same")
@@ -616,12 +704,15 @@ def test_a_call_cut_off_by_ctrl_c_is_not_made_again(either):
 
 @known_fault("request() and dispatch() do not look at the run they are asked for")
 def test_no_write_is_sent_for_a_run_that_has_ended(either):
+    """Asked for before the run ended or after it: it is the send that must not happen."""
     either.open_run("r1")
+    early = either.request(**wish(intent="early")).action_id
     either.close_run("r1", stop=Stop.DONE)
-    taken = False
-    with contextlib.suppress(JournalError):
-        either.dispatch(either.request(**wish()).action_id)
-        taken = True
+    taken = []
+    for when, ask in (("early", lambda: early), ("late", lambda: either.request(**wish(intent="late")).action_id)):
+        with contextlib.suppress(JournalError):
+            either.dispatch(ask())
+            taken.append(when)
     assert not taken
 
 
