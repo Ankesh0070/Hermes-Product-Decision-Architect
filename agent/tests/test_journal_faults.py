@@ -2,11 +2,13 @@
 journal, a `close()` or a person that gets in while a tool call is running. Offline; every file is in the test's own folder.
 
 Each test says what has to hold, not how the journal is to see to it: refusing the call that gets in is as good as taking it
-safely. A test marked `known_fault` states something that does not hold yet. The mark is strict, so the change that puts one
-right turns its test red until the mark is taken off; and it takes only an AssertionError, so a test whose fault was never put
-in (`FaultMissed`) is a failure, not the fault it was written for.
+safely. A test marked `known_fault` states something that does not hold yet. The mark is strict, so a change that makes what
+its test states hold turns the test red until the mark is taken off; and it takes only an AssertionError, so a test whose
+fault was never put in (`FaultMissed`) is a failure, not the fault it was written for.
 
-How the faults get in is in the helpers below, and nowhere else: a journal stored differently needs new helpers, not new tests.
+Most faults get in through the helpers below, a few through a patch of the test's own, and both reach inside `FileJournal`. The
+comparisons read the file as it is laid out now; `test_with_no_fault_object_and_file_agree` fails when that is no longer so. A
+journal stored differently needs the helpers looked at, not only the marks.
 """
 import contextlib
 import dataclasses
@@ -14,10 +16,12 @@ import inspect
 import itertools
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 import pytest
 from test_write_truth import DONE, App, Store, put, use
@@ -65,19 +69,22 @@ def at_next_save(journal, before=None, after=None):
     return fired
 
 
-def interrupted_at(stop, action):
+def interrupted_at(stop, action, swapped):
     """Run `action` with a KeyboardInterrupt raised at the `stop`th of these places in the journal's two modules, where CPython
     looks for a signal: as a function of theirs begins, and as a call their code made into C returns. False when there are
     fewer. Raising before any instruction at all would also report places a Ctrl+C can not reach. A generator's beginning is
-    left out: closing one that was not run out begins it too, and what is raised there Python drops."""
+    left out: closing one that was not run out begins it too, and what is raised there Python drops. `swapped` is added to
+    when the swap of the file is one of the places: a sweep that never saw it did not step through the save."""
     files, reached, raised = {journal_module.__file__, file_journal.__file__}, 0, []
 
-    def watch(frame, event, _arg):
+    def watch(frame, event, arg):
         nonlocal reached
         if event not in ("call", "c_return") or frame.f_code.co_filename not in files:
             return
         if event == "call" and frame.f_code.co_flags & inspect.CO_GENERATOR:
             return
+        if arg is os.replace:
+            swapped.append(True)
         reached += 1
         if reached == stop:
             raised.append(True)
@@ -253,6 +260,35 @@ def no_fsync(monkeypatch):
 
 
 # ------------------------------------------------------------------------------------------------ a save that fails
+@every_operation
+def test_with_no_fault_object_and_file_agree(tmp_path, operation):
+    """Holds today, and the comparisons below stand on it. With the file laid out another way, or kept somewhere else, this
+    fails, where they would take the difference for the fault they were written for."""
+    path = tmp_path / "journal.json"
+    with FileJournal(path) as journal:
+        operation(journal)()
+        assert in_memory(journal) == on_disk(path)
+
+
+@pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
+@every_operation
+def test_an_error_before_the_new_file_is_in_place_changes_nothing(tmp_path, operation, error):
+    """Holds today. An object updated ahead of its file fails here."""
+    path = tmp_path / "journal.json"
+
+    def fail():
+        raise error("before the swap")
+
+    with FileJournal(path) as journal:
+        act = operation(journal)
+        was = in_memory(journal)
+        fired = at_next_save(journal, before=fail)
+        with contextlib.suppress(error, JournalError):
+            act()
+        need(fired, "nothing was saved")
+        assert in_memory(journal) == was and on_disk(path) == was
+
+
 @known_fault("the object is updated after the file is swapped in: an error in between leaves the two apart")
 @pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
 @every_operation
@@ -275,26 +311,29 @@ def test_an_error_after_the_new_file_is_in_place_leaves_object_and_file_agreeing
 @known_fault("a Ctrl+C after the file is swapped in leaves the object behind the file")
 @every_operation
 def test_a_ctrl_c_anywhere_leaves_object_and_file_agreeing(tmp_path, operation, no_fsync):
-    apart = []
+    apart, swapped = [], []
     for stop in itertools.count(1):
         path = tmp_path / f"{stop}.json"
         with FileJournal(path) as journal:
-            if not interrupted_at(stop, operation(journal)):
+            if not interrupted_at(stop, operation(journal), swapped):
                 break
             if in_memory(journal) != on_disk(path):
                 apart.append(stop)
-    need(stop > 10, "the journal was not stepped through")
+    need(stop > 10 and swapped, "the save was not stepped through")
     assert not apart, f"apart after an interrupt at {len(apart)} of {stop - 1} places, the first at {apart[0]}"
 
 
 @every_operation
 def test_a_ctrl_c_anywhere_leaves_a_journal_that_goes_on_and_opens(tmp_path, operation, no_fsync):
     """Holds today: no lock stays held, the next change is taken, and the file can be opened."""
+    swapped = []
     for stop in itertools.count(1):
         path = tmp_path / f"{stop}.json"
         with FileJournal(path) as journal:
-            if not interrupted_at(stop, operation(journal)):
+            if not interrupted_at(stop, operation(journal), swapped):
                 break
+            if path.exists():               # as the interrupt left it, on a copy: the next save would put a torn file right
+                FileJournal(shutil.copyfile(path, tmp_path / f"{stop}.left.json")).close()
             failed = []
 
             def go_on():
@@ -308,7 +347,7 @@ def test_a_ctrl_c_anywhere_leaves_a_journal_that_goes_on_and_opens(tmp_path, ope
             other.join(20)
             assert not other.is_alive() and not failed, (stop, failed)
         FileJournal(path).close()
-    need(stop > 10, "the journal was not stepped through")
+    need(stop > 10 and swapped, "the save was not stepped through")
 
 
 @known_fault("a Ctrl+C before the new file is wrapped leaves its descriptor open; on Windows the clean-up then fails, and "
@@ -400,16 +439,19 @@ def test_a_change_made_from_inside_a_save_is_not_undone_by_that_save(tmp_path):
     with FileJournal(path) as journal:
         one, other = two_wishes(journal, "J")
         journal.dispatch(other)
+        taken = []
 
         def nested():
             with contextlib.suppress(JournalError):
                 journal.settle(other, S.FAILED)
+                taken.append(True)
 
         fired = at_next_save(journal, before=nested)
         with contextlib.suppress(JournalError):
             journal.dispatch(one)
         need(fired, "nothing was saved")
         assert in_memory(journal) == on_disk(path)
+        assert not taken or journal.get(other).current_state == S.FAILED        # both can agree on having lost it
 
 
 @known_fault("a write sent from inside another save is not in the file that save puts in place")
@@ -431,7 +473,8 @@ def test_a_write_sent_from_inside_a_save_is_on_record_once_dispatch_returns(tmp_
         with contextlib.suppress(JournalError):
             journal.dispatch(one)
         need(fired, "nothing was saved")
-        assert set(went) <= {row["action_id"] for row in on_disk(path)[0]}
+        on_file = {row["action_id"]: row["current_state"] for row in on_disk(path)[0]}
+        assert all(on_file.get(action) == S.DISPATCHED for action in went)
 
 
 # ------------------------------------------------------------------------------------------------ close()
@@ -460,31 +503,48 @@ def test_a_journal_that_has_given_its_file_up_writes_nothing_more(tmp_path):
 
 @known_fault("close() between the save of `dispatched` and the call returns, and the call is made all the same")
 def test_no_tool_call_is_made_once_close_has_returned(tmp_path):
-    store, asked, closed = Store(), [], []
+    """A `close()` that returns having only put the closing off has returned all the same."""
+    asked, closed, late = [], [], []
+
+    class Noting(Store):
+        def put(self, key, text):
+            late.append(bool(closed))               # whether close() had returned by the time of this call
+            return super().put(key, text)
+
     journal = FileJournal(tmp_path / "journal.json")
     plain = journal.dispatch
 
-    def dispatch_then_close(*args, **kwargs):
-        record = plain(*args, **kwargs)
-        asked.append(True)
+    def close():
         with contextlib.suppress(JournalError):     # refused while a send is under way: that is as good
             journal.close()
             closed.append(True)
+
+    closer = threading.Thread(target=close, daemon=True)    # not the sender: a close() that waits for the call has to be able to
+
+    def dispatch_then_close(*args, **kwargs):
+        record = plain(*args, **kwargs)
+        if not asked:
+            asked.append(True)
+            closer.start()
+            closer.join(10)
         return record
 
     journal.dispatch = dispatch_then_close
     try:
-        App(use(put()), DONE, journal=journal, store=store).run()
+        App(use(put()), DONE, journal=journal, store=Noting()).run()
+        need(asked, "nothing was dispatched")
+        closer.join(30)
+        need(not closer.is_alive(), "close() did not return")
     finally:
-        journal.close()
-    need(asked, "nothing was dispatched")
-    assert not (closed and store.puts)
+        if not closer.is_alive():               # one that never came back has the lock, and another would wait for it too
+            journal.close()
+    assert True not in late
 
 
 @pytest.mark.parametrize("final", [
     pytest.param(True, marks=known_fault(
-        "close() does not wait for the call, the next journal reads the write as left behind, and a read-back that does "
-        "not find it yet lets it be sent again")),
+        "close() does not wait for the call and the next journal reads the write as left behind. A tool that declares "
+        "absence final is then sent again, though its first write is still on the way")),
     False], ids=["absence-is-final", "absence-is-not-final"])
 def test_closing_a_journal_during_a_call_does_not_let_the_write_be_made_twice(tmp_path, final):
     path = tmp_path / "journal.json"
@@ -502,7 +562,12 @@ def test_closing_a_journal_during_a_call_does_not_let_the_write_be_made_twice(tm
             with FileJournal(path) as second:
                 App(use(put()), DONE, journal=second, store=store, final=final).run()
     closer.join(30)
-    first.close()
+    need(not closer.is_alive(), "close() did not return")
+    again = threading.Thread(target=close, daemon=True)     # the call is over: a close() that was refused is taken now
+    again.start()
+    again.join(30)
+    need(not again.is_alive(), "close() did not return")
+    FileJournal(path).close()       # it can be had again: a file that is never given up would keep the second journal out too
     assert len(store.puts) == 1, store.puts
 
 
@@ -539,7 +604,7 @@ def cut_off_run(journal):
 @known_fault("nothing marks a call that was cut off: the entry says it is running until the journal is opened again")
 def test_a_call_cut_off_by_ctrl_c_is_not_left_on_record_as_running(either):
     cut_off_run(either)
-    assert either.snapshot()[0]["current_state"] != S.DISPATCHED
+    assert either.snapshot()[0]["current_state"] in (S.UNKNOWN_WRITE, S.RECONCILIATION_REQUIRED, S.VERIFIED)   # not `failed`
 
 
 def test_a_call_cut_off_by_ctrl_c_is_not_made_again(either):
@@ -560,23 +625,31 @@ def test_no_write_is_sent_for_a_run_that_has_ended(either):
     assert not taken
 
 
-def test_of_many_threads_that_want_one_intent_one_sends(either):
-    """Holds today."""
-    ids = []
-    for n in range(16):
-        either.open_run(f"r{n}")
-        ids.append(either.request(**wish(f"r{n}")).action_id)
-    start, won = threading.Barrier(len(ids)), []
+@pytest.mark.parametrize("kind", ["memory", "file"])
+def test_of_many_threads_that_want_one_intent_one_sends(tmp_path, kind):
+    """Holds today. In memory a save takes no time, and threads with no lock would still go one at a time: the hook, which
+    runs between the check and the change, holds each of them up there."""
+    def slow(row):
+        if row["current_state"] == S.DISPATCHED:
+            time.sleep(0.05)
 
-    def go(action):
-        start.wait(30)
-        with contextlib.suppress(JournalError):
-            either.dispatch(action)
-            won.append(action)
+    made = contextlib.nullcontext(MemoryJournal(on_write=slow)) if kind == "memory" else FileJournal(tmp_path / "journal.json")
+    with made as journal:
+        ids = []
+        for n in range(16):
+            journal.open_run(f"r{n}")
+            ids.append(journal.request(**wish(f"r{n}")).action_id)
+        start, won = threading.Barrier(len(ids)), []
 
-    threads = [threading.Thread(target=go, args=(action,), daemon=True) for action in ids]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(60)
-    assert len(won) == 1 and len(either.open_actions("I")) == 1
+        def go(action):
+            start.wait(30)
+            with contextlib.suppress(JournalError):
+                journal.dispatch(action)
+                won.append(action)
+
+        threads = [threading.Thread(target=go, args=(action,), daemon=True) for action in ids]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        assert len(won) == 1 and len(journal.open_actions("I")) == 1
