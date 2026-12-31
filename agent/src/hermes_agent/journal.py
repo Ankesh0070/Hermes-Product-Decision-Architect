@@ -19,10 +19,13 @@ here (`target` and the server's own sentence). No argument, result or model text
 import contextlib
 import contextvars
 import dataclasses
+import functools
 import hashlib
+import inspect
 import itertools
 import json
 import secrets
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -32,10 +35,15 @@ from .effects import ALREADY_DONE, IN_PLACE, NOT_REPEATED, OPEN, Completion, Wri
 from .types import Stop
 
 _CURRENT: contextvars.ContextVar = contextvars.ContextVar("hermes_current_action", default=None)
+_LOOK_AGAIN = 0.01                         # seconds between two looks at the writes close() waits for
 
 
 class JournalError(ValueError):
     """A change the journal does not allow."""
+
+
+class JournalBusy(JournalError):
+    """close() gave up waiting for a write under way, or another journal object, here or elsewhere, holds the file."""
 
 
 class DuplicateIntent(JournalError):
@@ -192,6 +200,20 @@ class Reservation:
         return not self.why
 
 
+class Send:
+    """One write on its way: from just before `dispatch` until its result is on record, or it is given up. The loop makes one
+    for each call of a writing tool. Setting `over` is what ends it: one store, so that a Ctrl+C can not leave behind a send
+    that nothing ends, with a `close()` waiting for it."""
+    __slots__ = ("action_id", "thread", "reached", "over")
+
+    def __init__(self):
+        self.action_id, self.thread = "", 0
+        self.reached = False                               # the loop is about to call the tool, or has
+        self.over = False
+
+
+# A journal may also have `begin_send`, `end_send` and `may_call` (see MemoryJournal). The loop uses them where they are; a
+# journal without them holds nothing back while a write is on its way.
 class ActionJournal(Protocol):
     def open_run(self, run_id: str, *, kind: str = "run", parent_run_id: str = "", principal_id: str = "",
                  request_key: str = "", owner_key: str = "") -> RunRecord: ...
@@ -325,8 +347,72 @@ def _load_release(raw: Mapping, rows: Mapping, before: tuple, released: frozense
     return record
 
 
+def _turn(operation, by_deadline=False):
+    """`operation` as one turn at the journal's lock, which once it has the lock notes whether close() had been called by then:
+    one that has it when close() is called saves all it means to, and one that gets it later saves nothing. An operation that
+    calls another is still in the first one's turn. `by_deadline`: the operation's first argument says until when the lock is
+    waited for (on `time.monotonic`, None for as long as it takes), and JournalBusy after that.
+
+    A journal waits for its thread lock here, so that a Ctrl+C can not leave it held. `map` and `extend`
+    run in C: Python raises nothing between the lock being had and `had` saying so, which a call of `acquire` followed by `try`
+    does not promise. Neither does a `with`: CPython 3.14 can skip its exit when a signal comes as the enter returns
+    (python/cpython#148874), and 3.10 can when an error leaves the body. The latter is also why each cleanup here opens a
+    `try` of its own: 3.10 handles a waiting signal before the first instruction of a `finally` that an error has reached,
+    unless that instruction is a `try`, and the rest of the block would be skipped."""
+    @functools.wraps(operation)
+    def turn(self, *args, **kwargs):
+        had = []
+        try:
+            wait = args[0] - time.monotonic() if by_deadline and args[0] is not None else None
+            limit = () if wait is None else ((min(max(0.0, wait), threading.TIMEOUT_MAX),),)
+            had.extend(map(self._turn_lock.acquire, (True,), *limit))        # one line on purpose: see above
+            if had != [True]:
+                raise JournalBusy("another operation is still under way; the journal takes nothing more, and close() has not "
+                                  "finished")
+            noted = self._turn_late
+            try:
+                if noted is None:
+                    self._turn_late = self._close_called
+                return operation(self, *args, **kwargs)
+            finally:
+                try:                                                # not to be taken out: see above
+                    self._turn_late = noted
+                finally:
+                    pass
+        finally:
+            try:                                                    # not to be taken out either
+                if had == [True]:
+                    self._turn_lock.release()
+            finally:
+                # close() was called from inside this operation, which could not wait there. The outermost one this thread is in
+                # finishes it now, also when the wait for the lock was cut short and the operation never began
+                if (self._release_due is not None and self._release_due == threading.get_ident()
+                        and self._frame_in(_TURN_CODE, sys._getframe().f_back) is None):
+                    self._release_due = None
+                    if self._frame_in(_CLOSING_CODE, sys._getframe().f_back) is None:     # else: a step of a close() under way
+                        self._run_close(None)
+    return turn
+
+
+def _in_turns(cls):
+    """Makes a turn of every public operation of `cls`, ones added there later included. Not of close(): it waits for the
+    sends, and they need the lock to end."""
+    for name, value in list(vars(cls).items()):
+        if not name.startswith("_") and name != "close" and inspect.isfunction(value):
+            setattr(cls, name, _turn(value))
+    return cls
+
+
+@_in_turns
 class MemoryJournal:
-    """Safe to use from several threads. It remembers for as long as the process does: hermes_store.FileJournal keeps it."""
+    """Safe to use from several threads. It remembers for as long as the process does: hermes_store.FileJournal keeps it.
+
+    After `close()` nothing more is sent or written, and what is on record can still be read."""
+
+    _closing = False                           # set by close() once the operation under way is done: nothing is written after
+    _close_called = False                      # close() has been called
+    _turn_late: Optional[bool] = None          # during a turn: whether close() had been called, when the turn got the lock
+    _release_due: Optional[int] = None         # the thread that called close() from inside one of its own operations
 
     def __init__(self, records: tuple = (), *, runs: tuple = (), releases: tuple = (), on_write: Optional[Callable] = None,
                  now: Callable[[], float] = time.time):
@@ -337,7 +423,12 @@ class MemoryJournal:
         self._for: dict = {}                          # run_id -> request key, of the runs open in this process
         self._owners: dict = {}                       # run_id -> owner_key, of the runs of a request made in this process
         self._on_write, self._now = on_write, now
-        self._lock = threading.RLock()
+        self._turn_lock = threading.RLock()           # the journal's lock: `_turn` waits for it, nothing else does
+        # what the operations take inside their turn: nothing. Taking the real lock there a second time, with a `with`, could
+        # leave it held after a Ctrl+C (see `_turn`), and a close() on another thread would then never get it
+        self._lock = contextlib.nullcontext()
+        self._sends: set = set()                      # the writes this process has on their way (Send); not stored
+        self._close_callers: set = set()              # the threads that have called close()
         # the order of things in this process: when each run started (a task counts from its parent) and each entry was asked
         # for, and when each confirmation was begun: read it with `_confirmed_since`
         self._order = itertools.count(1)
@@ -363,7 +454,12 @@ class MemoryJournal:
         """A journal that stores writes the whole of what is about to count. Raising keeps the change out. `releases` is given
         when a release is what changes."""
 
+    def _refuse_if_closed(self) -> None:
+        if self._closing or self._turn_late:        # or close() had been called when this turn got the lock
+            raise JournalError("the journal is closed")
+
     def _put(self, record: ActionRecord) -> ActionRecord:
+        self._refuse_if_closed()
         if self._on_write is not None:
             self._on_write(dataclasses.asdict(record))
         self._commit({**self._rows, record.action_id: record}, self._runs)
@@ -371,9 +467,121 @@ class MemoryJournal:
         return record
 
     def _put_run(self, run: RunRecord) -> RunRecord:
+        self._refuse_if_closed()
         self._commit(self._rows, {**self._runs, run.run_id: run})
         self._runs[run.run_id] = run
         return run
+
+    # ------------------------------------------------------------------------------------- writes on their way, and closing
+    def begin_send(self, send: Send, action_id: str) -> None:
+        """Before `dispatch`. Until `end_send`, the write is under way: no person settles it, and `close()` on another thread
+        waits for it. One that begins once close() is called is not noted: `dispatch` refuses it."""
+        with self._lock:
+            send.action_id, send.thread, send.reached, send.over = action_id, threading.get_ident(), False, False
+            if self._admits_sends():
+                self._sends.add(send)
+
+    def end_send(self, send: Send) -> None:
+        with self._lock:
+            send.over = True
+            self._sends.discard(send)
+
+    def may_call(self, send: Send) -> bool:
+        """Asked just before the tool. False when the sending thread itself has closed the journal since the send began."""
+        with self._lock:
+            return not self._closed_by_this_thread()
+
+    def close(self, timeout: Optional[float] = None) -> None:
+        """No send is admitted once this is called, and it returns once no other thread has a write on its way. After that
+        nothing is written. docs/JOURNAL_CLOSE_CONTRACT.md says what this means, from inside a write's handler too.
+
+        `timeout` seconds at most, when given: JournalBusy after that. Called from inside this thread's own journal operation,
+        as a signal handler could, it can not wait there: it returns at once, and that operation does the waiting as it ends.
+        Called while this thread is closing already, it returns at once: the close() under way does it, in its own time."""
+        self._close_called = True                           # noted before waiting for anything
+        self._close_callers.add(threading.get_ident())
+        if self._frame_in(_CLOSING_CODE, sys._getframe()) is not None:
+            return                                          # a signal handler, on a thread that is closing already
+        if self._inside_own_operation():
+            self._close_from_inside()
+            return
+        self._run_close(timeout)
+
+    def _run_close(self, timeout: Optional[float]) -> None:
+        """close() where it can wait. It is on this thread's stack for as long as the thread is closing: read off there."""
+        self._finish_close(timeout)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def _inside_own_operation(self) -> bool:
+        """Is this thread in a turn of this journal, or waiting for one? Read off its stack: there is no note to go stale."""
+        return self._frame_in(_TURN_CODE, sys._getframe()) is not None
+
+    def _close_from_inside(self) -> None:
+        """It can not wait there: the operation this thread is in does the waiting, and the rest of close(), as it ends."""
+        self._release_due = threading.get_ident()
+        self._stop_saving_unless_another_thread_is_in()
+
+    def _stop_saving_unless_another_thread_is_in(self) -> None:
+        """For close() called from inside this thread's own operation: a save that operation has not begun is not made. Another
+        thread's operation, which this one may only be waiting for, saves all it means to. Never waits for the lock."""
+        had = []
+        try:
+            had.extend(map(self._turn_lock.acquire, (False,)))
+            if had == [True]:
+                self._closing = True
+        finally:
+            try:
+                if had == [True]:
+                    self._turn_lock.release()
+            finally:
+                pass
+
+    @functools.partial(_turn, by_deadline=True)
+    def _stop_saving(self, by: Optional[float]) -> None:
+        self._closing = True
+
+    def _finish_close(self, timeout: Optional[float]) -> None:
+        by = None if timeout is None else time.monotonic() + timeout
+        self._stop_saving(by)
+        self._wait_for_sends(timeout, by)           # holds no lock: what is waited for has to get in to end
+
+    def _wait_for_sends(self, timeout: Optional[float], by: Optional[float]) -> None:
+        """Until no other thread has a write on its way, and no later than `by` when that is given.
+
+        One exception, or two handlers that close at once would wait for each other for good: a thread that is itself sending,
+        and gave no timeout, does not wait for one that is waiting here with no timeout either."""
+        me = threading.get_ident()
+        step_round = timeout is None and any(send.thread == me for send in self._under_way())
+        while any(send.thread != me and not (step_round and self._waits_for_good(send.thread)) for send in self._under_way()):
+            if by is not None and time.monotonic() >= by:
+                raise JournalBusy("a write is still under way; the journal takes nothing more, and close() has not finished")
+            time.sleep(_LOOK_AGAIN)
+
+    def _waits_for_good(self, thread: int) -> bool:
+        """Is that thread stopped in this journal's close(), with no timeout? Read off its stack, not from a note that it
+        called close(): one whose close() has returned or raised is making its call again."""
+        frame = self._frame_in(_WAIT_CODE, sys._current_frames().get(thread))
+        return frame is not None and frame.f_locals["timeout"] is None
+
+    def _frame_in(self, code, frame):
+        """The frame, from `frame` down its stack, in which this journal is running `code`; None when there is none."""
+        while frame is not None and not (frame.f_code is code and frame.f_locals.get("self") is self):
+            frame = frame.f_back
+        return frame
+
+    def _admits_sends(self) -> bool:
+        return not self._close_called
+
+    def _closed_by_this_thread(self) -> bool:
+        return threading.get_ident() in self._close_callers
+
+    def _under_way(self) -> list:
+        return [send for send in list(self._sends) if not send.over]
 
     def open_run(self, run_id: str, *, kind: str = "run", parent_run_id: str = "", principal_id: str = "",
                  request_key: str = "", owner_key: str = "") -> RunRecord:
@@ -563,6 +771,8 @@ class MemoryJournal:
             record = self._rows[action_id]
             if record.dispatched_at is None or record.current_state not in OPEN:
                 raise JournalError("there is nothing open to reconcile")
+            if any(send.action_id == action_id for send in self._under_way()):
+                raise JournalError("this write is still under way: its call has not come to an end")
             if record.current_state != WriteState.RECONCILIATION_REQUIRED:
                 self._change(action_id, WriteState.RECONCILIATION_REQUIRED)
             return self._change(action_id, outcome, evidence=(("person", by[:64]),))
@@ -665,6 +875,7 @@ class MemoryJournal:
             # nothing is written that the next open would refuse to read
             _load_release(dataclasses.asdict(record), self._rows, self._releases, self._released)
             releases, released = self._releases + (record,), self._released | {r.action_id for r in entries}
+            self._refuse_if_closed()
             self._commit(self._rows, self._runs, releases)          # one write: all of it counts, or none
             # One call into C, so an interrupt can not leave the record here and its entries still held: released again from
             # there, it would be written twice, and the next open would refuse the file.
@@ -782,6 +993,12 @@ class MemoryJournal:
             return [dataclasses.asdict(r) for r in self._runs.values()]
 
 
-__all__ = ["ActionRecord", "RunRecord", "ActionJournal", "MemoryJournal", "JournalError", "DuplicateIntent", "current_action", "intent_key",
+_TURN_CODE = MemoryJournal.get.__code__          # every turn runs this one code object
+_CLOSING_CODE = MemoryJournal._run_close.__code__
+_WAIT_CODE = MemoryJournal._wait_for_sends.__code__
+
+
+__all__ = ["ActionRecord", "RunRecord", "ActionJournal", "MemoryJournal", "JournalError", "JournalBusy", "DuplicateIntent",
+           "current_action", "intent_key",
            "digest", "TenantConflict", "same_request_id", "owner_hash",
-           "ReleaseRecord", "Reservation", "ReleaseRefused", "RELEASE_REASONS"]
+           "ReleaseRecord", "Reservation", "ReleaseRefused", "RELEASE_REASONS", "Send"]

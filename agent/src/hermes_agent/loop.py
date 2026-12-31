@@ -51,7 +51,7 @@ from .effects import Completion, WriteState
 from .execution import CallRecord, CallState, ExecutionPolicy, classify
 from .identity import (TENANT_CONFLICT, caller_key, caller_of, id_of, known_caller, log_id, tenant_key_of,   # noqa: F401
                        tenant_of_request)                        # `caller_key` is read from here by callers of this module
-from .journal import (DuplicateIntent, JournalError, ReleaseRefused, RequestConflict, RequestSpent, TenantConflict, acting,
+from .journal import (DuplicateIntent, JournalError, ReleaseRefused, RequestConflict, RequestSpent, TenantConflict, Send, acting,
                       bound_elsewhere, digest, intent_key, owner_hash)
 from .plan import intent_arguments, target_arguments, tool_roots
 from .types import Limits, Message, RunResult, Stop, ToolCall, TraceStep, Turn
@@ -383,6 +383,36 @@ class Agent:
     def _call_tool(self, st: _State, principal: Any, name: str, arguments: dict, sig: str, cancel: Optional[Callable[[], bool]],
                    cid: str, pid: Optional[str], step: int = 0, allowed: Optional[tuple] = None, refuse: str = "",
                    room: Optional[int] = None) -> tuple:
+        """`_call_once`, with what it sends marked as under way from before the dispatch until this returns or raises: the
+        journal's `close()` waits for that."""
+        send = Send()
+        try:
+            try:
+                return self._call_once(send, st, principal, name, arguments, sig, cancel, cid, pid, step, allowed, refuse, room)
+            except BaseException:
+                self._cut_off(send, cid, pid)
+                raise
+        finally:
+            try:
+                send.over = True                        # one store: an interrupt can not leave a send that nothing ends
+            finally:
+                end = getattr(self._journal, "end_send", None)
+                if end is not None and send.action_id:
+                    end(send)
+
+    def _cut_off(self, send: Send, cid: str, pid: Optional[str]) -> None:
+        """A Ctrl+C or the like came out of a send. Say now what a restart would have said; where the tool was not reached, that
+        it was not done. The journal refuses both for an entry that was never marked as sent, or is settled already."""
+        if send.action_id:
+            try:
+                self._journal.settle(send.action_id, WriteState.UNKNOWN_WRITE if send.reached else WriteState.FAILED,
+                                     error_class="interrupted")
+            except Exception:                                    # noqa: BLE001 - nothing to add: the error goes on its way
+                pass
+
+    def _call_once(self, send: Send, st: _State, principal: Any, name: str, arguments: dict, sig: str,
+                   cancel: Optional[Callable[[], bool]], cid: str, pid: Optional[str], step: int, allowed: Optional[tuple],
+                   refuse: str, room: Optional[int]) -> tuple:
         """One tool call asked for: (stop or None, transcript message, outcome, result text). `allowed` narrows the allow-list
         to the tools of one plan step; a call outside it is refused without reaching the runner. `refuse` (a fixed word) is a
         refusal the caller has already decided on: it is counted and logged like any other, and the runner is not reached.
@@ -429,6 +459,11 @@ class Agent:
             call_id = f"call_{st.calls}"                 # the loop numbers the calls: a label chosen by the model is not used
             began = self.clock()
             if action is not None and not word:             # on record as sent before the handler can be reached
+                begin = getattr(self._journal, "begin_send", None)
+                if begin is None:
+                    send.action_id = action.action_id
+                else:
+                    begin(send, action.action_id)
                 word = self._dispatch(st, action, step, cid, pid)
                 if word == effects.ALREADY_DONE:            # another run confirmed it meanwhile: read it before saying so
                     word = effects.NOT_REPEATED
@@ -443,6 +478,11 @@ class Agent:
             if action is not None and st.reused == action.action_id:
                 return self._reused(st, action, known, call_id, word, began, cid, pid, step)
             st.reason = ""
+            if action is not None and not word:
+                may = getattr(self._journal, "may_call", None)
+                if may is not None and not may(send):       # this thread closed the journal since the send began
+                    word, st.unrecorded = "journal", True
+                send.reached = not word                     # from here on, nothing says the tool did not run
             with acting(None if word else action):
                 state, outcome, text = self._attempt(principal, name, arguments, word, known, read_only, cid, pid, st)
             if state is None:                            # the runner itself broke: nothing says how far the call got

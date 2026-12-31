@@ -575,17 +575,10 @@ def test_a_write_sent_from_inside_a_save_is_on_record_once_dispatch_returns(tmp_
 
 
 # ------------------------------------------------------------------------------------------------ close()
-# What close() owes a send that is under way is not settled. `test_no_tool_call_is_made_once_close_has_returned` states one
-# answer: no call once close() has returned. Two tests in test_file_journal.py bear on how that can be met:
-#     test_a_close_during_the_save_of_a_send_does_not_let_the_write_go_twice
-#     test_a_close_while_the_tool_is_running_does_not_wait_for_it_and_leaves_the_write_open
-# A close() that refuses during a send passes the test here and fails both. One that waits need not fail them. Tried with a
-# close() that does what today's does, but gives up the file lock only once another thread's send is over: both passed, the
-# first only after its 20 s join gave up. The call's result is then not saved, so the entry stays `dispatched`, and the loop
-# has to say when a send starts and ends. A close() that lets the result be saved before it takes effect fails the first,
-# which counts on the write being left open. The second closes from inside the tool, on the sending thread itself, which a
-# close() can not wait for.
-@known_fault("close() called from inside a thread's own save gives the file up, and the save lands afterwards")
+# What close() owes a send that is under way is in docs/JOURNAL_CLOSE_CONTRACT.md: it waits for another thread's call, never
+# for its own, and keeps the file until it has. The result of a call it waited for is not saved, which
+# test_a_close_during_the_save_of_a_send_does_not_let_the_write_go_twice (test_file_journal.py) counts on. More of the
+# contract is tried in test_close_contract.py.
 def test_a_journal_that_has_given_its_file_up_writes_nothing_more(tmp_path):
     """A `close()` that returns has given the file up, or does so once the save it was called from is done."""
     path, closed, taken, returned = tmp_path / "journal.json", [], [], []
@@ -613,7 +606,6 @@ def test_a_journal_that_has_given_its_file_up_writes_nothing_more(tmp_path):
     assert not returned or state_on_file(path, action) == S.DISPATCHED         # or the tool is called with no record
 
 
-@known_fault("close() between the save of `dispatched` and the call returns, and the call is made all the same")
 def test_no_tool_call_is_made_once_close_has_returned(tmp_path):
     """A `close()` that returns having only put the closing off has returned all the same."""
     asked, closed, late = [], [], []
@@ -638,7 +630,7 @@ def test_no_tool_call_is_made_once_close_has_returned(tmp_path):
         if not asked:
             asked.append(True)
             closer.start()
-            closer.join(10)
+            closer.join(2)                          # a close() that waits is waiting for this send, and does not come back
         return record
 
     journal.dispatch = dispatch_then_close
@@ -653,11 +645,7 @@ def test_no_tool_call_is_made_once_close_has_returned(tmp_path):
     assert True not in late
 
 
-@pytest.mark.parametrize("final", [
-    pytest.param(True, marks=known_fault(
-        "close() does not wait for the call and the next journal reads the write as left behind. A tool that declares "
-        "absence final is then sent again, though its first write is still on the way")),
-    False], ids=["absence-is-final", "absence-is-not-final"])
+@pytest.mark.parametrize("final", [True, False], ids=["absence-is-final", "absence-is-not-final"])
 def test_closing_a_journal_during_a_call_does_not_let_the_write_be_made_twice(tmp_path, final):
     path = tmp_path / "journal.json"
     first = FileJournal(path)
@@ -669,7 +657,7 @@ def test_closing_a_journal_during_a_call_does_not_let_the_write_be_made_twice(tm
     with a_call_under_way(first, final=final) as store:
         closer = threading.Thread(target=close, daemon=True)
         closer.start()
-        closer.join(10)                             # a close() that waits for the call is still waiting, and holds the file
+        closer.join(2)                              # a close() that waits for the call is still waiting, and holds the file
         with contextlib.suppress(JournalBusy):
             with FileJournal(path) as second:
                 App(use(put()), DONE, journal=second, store=store, final=final).run()
@@ -684,7 +672,6 @@ def test_closing_a_journal_during_a_call_does_not_let_the_write_be_made_twice(tm
 
 
 # ------------------------------------------------------------------------------------------------ others who get in
-@known_fault("a write on record as `dispatched` can be closed as failed by a person while its call is still running")
 def test_a_finding_about_a_running_call_does_not_let_the_write_be_made_twice(either):
     with a_call_under_way(either) as store:
         action = either.snapshot()[0]["action_id"]
@@ -713,7 +700,6 @@ def cut_off_run(journal):
     return store
 
 
-@known_fault("nothing marks a call that was cut off: the entry says it is running until the journal is opened again")
 def test_a_call_cut_off_by_ctrl_c_is_not_left_on_record_as_running(either):
     cut_off_run(either)
     assert either.snapshot()[0]["current_state"] in (S.UNKNOWN_WRITE, S.RECONCILIATION_REQUIRED, S.VERIFIED)   # not `failed`
