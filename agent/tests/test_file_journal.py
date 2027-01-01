@@ -243,12 +243,13 @@ def test_close_waits_for_a_save_that_is_under_way(tmp_path):
 
 def test_a_close_during_the_save_of_a_send_does_not_let_the_write_go_twice(tmp_path):
     path = tmp_path / "journal.json"
-    first, early, closers = FileJournal(path), [], []
+    first, early, closers, waiting = FileJournal(path), [], [], []
 
     class AnswersAfterTheClose(Store):
         def put(self, key, text):
-            for thread in closers:
-                thread.join(20)                                     # so the result is saved after the close, never before
+            # close() now waits for this call (docs/JOURNAL_CLOSE_CONTRACT.md), so it can not be joined here as it was: it
+            # has been called, which is what keeps the result from being saved, and it has not returned
+            waiting.extend(thread.is_alive() for thread in closers)
             return super().put(key, text)
 
     store = AnswersAfterTheClose()
@@ -267,6 +268,7 @@ def test_a_close_during_the_save_of_a_send_does_not_let_the_write_go_twice(tmp_p
         go_on.set()
         run.join(20)
     closer.join(20)
+    assert waiting == [True] and not closer.is_alive()
     with early[0] if early else FileJournal(path) as second:
         App(use(put()), DONE, store=store, journal=second).run()
     assert store.puts == [("a", "hello")]
@@ -668,7 +670,11 @@ def test_only_a_turn_takes_the_lock_of_a_journal_on_disk(tmp_path):
     for name, value in vars(MemoryJournal).items():
         if name.startswith("_"):
             continue
+        if name == "close":         # the one that must not be a turn: it waits for the sends, and they need the lock to end
+            assert getattr(FileJournal, name) is value, name
+            continue
         if inspect.isfunction(value):
-            assert getattr(FileJournal, name).__wrapped__ is value, name
+            # a turn already on MemoryJournal (docs/JOURNAL_CLOSE_CONTRACT.md, one close() for both), and not replaced here
+            assert getattr(FileJournal, name) is value and hasattr(value, "__wrapped__"), name
         else:
             assert not hasattr(value, "__get__"), name          # a property and the like would not be made a turn

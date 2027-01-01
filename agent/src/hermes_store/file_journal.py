@@ -12,11 +12,9 @@ A snapshot that can not be read is left exactly as it is and the journal does no
 Starting with an empty journal instead would forget which writes are open and let them be sent again, so that is a person's
 decision: move the file away by hand.
 """
-import contextlib
 import dataclasses
 import functools
 import hashlib
-import inspect
 import json
 import os
 import tempfile
@@ -24,7 +22,7 @@ import threading
 import time
 from typing import Callable, Mapping, Optional
 
-from hermes_agent.journal import JournalError, MemoryJournal
+from hermes_agent.journal import JournalBusy, JournalError, MemoryJournal, _turn
 
 FORMAT, VERSION = "hermes-action-journal", 3     # 1 and 2 held a request id under a user: refused
 RELEASES_VERSION = 4                        # written once there is a release, and from then on
@@ -37,10 +35,6 @@ class JournalCorrupt(JournalError):
     def __init__(self, path: str, why: str):
         self.path = path
         super().__init__(f"the journal file can not be read ({why}); it was left as it is: {path}")
-
-
-class JournalBusy(JournalError):
-    """Another journal object, here or in another process, holds the file."""
 
 
 def _canonical(body: dict) -> bytes:
@@ -89,55 +83,13 @@ def _read(path: str) -> tuple:
     return tuple(actions), tuple(runs), tuple(releases)
 
 
-def _turn(operation):
-    """`operation` as one turn at the journal's lock, which once it has the lock notes whether close() had been called by then:
-    one that has it when close() is called saves all it means to, and one that gets it later saves nothing. An operation that
-    calls another is still in the first one's turn.
-
-    This is the only place a `FileJournal` takes its thread lock, so that a Ctrl+C can not leave it held. `map` and `extend`
-    run in C: Python raises nothing between the lock being had and `had` saying so, which a call of `acquire` followed by `try`
-    does not promise. Neither does a `with`: CPython 3.14 can skip its exit when a signal comes as the enter returns
-    (python/cpython#148874), and 3.10 can when an error leaves the body. The latter is also why each cleanup here opens a
-    `try` of its own: 3.10 handles a waiting signal before the first instruction of a `finally` that an error has reached,
-    unless that instruction is a `try`, and the rest of the block would be skipped."""
-    @functools.wraps(operation)
-    def turn(self, *args, **kwargs):
-        had = []
-        try:
-            had.extend(map(self._turn_lock.acquire, (True,)))        # one line on purpose: see above
-            noted = self._turn_late
-            try:
-                if noted is None:
-                    self._turn_late = self._close_called
-                return operation(self, *args, **kwargs)
-            finally:
-                try:                                                # not to be taken out: see above
-                    self._turn_late = noted
-                finally:
-                    pass
-        finally:
-            try:                                                    # not to be taken out either
-                if had:
-                    self._turn_lock.release()
-            finally:
-                pass
-    return turn
-
-
-def _in_turns(cls):
-    """Makes a turn of every public operation `cls` has from `MemoryJournal`, ones added there later included."""
-    for name in vars(MemoryJournal):
-        if not name.startswith("_") and inspect.isfunction(getattr(cls, name)):
-            setattr(cls, name, _turn(getattr(cls, name)))
-    return cls
-
-
-@_in_turns
 class FileJournal(MemoryJournal):
     """`MemoryJournal` that survives the process. Close it, or use it in a `with`, to let another open the same file."""
 
     def __init__(self, path, *, now: Callable[[], float] = time.time):
-        self._turn_lock = threading.RLock()                  # the journal's lock: `_turn` takes it, and nothing else does
+        self._turn_lock = threading.RLock()                  # the journal's lock: `_turn` waits for it, nothing else does
+        self._close_callers: set = set()                     # the threads that have called close()
+        self._sends = set()                                  # here too: close() needs it when opening fails
         self.path = os.path.abspath(os.fspath(path))
         self._handle = _lock(self.path + ".lock")
         try:
@@ -149,7 +101,6 @@ class FileJournal(MemoryJournal):
         except BaseException:
             self.close()
             raise
-        self._lock = contextlib.nullcontext()      # MemoryJournal's operations take this; here each one is a turn already
 
     def _commit(self, rows: Mapping, runs: Mapping, releases: Optional[tuple] = None) -> None:
         if self._handle is None:
@@ -191,20 +142,16 @@ class FileJournal(MemoryJournal):
                     raise
                 time.sleep(0.02 * attempt)
 
-    _closing = False                           # set by close() once it has the journal's lock: no save after that
-    _close_called = False                      # close() has been called
-    _turn_late: Optional[bool] = None          # during a turn: whether it had been, when the turn got the lock
+    # close() is MemoryJournal's, with the turns it is built on. Here it ends by giving the file up: with the file lock given
+    # up half way through a save, another journal would read the old file, and what each of them saved after that would undo
+    # the other's. `timeout` is for the writes on their way; on JournalBusy the file is kept.
+    def _finish_close(self, timeout: Optional[float]) -> None:
+        by = None if timeout is None else time.monotonic() + timeout
+        super()._finish_close(timeout)
+        self._give_up_the_file(by)
 
-    def close(self) -> None:
-        """Waits for another thread that has the journal's lock, which saves all it means to: with the file lock given up half
-        way through, another journal would read the old file, and what each of them saved after that would undo the other's.
-        Whoever takes the lock after this is called saves nothing, so threads that go on saving can not keep this waiting. Not
-        guarded: the saving thread itself calling this from inside its own save, as a signal handler could."""
-        self._close_called = True                           # noted before waiting for the lock
-        self._give_up_the_file()
-
-    @_turn
-    def _give_up_the_file(self) -> None:
+    @functools.partial(_turn, by_deadline=True)
+    def _give_up_the_file(self, by: Optional[float]) -> None:
         self._closing = True
         handle, self._handle = getattr(self, "_handle", None), None
         if handle is None:
@@ -216,12 +163,6 @@ class FileJournal(MemoryJournal):
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
         finally:
             handle.close()
-
-    def __enter__(self) -> "FileJournal":
-        return self
-
-    def __exit__(self, *exc) -> None:
-        self.close()
 
 
 __all__ = ["FileJournal", "JournalBusy", "JournalCorrupt", "FORMAT", "VERSION", "RELEASES_VERSION"]
