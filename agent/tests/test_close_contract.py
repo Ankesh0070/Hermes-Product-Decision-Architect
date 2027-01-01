@@ -1,5 +1,5 @@
 """docs/JOURNAL_CLOSE_CONTRACT.md, tried. Offline; every file is in the test's own folder. The 20 and 30 second limits only
-stop a test that hangs; what a test counts on is an event, or that a thread has not come back after a moment."""
+stop a test that hangs; what a test counts on is an event, never how long a thread takes to get somewhere."""
 import _thread
 import contextlib
 import dataclasses
@@ -20,7 +20,7 @@ from hermes_agent.loop import Agent
 from hermes_store import FileJournal, JournalBusy
 
 S = WriteState
-A_MOMENT = 0.3                                   # long enough for a close() that waits for nothing to have returned
+LOOKS = 3                                        # a close() that has looked this often whether it must still wait, waits
 
 
 class Held(Store):
@@ -50,9 +50,48 @@ def ended(thread, seconds=20):
     return not thread.is_alive()
 
 
-def still_running(thread):
-    thread.join(A_MOMENT)
-    return thread.is_alive()
+def waits_in_close(monkeypatch, name):
+    """An Event that is set once close() on the thread of that name is waiting for a send: it has gone to sleep LOOKS times.
+    A close() that does not wait, or that looks once and goes on, never sets it."""
+    waiting, looks, sleep_before = threading.Event(), [], journal_module.time.sleep
+
+    def sleep(seconds):
+        if threading.current_thread().name == name:
+            looks.append(True)
+            if len(looks) >= LOOKS:
+                waiting.set()
+        sleep_before(seconds)
+
+    monkeypatch.setattr(journal_module, "time", types.SimpleNamespace(sleep=sleep, monotonic=time.monotonic))
+    return waiting
+
+
+def asks_for_the_lock(journal, name):
+    """An Event that is set when the thread of that name asks for the journal's lock and is ready to wait for it. Only for a
+    test in which another thread has the lock at that moment, and keeps it."""
+    asking, lock = threading.Event(), journal._turn_lock
+
+    class Watched:
+        def acquire(self, blocking=True, timeout=-1):
+            if blocking and threading.current_thread().name == name:
+                asking.set()
+            return lock.acquire(blocking, timeout)
+
+        def release(self):
+            lock.release()
+
+    journal._turn_lock = Watched()
+    return asking
+
+
+def arrives(thread, event, seconds=20):
+    """True once `event` is set and `thread` is still there. False as soon as the thread has ended, so that one which was to
+    stop and wait, and did not, fails here."""
+    deadline = time.monotonic() + seconds
+    while thread.is_alive() and time.monotonic() < deadline:
+        if event.wait(0.01):
+            return thread.is_alive()
+    return False
 
 
 def send(journal, store, key="a", name=None, **app):
@@ -110,24 +149,27 @@ def rows(journal):
 
 def dozes_in(monkeypatch, name, dozing, wake=None):
     """Sets `dozing` when the thread of that name waits inside close(); with `wake`, keeps it there until that is set."""
+    sleep_before = journal_module.time.sleep
+
     def sleep(seconds):
         if threading.current_thread().name == name:
             dozing.set()
             if wake is not None:
                 wake.wait(30)
-        time.sleep(seconds)
+        sleep_before(seconds)
 
     monkeypatch.setattr(journal_module, "time", types.SimpleNamespace(sleep=sleep, monotonic=time.monotonic))
 
 
 # ------------------------------------------------------------------------------------------------ 2, 3, 4: it waits
-def test_close_returns_only_when_another_threads_call_has_ended(either):
+def test_close_returns_only_when_another_threads_call_has_ended(either, monkeypatch):
     store = Held("a")
     sender = send(either, store)
     assert store.reached["a"].wait(30)
-    closer = start(either.close)
+    waiting = waits_in_close(monkeypatch, "closer")
+    closer = start(either.close, name="closer")
     try:
-        assert still_running(closer) and kept(either)
+        assert arrives(closer, waiting) and kept(either)
     finally:
         store.go["a"].set()
     assert ended(closer) and ended(sender) and given_up(either)
@@ -137,13 +179,14 @@ def test_close_returns_only_when_another_threads_call_has_ended(either):
     assert store.puts == [("a", "hello")]
 
 
-def test_once_close_is_called_no_new_write_is_sent(either):
+def test_once_close_is_called_no_new_write_is_sent(either, monkeypatch):
     store = Held("a")
     sender = send(either, store)
     assert store.reached["a"].wait(30)
-    closer = start(either.close)
+    waiting = waits_in_close(monkeypatch, "closer")
+    closer = start(either.close, name="closer")
     try:
-        assert still_running(closer)
+        assert arrives(closer, waiting)
         assert ended(send(either, store, "b"))
         assert store.puts == [("a", "hello")]
     finally:
@@ -151,7 +194,7 @@ def test_once_close_is_called_no_new_write_is_sent(either):
     assert ended(closer) and ended(sender)
 
 
-def test_a_send_begun_once_close_is_called_is_not_waited_for(either):
+def test_a_send_begun_once_close_is_called_is_not_waited_for(either, monkeypatch):
     journal, store = either, Held("a")
     about_to_begin, closing, refused, finish = (threading.Event() for _ in range(4))
     begin, dispatch = journal.begin_send, journal.dispatch
@@ -175,9 +218,10 @@ def test_a_send_begun_once_close_is_called_is_not_waited_for(either):
     assert store.reached["a"].wait(30)
     late = send(journal, store, "b", name="late")              # its entry is on record before close() is called
     assert about_to_begin.wait(30)
-    closer = start(journal.close)
+    waiting = waits_in_close(monkeypatch, "closer")
+    closer = start(journal.close, name="closer")
     try:
-        assert still_running(closer)
+        assert arrives(closer, waiting)
         closing.set()
         assert refused.wait(30)                                # its send began after that, and is not over
         store.go["a"].set()
@@ -228,7 +272,7 @@ def test_a_ctrl_c_while_close_waits_comes_out_and_the_file_is_kept(either, monke
 
 
 # ------------------------------------------------------------------------------------------------ 5: it never waits for itself
-def test_a_handler_that_closes_waits_for_the_other_sends_only(either):
+def test_a_handler_that_closes_waits_for_the_other_sends_only(either, monkeypatch):
     closed = []
 
     class Closes(Held):
@@ -241,9 +285,10 @@ def test_a_handler_that_closes_waits_for_the_other_sends_only(either):
     store = Closes("a")
     one = send(either, store, "a")
     assert store.reached["a"].wait(30)
-    two = send(either, store, "b")
+    waiting = waits_in_close(monkeypatch, "b")
+    two = send(either, store, "b", name="b")
     try:
-        assert still_running(two) and not closed and kept(either)
+        assert arrives(two, waiting) and not closed and kept(either)
     finally:
         store.go["a"].set()
     assert ended(two) and ended(one) and closed
@@ -261,7 +306,7 @@ def test_a_handler_that_closes_with_a_timeout_does_not_wait_for_itself(either):
     assert ended(send(either, Closes())) and closed and given_up(either)
 
 
-def test_a_handler_whose_close_gave_up_is_still_waited_for(either):
+def test_a_handler_whose_close_gave_up_is_still_waited_for(either, monkeypatch):
     """Its call is running again, so another handler that closes must not take it for one that is stopped in close(): the file
     would be given up, and the next journal could make this write a second time."""
     gave_up, go_on = threading.Event(), threading.Event()
@@ -279,13 +324,14 @@ def test_a_handler_whose_close_gave_up_is_still_waited_for(either):
             return result
 
     store = Closes("a")
-    one = send(either, store, "a")
+    waiting = waits_in_close(monkeypatch, "a")
+    one = send(either, store, "a", name="a")
     assert store.reached["a"].wait(30)
     two = send(either, store, "b")
     assert gave_up.wait(30)
     store.go["a"].set()
     try:
-        assert still_running(one) and kept(either)
+        assert arrives(one, waiting) and kept(either)
     finally:
         go_on.set()
     assert ended(one) and ended(two) and given_up(either)
@@ -312,13 +358,14 @@ def test_a_handler_waiting_in_close_with_a_timeout_is_still_waited_for(either, m
             return result
 
     store = Closes("a")
-    one = send(either, store, "a")
+    waiting = waits_in_close(monkeypatch, "a")
+    one = send(either, store, "a", name="a")
     assert store.reached["a"].wait(30)
     two = send(either, store, "b", name="b")
     try:
         assert dozing.wait(30)
         store.go["a"].set()
-        assert still_running(one) and kept(either)
+        assert arrives(one, waiting) and kept(either)
     finally:
         store.go["a"].set()
         wake.set()
@@ -344,8 +391,9 @@ def test_a_thread_that_is_not_sending_waits_even_for_a_handler_that_is_in_close(
         assert dozing.wait(30)
         store.go["b"].set()
         assert ended(two)
-        closer = start(either.close)                                 # nothing of its own for "a" to wait for
-        assert still_running(closer) and kept(either)
+        waiting = waits_in_close(monkeypatch, "closer")
+        closer = start(either.close, name="closer")                  # nothing of its own for "a" to wait for
+        assert arrives(closer, waiting) and kept(either)
     finally:
         store.go["b"].set()
         wake.set()
@@ -428,15 +476,16 @@ def test_a_close_from_inside_its_own_save_returns_and_the_save_is_made(path):
     assert not busy(path) and [state for _target, state in states(path)] == [S.UNKNOWN_WRITE]
 
 
-def test_a_close_from_inside_its_own_save_waits_for_the_others_once_the_save_is_done(path):
+def test_a_close_from_inside_its_own_save_waits_for_the_others_once_the_save_is_done(path, monkeypatch):
     journal, store, returned = FileJournal(path), Held("a"), []
     closing_from_inside_the_save(journal, returned)
     one = send(journal, store, "a")
     assert store.reached["a"].wait(30)
     two = threading.Thread(target=App(use(put("b")), DONE, journal=journal, store=store).run, name="closes", daemon=True)
+    waiting = waits_in_close(monkeypatch, "closes")
     two.start()
     try:
-        assert still_running(two) and returned and busy(path)        # close() came back; dispatch() is doing the waiting
+        assert arrives(two, waiting) and returned and busy(path)     # close() came back; dispatch() is doing the waiting
     finally:
         store.go["a"].set()
     assert ended(two) and ended(one)
@@ -724,7 +773,7 @@ def test_a_send_begun_before_close_has_the_lock_is_not_sent(path, base):
     assert ended(closer) and given_up(journal)
 
 
-def test_a_close_from_inside_a_memory_journals_own_operation_does_not_wait_there():
+def test_a_close_from_inside_a_memory_journals_own_operation_does_not_wait_there(monkeypatch):
     """As a signal handler could. Waiting with the journal's lock held would stop the very sends it waits for."""
     returned = []
 
@@ -738,9 +787,10 @@ def test_a_close_from_inside_a_memory_journals_own_operation_does_not_wait_there
     journal, store = Closes(), Held("a")
     one = send(journal, store, "a")
     assert store.reached["a"].wait(30)
+    waiting = waits_in_close(monkeypatch, "closes")
     two = send(journal, store, "b", name="closes")
     try:
-        assert still_running(two) and returned                       # close() came back; dispatch() is doing the waiting
+        assert arrives(two, waiting) and returned                    # close() came back; dispatch() is doing the waiting
         with pytest.raises(JournalError, match="closed"):
             journal.open_run("late")                                 # nothing is written once close() has been called
     finally:
@@ -787,9 +837,10 @@ def test_an_operation_that_has_the_lock_when_close_is_called_saves_all_it_means_
     action_id = journal.request(**wish("new", "r")).action_id
     settles = start(lambda: journal.settle(action_id, S.REFUSED, call_n=3), name="settles")       # two saves
     assert saving.wait(30)
-    closer = start(journal.close)
+    asking = asks_for_the_lock(journal, "closer")
+    closer = start(journal.close, name="closer")
     try:
-        assert still_running(closer)
+        assert arrives(closer, asking)
     finally:
         go_on.set()
     assert ended(settles) and ended(closer) and given_up(journal)
@@ -799,7 +850,7 @@ def test_an_operation_that_has_the_lock_when_close_is_called_saves_all_it_means_
 
 
 @pytest.mark.parametrize("base", [MemoryJournal, FileJournal], ids=["memory", "file"])
-def test_a_close_from_inside_an_operation_is_finished_as_that_operation_ends(path, base):
+def test_a_close_from_inside_an_operation_is_finished_as_that_operation_ends(path, base, monkeypatch):
     returned = []
 
     class Closes(base):
@@ -813,9 +864,10 @@ def test_a_close_from_inside_an_operation_is_finished_as_that_operation_ends(pat
     journal, store = Closes() if base is MemoryJournal else Closes(path), Held("a")
     one = send(journal, store, "a")
     assert store.reached["a"].wait(30)
+    waiting = waits_in_close(monkeypatch, "closes")
     two = send(journal, store, "b", name="closes")
     try:
-        assert still_running(two) and returned and kept(journal)     # close() came back; the operation is doing the waiting
+        assert arrives(two, waiting) and returned and kept(journal)  # close() came back; the operation is doing the waiting
         with pytest.raises(JournalError, match="closed"):
             journal.open_run("late")
     finally:
@@ -1068,16 +1120,19 @@ def test_a_timeout_bounds_the_wait_for_an_operation_under_way_too(path, base):
 def test_a_close_is_finished_though_the_wait_it_was_called_from_is_cut_short(path, base):
     """A signal handler that closes and then raises, while this thread waits for the lock: the operation never begins."""
     journal, saving, go_on = slow_to_save(base, path)
+    finishing = threading.Event()
 
     class ClosesAndRaises:
         def __init__(self, lock):
             self.lock, self.done = lock, False
 
         def acquire(self, blocking=True):
-            if blocking and not self.done and threading.current_thread().name == "closes":
-                self.done = True
-                journal.close()
-                raise KeyboardInterrupt
+            if blocking and threading.current_thread().name == "closes":
+                if not self.done:
+                    self.done = True
+                    journal.close()
+                    raise KeyboardInterrupt
+                finishing.set()                                      # the close, being finished, asks for the lock
             return self.lock.acquire(blocking)
 
         def release(self):
@@ -1096,7 +1151,7 @@ def test_a_close_is_finished_though_the_wait_it_was_called_from_is_cut_short(pat
 
     two = start(read, name="closes")
     try:
-        assert still_running(two)                                # the close is being finished, as the interrupt leaves
+        assert arrives(two, finishing)                           # the close is being finished, as the interrupt leaves
     finally:
         go_on.set()
     assert ended(slow) and ended(two) and came_out == [True]
@@ -1104,7 +1159,7 @@ def test_a_close_is_finished_though_the_wait_it_was_called_from_is_cut_short(pat
 
 
 @BOTH
-def test_only_the_thread_that_closed_from_inside_an_operation_finishes_that_close(path, base):
+def test_only_the_thread_that_closed_from_inside_an_operation_finishes_that_close(path, base, monkeypatch):
     """It asked, and it waits. Another thread's operation ends as it would have, with a send still under way."""
     journal, saving, go_on = slow_to_save(base, path)
     store = Held("a")
@@ -1129,11 +1184,12 @@ def test_only_the_thread_that_closed_from_inside_an_operation_finishes_that_clos
     slow = start(journal.open_run, "r", name="slow")
     assert saving.wait(20)
     journal._turn_lock = ClosesWhileWaiting(journal._turn_lock)
+    waiting = waits_in_close(monkeypatch, "closes")
     two = start(journal.get, "missing", name="closes")
     try:
         assert returned.wait(20)
         go_on.set()
-        assert ended(slow, 10) and still_running(two)
+        assert ended(slow, 10) and arrives(two, waiting)
     finally:
         go_on.set()
         store.go["a"].set()
@@ -1141,7 +1197,7 @@ def test_only_the_thread_that_closed_from_inside_an_operation_finishes_that_clos
 
 
 @BOTH
-def test_a_close_from_inside_a_nested_operation_is_finished_by_the_outermost_one(path, base):
+def test_a_close_from_inside_a_nested_operation_is_finished_by_the_outermost_one(path, base, monkeypatch):
     """`dispatch` asks `open_actions`, which is an operation too. Finishing as that one ends, with the lock still held, would
     wait for sends that need the lock to end."""
     returned = []
@@ -1156,15 +1212,16 @@ def test_a_close_from_inside_a_nested_operation_is_finished_by_the_outermost_one
     journal, store = Closes() if base is MemoryJournal else Closes(path), Held("a")
     one = send(journal, store, "a")
     assert store.reached["a"].wait(30)
+    waiting = waits_in_close(monkeypatch, "closes")
     two = send(journal, store, "b", name="closes")
     try:
-        assert still_running(two) and returned == [True]
+        assert arrives(two, waiting) and returned == [True]
     finally:
         store.go["a"].set()
     assert ended(one) and ended(two) and store.puts == [("a", "hello")] and given_up(journal)
 
 
-def test_close_waits_for_the_read_back_of_a_send(either):
+def test_close_waits_for_the_read_back_of_a_send(either, monkeypatch):
     reading, go_on = threading.Event(), threading.Event()
 
     class ReadsSlowly(Store):
@@ -1177,16 +1234,17 @@ def test_close_waits_for_the_read_back_of_a_send(either):
 
     sender = send(either, ReadsSlowly())
     assert reading.wait(30)
-    closer = start(either.close)
+    waiting = waits_in_close(monkeypatch, "closer")
+    closer = start(either.close, name="closer")
     try:
-        assert still_running(closer) and kept(either)
+        assert arrives(closer, waiting) and kept(either)
     finally:
         go_on.set()
     assert ended(closer) and ended(sender) and given_up(either)
 
 
 @pytest.mark.parametrize("kind", ["memory", "file"])
-def test_a_thread_stopped_in_another_journals_close_is_still_waited_for(tmp_path, kind):
+def test_a_thread_stopped_in_another_journals_close_is_still_waited_for(tmp_path, kind, monkeypatch):
     """A handler steps round a thread that waits in close() of its own journal, and of no other: that one goes on."""
     journal, other = [MemoryJournal() if kind == "memory" else FileJournal(tmp_path / f"{name}.json") for name in "ab"]
     held, closing_other, returned = Held("c"), threading.Event(), threading.Event()
@@ -1204,11 +1262,12 @@ def test_a_thread_stopped_in_another_journals_close_is_still_waited_for(tmp_path
     store = Closes()
     third = send(other, held, "c")
     assert held.reached["c"].wait(30)
-    one = send(journal, store, "a")
-    assert closing_other.wait(30) and still_running(one)
-    two = send(journal, store, "b")
+    first, second = waits_in_close(monkeypatch, "a"), waits_in_close(monkeypatch, "b")
+    one = send(journal, store, "a", name="a")
+    assert closing_other.wait(30) and arrives(one, first)
+    two = send(journal, store, "b", name="b")
     try:
-        assert still_running(two) and not returned.is_set()
+        assert arrives(two, second) and not returned.is_set()
     finally:
         held.go["c"].set()
     assert ended(third) and ended(one) and ended(two) and returned.is_set()
