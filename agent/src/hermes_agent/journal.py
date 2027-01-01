@@ -24,6 +24,7 @@ import hashlib
 import inspect
 import itertools
 import json
+import math
 import secrets
 import sys
 import threading
@@ -495,9 +496,15 @@ class MemoryJournal:
         """No send is admitted once this is called, and it returns once no other thread has a write on its way. After that
         nothing is written. docs/JOURNAL_CLOSE_CONTRACT.md says what this means, from inside a write's handler too.
 
-        `timeout` seconds at most, when given: JournalBusy after that. Called from inside this thread's own journal operation,
+        `timeout` seconds at most, when given: JournalBusy after that. Infinity is no timeout, and NaN is a ValueError that
+        closes nothing. Called from inside this thread's own journal operation,
         as a signal handler could, it can not wait there: it returns at once, and that operation does the waiting as it ends.
         Called while this thread is closing already, it returns at once: the close() under way does it, in its own time."""
+        if timeout is not None:
+            if math.isnan(timeout):                         # no wait would end at it, and no caller would be told
+                raise ValueError("timeout must be a number of seconds, or None for no limit")
+            if timeout == math.inf:
+                timeout = None                              # no limit, and known as that everywhere below
         self._close_called = True                           # noted before waiting for anything
         self._close_callers.add(threading.get_ident())
         if self._frame_in(_CLOSING_CODE, sys._getframe()) is not None:

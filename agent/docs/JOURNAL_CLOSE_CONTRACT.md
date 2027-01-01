@@ -23,13 +23,18 @@ file up at the end. The tests are in `tests/test_close_contract.py`, `tests/test
 2. **`close()` waits** for the operation under way, and for every send another thread had under way to end: its tool call has
    returned or raised, and so has any read-back of it. `FileJournal` then gives up the file lock.
 3. **Once `close()` has returned** this object writes nothing and calls no write tool. What is on record can still be read, and
-   the file can be opened. The exception is a handler's own call that is still running: see below.
+   the file can be opened. The exceptions are a handler's own call that is still running (see below); the writes that a
+   `close()` from inside, or while waiting for, one of this thread's own journal operations leaves to be finished (see
+   "Signal handlers"); and a `close()` from a signal handler or a callback that runs between the loop's last check and the
+   tool (see "Not covered").
 4. **The result of a call that was running when `close()` was called is not recorded.** The entry stays `dispatched`; whatever
    opens the file next, or loads the rows into a new `MemoryJournal`, reads it as `unknown_write`.
 5. **`close(timeout=seconds)`** waits that long in all, for an operation under way as much as for the sends. If either is not
    over by then it raises `JournalBusy`: the journal stays closing (promise 1 holds), `FileJournal` keeps the file, and
    `close()` has to be called again. The default is no timeout: a handler that hangs keeps `close()` waiting, so give handlers
-   a timeout of their own.
+   a timeout of their own. `float("inf")` is the same as no timeout; NaN raises `ValueError` and closes nothing.
+   Give an `int` or a `float`: a finite `Decimal` raises `TypeError` where the timeout is used, and the journal is already
+   closing by then.
 6. **A Ctrl+C while it waits** comes out of `close()`. The journal stays closing; call `close()` again.
 7. Calling `close()` again is harmless.
 
@@ -78,7 +83,7 @@ strict expected failure in `test_close_contract.py`, so that whatever closes it 
 
 ## Signal handlers
 
-- **On the sending thread, before the tool is reached:** the file is given up and the tool is not called.
+- **On the sending thread, before the loop's last check for the tool:** the file is given up and the tool is not called.
 - **On the sending thread, during its tool call:** this is a `close()` from inside the handler (above). It waits for the other
   sends only, and the file is free although the call is not over.
 - **From inside, or while waiting for, one of this thread's own journal operations:** `close()` returns at once. Of this
@@ -86,10 +91,12 @@ strict expected failure in `test_close_contract.py`, so that whatever closes it 
   so be left with the first only, and raises). Another thread's operation, which this one waits for, writes all it means to.
   Nothing that begins after the `close()` writes anything. The operation this thread is in then waits for the other sends as it
   ends, also where an error from the signal handler cut short its wait for the lock, and `FileJournal` gives up the file;
-  `timeout` does not apply, and a Ctrl+C during that wait comes out of the operation.
+  `timeout` does not apply, and a Ctrl+C during that wait comes out of the operation. This holds for any code that runs
+  there, not only a signal handler: a `close(timeout)` from `on_write` returns at once too, and the operation that called
+  `on_write` then waits for the other sends however long they take.
 - **While this thread is closing already:** the signal handler's `close()` returns at once, and the one under way goes on, with
-  its own `timeout`; the handler's is not looked at, so a handler that must get out now has to raise. An error it raises comes
-  out of the one under way, and `close()` has to be called again.
+  its own `timeout`; the handler's is not used, so a handler that must get out now has to raise. An error it raises, the one
+  for a `timeout` that is NaN or no number among them, comes out of the one under way, and `close()` has to be called again.
 
 **`close()` returns before the other sends have ended in these last two cases, and where one handler steps round another
 (rule 3 above). In no other.**
@@ -115,7 +122,10 @@ hold them to this, among them `test_a_write_that_gets_the_lock_once_close_is_cal
   `close()` is another.
 - Handlers of two journals that each close the other's journal with no timeout: each waits for the other's send. With a
   timeout, at least one is told `JournalBusy` and both go on.
-- A signal handler that runs between the loop's last check and the first line of the tool.
+- A `close()` between the loop's last check and the first line of the tool, from a signal handler or from a callback the
+  runner asks there (`authorize`, the rate limiter): it returns, a `FileJournal`'s file is free, and the tool is still
+  called. The entry is left open. A tool with `absence_is_final` can then be sent a second time by the next journal, when
+  the request has no request id.
 - A signal handler that closes and raises in the first or last instructions of an operation, where the journal can not finish
   the close there: it is finished as this thread's next operation ends, which then waits for the sends with no limit, or by
   `close()`, with its `timeout`.
@@ -130,13 +140,14 @@ hold them to this, among them `test_a_write_that_gets_the_lock_once_close_is_cal
 |---|---|
 | `MemoryJournal` had no `close()` | It has the same one as `FileJournal` |
 | `MemoryJournal`'s operations took its lock | Each is a turn, as in `FileJournal`: one that gets the lock once `close()` is called writes nothing |
+| `MemoryJournal._lock` was a lock | It locks nothing: each operation is a turn. A subclass method that held it to look and then write is no longer one step against the journal's own operations, and a lock of the subclass's own only keeps such methods apart from each other |
 | `JournalBusy` was defined in `hermes_store` | Defined in `hermes_agent.journal`; `hermes_store` exports the same class |
 | `close()` waited for a save under way only | It also waits for another thread's tool call |
 | The file was free while another thread's call was running, so a second journal could send the write again | It is kept until the call ends, unless that handler closes the journal itself (the table above) |
-| A call could be made after `close()` had returned | It can not (see "Not covered" for direct callers and signals) |
+| A call could be made after `close()` had returned | It can not (see "Not covered" for direct callers, signals and callbacks) |
 | `close()` from inside a thread's own save gave the file up at once, and the save landed afterwards | The save finishes first |
 | `reconcile()` took a write whose call was still running | Refused until the send ends |
-| A call cut off by a Ctrl+C stayed `dispatched` until restart | `unknown_write` at once (`failed` if the tool was never reached) |
+| A call cut off by a Ctrl+C stayed `dispatched` until restart | `unknown_write` at once (`failed` if the tool was never reached). Either way it was marked as sent: its request id stays held and can not be released |
 
 The file format is unchanged: a journal written by the earlier code opens in this one, and the other way round.
 

@@ -20,7 +20,7 @@ from hermes_agent.loop import Agent
 from hermes_store import FileJournal, JournalBusy
 
 S = WriteState
-LOOKS = 3                                        # a close() that has looked this often whether it must still wait, waits
+LOOKS = 10_000                                   # a close() that has looked this often whether it must still wait, waits
 
 
 class Held(Store):
@@ -52,17 +52,25 @@ def ended(thread, seconds=20):
 
 def waits_in_close(monkeypatch, name):
     """An Event that is set once close() on the thread of that name is waiting for a send: it has gone to sleep LOOKS times.
-    A close() that does not wait, or that looks once and goes on, never sets it."""
-    waiting, looks, sleep_before = threading.Event(), [], journal_module.time.sleep
+    A close() that does not wait, or that gives up before then, never sets it. Until it is set, that thread's sleeps take no
+    time and are put on the clock it reads: a close() that would give up after so many looks, or so many seconds, does so
+    here and at once. For a close() without a timeout only."""
+    waiting, looks, ahead = threading.Event(), [], [0.0]
+    sleep_before, clock_before = journal_module.time.sleep, journal_module.time.monotonic
 
     def sleep(seconds):
         if threading.current_thread().name == name:
             looks.append(True)
-            if len(looks) >= LOOKS:
-                waiting.set()
+            if len(looks) < LOOKS:
+                ahead[0] += seconds
+                return
+            waiting.set()
         sleep_before(seconds)
 
-    monkeypatch.setattr(journal_module, "time", types.SimpleNamespace(sleep=sleep, monotonic=time.monotonic))
+    def monotonic():
+        return clock_before() + (ahead[0] if threading.current_thread().name == name else 0.0)
+
+    monkeypatch.setattr(journal_module, "time", types.SimpleNamespace(sleep=sleep, monotonic=monotonic))
     return waiting
 
 
@@ -158,7 +166,7 @@ def dozes_in(monkeypatch, name, dozing, wake=None):
                 wake.wait(30)
         sleep_before(seconds)
 
-    monkeypatch.setattr(journal_module, "time", types.SimpleNamespace(sleep=sleep, monotonic=time.monotonic))
+    monkeypatch.setattr(journal_module, "time", types.SimpleNamespace(sleep=sleep, monotonic=journal_module.time.monotonic))
 
 
 # ------------------------------------------------------------------------------------------------ 2, 3, 4: it waits
@@ -431,13 +439,13 @@ def test_a_close_on_the_sending_thread_before_the_tool_means_no_call(either):
         assert [state for _target, state in rows(again)] == [S.UNKNOWN_WRITE]
 
 
-def close_at_once(journal, keys):
-    together = threading.Barrier(len(keys))
+def close_at_once(journal, keys, limits=()):
+    together, limit = threading.Barrier(len(keys)), dict(limits)
 
     class Closes(Store):
         def put(self, key, text):
             together.wait(20)
-            journal.close()
+            journal.close(limit.get(key))
             return super().put(key, text)
 
     store = Closes()
@@ -452,6 +460,75 @@ def test_two_handlers_that_close_at_once_do_not_wait_for_each_other(either):
 
 def test_three_handlers_that_close_at_once_do_not_wait_for_each_other(either):
     close_at_once(either, "abc")
+
+
+@pytest.mark.parametrize("limits", [{"a": float("inf"), "b": float("inf")}, {"b": float("inf")}], ids=["both", "one"])
+def test_an_infinite_timeout_is_no_timeout(either, limits):
+    """Handlers step round each other only when they gave no limit, and no wait ends at infinity."""
+    close_at_once(either, "ab", limits)
+
+
+def test_a_timeout_that_is_not_a_number_is_refused_and_closes_nothing(either):
+    under_way, said, store = a_send_on_another_thread(either), [], Store()
+
+    def close():
+        try:
+            either.close(float("nan"))
+            said.append("returned")
+        except ValueError as error:
+            said.append(str(error))
+
+    try:
+        assert ended(start(close)) and len(said) == 1 and "timeout" in said[0]
+    finally:
+        under_way.over = True
+    App(use(put()), DONE, journal=either, store=store).run()
+    assert store.puts == [("a", "hello")] and kept(either)                      # still open: it takes writes
+
+
+def test_a_close_from_on_write_returns_at_once_and_dispatch_does_the_waiting(monkeypatch):
+    """The journal's own hook is code inside its own operation: `timeout` does not apply, and the tool is not called."""
+    returned, box = [], {}
+
+    def on_write(row):
+        if threading.current_thread().name == "closes" and row["current_state"] == S.DISPATCHED and not returned:
+            box["journal"].close(timeout=0.1)
+            returned.append(True)
+
+    journal = box["journal"] = MemoryJournal(on_write=on_write)
+    store = Held("a")
+    one = send(journal, store, "a")
+    assert store.reached["a"].wait(30)
+    waiting = waits_in_close(monkeypatch, "closes")
+    two = send(journal, store, "b", name="closes")
+    try:
+        assert arrives(two, waiting) and returned == [True]
+    finally:
+        store.go["a"].set()
+    assert ended(one) and ended(two) and store.puts == [("a", "hello")]
+
+
+class OnlyTheProtocol:
+    """A journal of someone else's: what `ActionJournal` asks for, and no `begin_send`, `end_send` or `may_call`."""
+
+    def __init__(self, journal):
+        self.journal = journal
+
+    def __getattr__(self, name):
+        if name in ("begin_send", "end_send", "may_call"):
+            raise AttributeError(name)
+        return getattr(self.journal, name)
+
+
+def test_a_journal_without_the_send_methods_still_has_a_cut_off_call_settled(either):
+    class CtrlC(Store):
+        def put(self, key, text):
+            super().put(key, text)
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        App(use(put()), DONE, journal=OnlyTheProtocol(either), store=CtrlC()).run()
+    assert rows(either) == [("note a", S.UNKNOWN_WRITE)]
 
 
 def closing_from_inside_the_save(journal, returned):
@@ -1304,12 +1381,12 @@ def a_send_on_another_thread(journal):
     return under_way
 
 
-def closes_in_time(journal, seconds, then=lambda: None):
+def closes_in_time(journal, seconds, then=lambda: None, told="still under way"):
     """close(timeout=`seconds`) on a thread called "closer", which is told JournalBusy. What `then` saw there."""
     seen = []
 
     def close():
-        with pytest.raises(JournalBusy, match="still under way"):
+        with pytest.raises(JournalBusy, match=told):
             journal.close(timeout=seconds)
         seen.append(then())
 
@@ -1322,7 +1399,7 @@ def test_a_timeout_bounds_the_wait_to_give_the_file_up_too(path, monkeypatch):
     dozing, held, let_go = threading.Event(), threading.Event(), threading.Event()
     under_way, lock = a_send_on_another_thread(journal), journal._turn_lock
     dozes_in(monkeypatch, "closer", dozing)
-    closer, seen = closes_in_time(journal, 5, lambda: journal._release_due)
+    closer, seen = closes_in_time(journal, 5, lambda: journal._release_due, told="another operation")
     assert dozing.wait(20)                                       # it has the journal closing, and waits for the send
 
     def hold():
