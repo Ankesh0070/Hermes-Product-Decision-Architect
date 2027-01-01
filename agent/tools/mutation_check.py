@@ -22,6 +22,7 @@ SRC = ROOT / "src" / "hermes_agent"
 ALL = ["tests"]
 CLAIMS = ["tests/test_verify_claims.py"]     # the V3a rules: their own tests have to notice
 ENFORCE = ["tests/test_verify_enforce.py"]   # the V3b rules, likewise
+REPEAT = ["tests/test_repeat_and_report.py"]  # a write asked for again, and the journal's answer
 
 L = "loop.py"
 P = "plan.py"
@@ -508,6 +509,20 @@ M = [
     ("M391 a planned run forgets its caller", G, 'st = self._begin(principal, cid, pid, of_request)\n',
      'st = self._begin(principal, cid, pid, of_request)\n        st.principal = None\n', ENFORCE),
     ("M392 a run forgets its caller", L, 'st.principal = principal', 'pass', ENFORCE),
+    ("M393 the reply for a write not run again does not count towards the volume", L,
+     'st.chars += len(content)\n        self._trace(st, "tool", known, "reused",',
+     'pass\n        self._trace(st, "tool", known, "reused",', REPEAT),
+    ("M394 after another run was first the write's reply is numbered one", L,
+     'st.calls += 1\n                        call_id = f"call_{st.calls}"',
+     'st.calls += 1\n                        call_id = "call_1"', REPEAT),
+    ("M395 after another run was first the write's reply keeps the number of the read", L,
+     'st.calls += 1\n                        call_id = f"call_{st.calls}"', 'st.calls += 1', REPEAT),
+    ("M396 the journal's answer is not composed again without the described phrases", L,
+     'for plain in (False, True):\n            try:\n                text, claimed = composer.compose(',
+     'for plain in (False,):\n            try:\n                text, claimed = composer.compose(', REPEAT),
+    ("M397 a journal escalation that fails breaks the run", L,
+     'callback(st.principal, Escalation(cid, stop, writes, ()))\n        except Exception:                                        # noqa: BLE001 - a callback that fails changes nothing\n            self._event(events.INTERNAL_ERROR, cid, pid, stage="agent_escalate")',
+     'callback(st.principal, Escalation(cid, stop, writes, ()))\n        except Exception:                                        # noqa: BLE001 - a callback that fails changes nothing\n            raise', REPEAT),
 ]
 
 
